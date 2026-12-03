@@ -1,0 +1,242 @@
+{
+  "schema_version": "hybridafd.tuning.v1",
+  "generated_at_utc": "2026-11-29T04:10:49Z",
+  "source": "live_tuned",
+  "chip": "Apple M5 Ultra",
+  "chip_slug": "apple_m5_ultra",
+  "quant": "mxfp4_g32",
+  "memcpy_floor_gbps": 957.8196,
+  "shapes": {
+    "dsv41": {
+      "hidden": 5120,
+      "inter": 2304,
+      "topk": 6,
+      "num_experts": 24,
+      "memcpy_floor_gbps": 957.8196,
+      "gpu_footprint_mib": 431.64
+    }
+  },
+  "entries": [
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 1,
+      "cfg": {
+        "sg_per_tg": 4,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 84.5,
+      "tuned_us": 78.9583,
+      "baseline_gbps": 889.97,
+      "tuned_gbps": 952.43,
+      "baseline_pct_memcpy": 92.92,
+      "tuned_pct_memcpy": 99.44,
+      "speedup_vs_baseline": 1.0702,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 1,
+      "cfg": {
+        "sg_per_tg": 4,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 54.3333,
+      "tuned_us": 41.75,
+      "baseline_gbps": 692.05,
+      "tuned_gbps": 900.63,
+      "baseline_pct_memcpy": 72.25,
+      "tuned_pct_memcpy": 94.03,
+      "speedup_vs_baseline": 1.3014,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 2,
+      "cfg": {
+        "sg_per_tg": 2,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 119.375,
+      "tuned_us": 115.25,
+      "baseline_gbps": 1049.95,
+      "tuned_gbps": 1087.53,
+      "baseline_pct_memcpy": 109.62,
+      "tuned_pct_memcpy": 113.54,
+      "speedup_vs_baseline": 1.0358,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 2,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 71.0833,
+      "tuned_us": 60.0417,
+      "baseline_gbps": 881.62,
+      "tuned_gbps": 1043.76,
+      "baseline_pct_memcpy": 92.04,
+      "tuned_pct_memcpy": 108.97,
+      "speedup_vs_baseline": 1.1839,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 4,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 235.9167,
+      "tuned_us": 227.0,
+      "baseline_gbps": 796.92,
+      "tuned_gbps": 828.22,
+      "baseline_pct_memcpy": 83.2,
+      "tuned_pct_memcpy": 86.47,
+      "speedup_vs_baseline": 1.0393,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 4,
+      "cfg": {
+        "sg_per_tg": 2,
+        "rps": 4,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 118.875,
+      "tuned_us": 110.125,
+      "baseline_gbps": 790.77,
+      "tuned_gbps": 853.6,
+      "baseline_pct_memcpy": 82.56,
+      "tuned_pct_memcpy": 89.12,
+      "speedup_vs_baseline": 1.0795,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 8,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 495.75,
+      "tuned_us": 487.0833,
+      "baseline_gbps": 606.78,
+      "tuned_gbps": 617.57,
+      "baseline_pct_memcpy": 63.35,
+      "tuned_pct_memcpy": 64.48,
+      "speedup_vs_baseline": 1.0178,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 8,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 214.25,
+      "tuned_us": 201.75,
+      "baseline_gbps": 702.01,
+      "tuned_gbps": 745.5,
+      "baseline_pct_memcpy": 73.29,
+      "tuned_pct_memcpy": 77.83,
+      "speedup_vs_baseline": 1.062,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 16,
+      "cfg": {
+        "sg_per_tg": 8,
+        "rps": 8,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 908.7083,
+      "tuned_us": 869.375,
+      "baseline_gbps": 331.03,
+      "tuned_gbps": 346.01,
+      "baseline_pct_memcpy": 34.56,
+      "tuned_pct_memcpy": 36.12,
+      "speedup_vs_baseline": 1.0452,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 16,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 4,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 375.25,
+      "tuned_us": 353.5417,
+      "baseline_gbps": 400.81,
+      "tuned_gbps": 425.42,
+      "baseline_pct_memcpy": 41.85,
+      "tuned_pct_memcpy": 44.42,
+      "speedup_vs_baseline": 1.0614,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    }
+  ],
+  "zero_overhead_verified": true
+}

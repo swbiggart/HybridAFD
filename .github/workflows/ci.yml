@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+name: HybridAFD CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zig-and-patch:
+    name: Surgical Patch & Zig 0.17.0 Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout with TensorFold submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Zig 0.17.0
+        run: |
+          ZIG_SHA256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/.local/zig"
+          tar -xf /tmp/zig.tar.xz -C "$HOME/.local/zig" --strip-components=1
+          rm -f /tmp/zig.tar.xz
+          echo "$HOME/.local/zig" >> "$GITHUB_PATH"
+
+      - name: Verify surgical hook patch applies cleanly to pinned TensorFold
+        run: |
+          zig version
+          git -C third_party/tensorfold apply --check "$PWD/patches/0001-tensorfold-afd-hooks.patch"
+          git apply --stat patches/0001-tensorfold-afd-hooks.patch
+
+      - name: Protocol & wire safety Debug + ReleaseFast unit tests
+        run: |
+          zig test proto/afd_protocol_test.zig
+          zig test -OReleaseFast proto/afd_protocol_test.zig
+          zig test metal/wire_safety.zig
+          zig test -OReleaseFast metal/wire_safety.zig
+          zig test metal/ep_rdma.zig
+          zig test -OReleaseFast metal/ep_rdma.zig
+
+      - name: Zig syntax check on all coordinators & Metal workers
+        run: |
+          for f in coordinators/*/*.zig metal/*.zig; do
+            zig ast-check "$f"
+          done
+
+      - name: Verify bootstrap overlay & Linux coordinator cross-type-check
+        run: |
+          bash scripts/bootstrap.sh --out .build/tf-patched
+          (cd .build/tf-patched && zig build -Dtarget=x86_64-linux-gnu -Doptimize=Debug)
+          (cd .build/tf-patched && zig build -Dtarget=aarch64-linux-gnu -Doptimize=Debug)
+
+  python-tests:
+    name: Public CLI, Catalog, Protocol & Dashboard Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile C++ FP8 wire & tuning table host tests
+        run: |
+          make -C cuda test-fp8-wire
+          g++ -O2 -std=c++17 -Iproto -Icuda cuda/test_tuning_table.cpp -o /tmp/test_tuning_table
+          /tmp/test_tuning_table
+
+      - name: Run Python unit test suite & receipt validator
+        run: |
+          ./hybridafd --help-json > /dev/null
+          python3 bench/validate_receipts.py benchmarks/receipts
+          python3 -m unittest discover -s tests -p "test_*.py" -v

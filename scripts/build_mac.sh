@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build the hardened Apple Silicon Metal 4 / NAX routed-MoE worker and autotuner on macOS:
+#   - hybridafd-mac-worker   (MXFP4 g32, metal/afd_moe_worker.zig)
+#   - hybridafd-tune-metal   (Metal 4 autotuner & structural search driver, metal/tune_metal.mm)
+#
+# Usage:
+#   scripts/build_mac.sh [--target all|mxfp4|tune]
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_TREE="${REPO_ROOT}/.build/tf-patched"
+BIN_DIR="${REPO_ROOT}/.build/bin"
+TARGET="all"
+
+MACOS_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET:-26.0}"
+ZIG_MACOS_TARGET="aarch64-macos.${MACOS_DEPLOYMENT_TARGET}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target) TARGET="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1 (expected --target all|mxfp4|tune)" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "ERROR: build_mac.sh must be run on macOS (Apple Silicon)." >&2
+  exit 1
+fi
+
+command -v xcrun >/dev/null 2>&1 || { echo "ERROR: Full Xcode + Metal Toolchain required (xcrun metal)." >&2; exit 1; }
+mkdir -p "${BIN_DIR}"
+
+build_tune_metal() {
+  echo "[build_mac] Building hybridafd-tune-metal (metal/tune_metal.mm, macOS >= ${MACOS_DEPLOYMENT_TARGET})..."
+  (
+    cd "${REPO_ROOT}"
+    /usr/bin/clang++ -O3 -std=c++17 -fobjc-arc "-mmacosx-version-min=${MACOS_DEPLOYMENT_TARGET}" \
+      "-ffile-prefix-map=${REPO_ROOT}=." \
+      -framework Metal -framework Foundation \
+      metal/tune_metal.mm -o "${BIN_DIR}/hybridafd-tune-metal"
+  )
+  strip "${BIN_DIR}/hybridafd-tune-metal"
+  echo "[build_mac] Built: ${BIN_DIR}/hybridafd-tune-metal"
+}
+
+if [[ "${TARGET}" == "tune" ]]; then
+  build_tune_metal
+  exit 0
+fi
+
+command -v zig >/dev/null 2>&1 || { echo "ERROR: zig not found in PATH." >&2; exit 1; }
+bash "${REPO_ROOT}/scripts/bootstrap.sh" --out "${BUILD_TREE}"
+
+build_mxfp4() {
+  echo "[build_mac] Building hybridafd-mac-worker (MXFP4/NVFP4, ReleaseFast, ${ZIG_MACOS_TARGET})..."
+  (cd "${BUILD_TREE}" && zig build "-Dtarget=${ZIG_MACOS_TARGET}" -Doptimize=ReleaseFast dsv41-mac-moe-worker)
+  cp "${BUILD_TREE}/zig-out/bin/dsv41-mac-moe-worker" "${BIN_DIR}/hybridafd-mac-worker"
+  strip "${BIN_DIR}/hybridafd-mac-worker"
+  echo "[build_mac] Built: ${BIN_DIR}/hybridafd-mac-worker"
+}
+
+
+case "${TARGET}" in
+  all)
+    build_mxfp4
+    build_tune_metal
+    ;;
+  mxfp4)  build_mxfp4 ;;
+  *)
+    echo "ERROR: unknown --target '${TARGET}' (expected all|mxfp4|tune)" >&2
+    exit 2
+    ;;
+esac

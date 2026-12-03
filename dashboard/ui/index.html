@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HybridAFD Dashboard</title>
+<link rel="stylesheet" href="/styles/tokens.css" />
+</head>
+<body>
+<header>
+  <div class="hrow">
+    <div class="brand">
+      <svg width="31" height="24" viewBox="0 0 36 28" aria-hidden="true">
+        <rect x="2.5" y="3.5" width="8.5" height="9" rx="1.2" fill="none" stroke="var(--node-0-t)" stroke-width="2.0"/>
+        <rect x="2.5" y="15.5" width="8.5" height="9" rx="1.2" fill="none" stroke="var(--node-2-t)" stroke-width="2.0"/>
+        <path d="M12.5 11 H17.5 M12.5 17 H17.5" stroke="var(--wire-t)" stroke-width="2.1" stroke-linecap="round"/>
+        <rect x="19" y="3.5" width="14.5" height="21" rx="2.0" fill="none" stroke="var(--node-1-t)" stroke-width="2.0"/>
+        <rect x="22.5" y="19.5" width="4.5" height="1.8" rx="0.9" fill="var(--node-1-t)"/>
+        <circle cx="30" cy="20.4" r="1.1" fill="var(--node-1-t)"/>
+      </svg>
+      <b>HybridAFD</b><i>DASHBOARD</i>
+    </div>
+    <div class="seam" id="seam"></div>
+    <div class="hctl" id="hctl"></div>
+  </div>
+  <nav role="tablist" id="nav"></nav>
+</header>
+<main>
+  <section class="tab" id="tab-console"></section>
+  <section class="tab" id="tab-bench"></section>
+</main>
+<div id="tip" role="tooltip"></div>
+<div id="aria-live" aria-live="polite" style="position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden"></div>
+<script type="module">
+import {
+  $, h, fmt, fint, pct, SER_COLS, panel,
+  activeNodes, coordNodes, coordDevices, workerNodes, nodeColorMap,
+  intraCoordLink, afdLinks, peerWorkerLinks, linkMedium,
+  runPeakConc, runLcEntry, pickInitialPinned,
+} from "/components/core.js";
+import { TILE_BY_ID } from "/components/registry.js";
+import { render as renderGuards } from "/components/guards.js";
+
+// ───────────────────────── Application State ─────────────────────────
+function initTheme() {
+  try {
+    const qp = new URLSearchParams(location.search).get("theme");
+    if (qp === "light" || qp === "dark") return qp;
+    const saved = localStorage.getItem("hybridafd_theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch (_) {}
+  return matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+const App = {
+  theme: initTheme(),
+  tab: location.hash === "#bench" ? "bench" : "console",
+  animate: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+  scopeSec: 60,
+  scopeHold: false,
+  snapshot: null,
+  catalog: null,
+  telemetry: { seq: 0, topoVer: 0, planes: null, topology: null, engine_meta: null, samples: [] },
+  lastBurstStep: null,
+  lastBurstAt: 0,
+  wfAxisMax: 0,
+  wfAxisPeakAt: 0,
+  lastPanelRenderMs: 0,
+  lastRenderedState: null,
+  phi: 0,
+  lastFrameMs: performance.now(),
+  visible: !document.hidden,
+  filters: { model: "ALL", rig: "ALL", quant: "ALL", drafter: "ALL", policy: "ALL", hideBundled: false, q: "", sort: "code_desc" },
+  selectedIds: [],
+  inspectedId: null,
+  selectionInitialized: false,
+};
+document.documentElement.dataset.theme = App.theme;
+const TABS = [["console", "Live Console"], ["bench", "Benchmarks"]];
+
+let activeFabricHandle = null;
+let consoleScopeMount = null;
+
+function activeTopology() {
+  return App.telemetry.topology || App.snapshot?.topology || null;
+}
+function getLatestSample() {
+  const arr = App.telemetry.samples;
+  return arr.length ? arr[arr.length - 1] : null;
+}
+
+// ───────────────────────── Header & Navigation ─────────────────────────
+function renderChrome() {
+  const topo = activeTopology();
+  const snap = App.snapshot || {};
+  const ns = activeNodes(topo);
+  const links = topo?.links || [];
+  const cMap = nodeColorMap(topo);
+  const planes = App.telemetry.planes || {};
+  const coordOk = planes.coordinator ? (planes.coordinator.ok || planes.api?.ok) : snap.engine?.reachable;
+  const workerPlanes = planes.workers || {};
+
+  const seamKids = [];
+  if (ns.length) {
+    const cNodes = coordNodes(topo);
+    const multiCoordNodes = cNodes.length > 1;
+    const aLks = afdLinks(topo);
+    const pLks = peerWorkerLinks(topo);
+    const tpLk = intraCoordLink(topo);
+    const linkKey = (l) => l ? `${l.label || ""}|${l.transport || ""}|${l.link_gbps || ""}` : "";
+    let lastAfdKey = "";
+    const pushLinkPill = (lk) => {
+      const ltxt = lk.label || lk.transport.toUpperCase();
+      const med = linkMedium(lk);
+      const lCol = (med === "rdma" || med === "tb5") ? "color:var(--cyan)" : (med === "pcie" ? "color:var(--node-0-t)" : "");
+      seamKids.push(h("span", { class: "link-pill", style: lCol, text: `⇄ ${ltxt} ⇄` }));
+    };
+    ns.forEach((n, idx) => {
+      const st = snap.node_status?.[n.id];
+      const online = n.role === "coordinator" ? coordOk : (workerPlanes[n.id]?.ok || st?.reachable);
+      const devTxt = n.gpus && n.gpus > 1 ? `${n.gpus}× ${n.label.replace(/^\d+×\s*/, "")}` : n.label;
+      // Only attach inline intra badge when a single coordinator node represents gpus > 1
+      const inlineIntra = (n.role === "coordinator" && !multiCoordNodes && tpLk) ? tpLk : null;
+      seamKids.push(h("span", { class: "node-pill", title: `${n.device} (${n.memory_type || n.kind})${inlineIntra ? " · " + inlineIntra.label : ""}` },
+        h("span", { class: "dot", style: `background:${online ? cMap[n.id].bright : "var(--ink-4)"}` }),
+        h("span", { text: devTxt }),
+        inlineIntra ? h("span", { class: "mono", style: `color:${linkMedium(inlineIntra) === "rdma" ? "var(--cyan)" : "var(--node-0-t)"};font-size:10px`, text: inlineIntra.label }) : null,
+        h("span", { class: "mono", style: "color:var(--ink-3);font-size:10.5px", text: n.kind.toUpperCase() })
+      ));
+      if (idx < ns.length - 1) {
+        const nextN = ns[idx + 1];
+        const bothCoord = n.role === "coordinator" && nextN.role === "coordinator";
+        const bothWorker = n.role !== "coordinator" && nextN.role !== "coordinator";
+        let lk = null;
+        if (bothCoord) {
+          lk = links.find((l) => (l.from === n.id && l.to === nextN.id) || (l.to === n.id && l.from === nextN.id)) || tpLk;
+        } else if (bothWorker) {
+          lk = pLks.find((l) => (l.from === n.id && l.to === nextN.id) || (l.to === n.id && l.from === nextN.id)) || null;
+        } else {
+          lk = aLks.find((l) => (l.from === n.id && l.to === nextN.id) || (l.to === n.id && l.from === nextN.id)) || aLks[0] || null;
+          if (lk) lastAfdKey = linkKey(lk);
+        }
+        if (lk) {
+          pushLinkPill(lk);
+        } else {
+          seamKids.push(h("span", { class: "link-pill", style: "color:var(--ink-3)", text: "+" }));
+          if (bothWorker) {
+            const nextAfd = aLks.find((l) => l.to === nextN.id || l.from === nextN.id);
+            if (nextAfd && linkKey(nextAfd) !== lastAfdKey) {
+              lastAfdKey = linkKey(nextAfd);
+              pushLinkPill(nextAfd);
+            }
+          }
+        }
+      }
+    });
+  } else {
+    seamKids.push(h("span", { class: "mono", style: "color:var(--ink-3)", text: "universal schema-driven cluster standby" }));
+  }
+  $("#seam").replaceChildren(...seamKids);
+
+  const mName = topo?.model?.name ? `${topo.model.name}${topo.model.quant && topo.model.quant !== "unknown" ? " · " + topo.model.quant : ""}` : "No live cluster";
+  const coordMode = planes.coordinator?.mode === "fast" ? "fast" : (planes.coordinator?.mode || "standby");
+  const activeWorkers = Object.values(workerPlanes).filter((w) => w && w.ok).length;
+  $("#hctl").replaceChildren(
+    h("span", { class: "chip", title: "Active live model & telemetry planes" },
+      h("i", { class: "led", style: `background:${coordOk ? "var(--node-0-t)" : "var(--ink-4)"}` }),
+      h("span", { text: mName }),
+      h("span", { style: "color:var(--ink-3)", text: `· ${coordOk ? coordMode : "offline"}${activeWorkers ? ` · ${activeWorkers}w` : ""}` })
+    ),
+    h("button", { class: "tbtn", title: "Set Bearer API key for --allow-lan", text: App.authRequired ? "API Key!" : "API Key", onclick: promptApiKey }),
+    h("button", { class: "tbtn", "aria-pressed": App.theme === "light", text: App.theme === "light" ? "Light" : "Dark", onclick: toggleTheme })
+  );
+  $("#nav").replaceChildren(...TABS.map(([id, name], i) =>
+    h("button", {
+      role: "tab",
+      "aria-selected": App.tab === id,
+      onclick: () => { App.tab = id; location.hash = id; renderChrome(); showTab(); if (id === "bench") renderBench(); else renderConsole(); },
+    }, h("em", { text: "0" + (i + 1) }), name)
+  ));
+}
+
+function toggleTheme() {
+  App.theme = App.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = App.theme;
+  try { localStorage.setItem("hybridafd_theme", App.theme); } catch (_) {}
+  renderChrome();
+  if (App.tab === "console") renderConsole();
+  else renderBench();
+}
+
+function showTab() {
+  for (const [id] of TABS) $("#tab-" + id).classList.toggle("on", id === App.tab);
+}
+
+// ───────────────────────── Tab 01 · Live Console ─────────────────────────
+function kpiTile(label, value, unit, detail, key, stale) {
+  return h("div", { class: "tile" + (stale ? " stale" : "") },
+    h("div", { class: "lab" }, key ? h("i", { class: "key", style: `background:${key}` }) : null, label),
+    h("div", { class: "v" }, value, unit ? h("small", { text: unit }) : null),
+    h("div", { class: "d", text: detail || "" })
+  );
+}
+
+function renderRail(S, stepData, burstAgeS) {
+  const topo = activeTopology(), snap = App.snapshot || {};
+  const eng = App.telemetry.engine_meta || snap.engine || {};
+  const maxSlots = eng.max_slots ?? 16, maxCtx = eng.max_context ?? 131072;
+  const aLks = afdLinks(topo);
+  const primaryLinkG = aLks[0]?.link_gbps || (topo?.links || [])[0]?.link_gbps || 10;
+  const drafter = topo?.model?.drafter || null;
+  const state = S ? S.state : "offline";
+  const running = S?.requests?.running ?? 0;
+  const stale = Boolean(S && !S.step && stepData);
+  const rail = h("div", { class: "panel rail c12" });
+
+  const tokStr = (S && S.tok_s != null && state === "active") ? fmt(S.tok_s, 1) : "—";
+  rail.append(h("div", {},
+    h("div", { class: "lab" }, h("i", { class: "key", style: "background:var(--tok-t)" }), "Decode throughput"),
+    h("div", { class: "hero", style: "margin-top:8px" },
+      h("div", { class: "v", text: tokStr }),
+      h("div", { class: "u" }, "TOK/S", h("br"), h("span", { style: "color:var(--ink-2)", text: state.toUpperCase() }))
+    )
+  ));
+
+  const m = stepData?.ms || null;
+  const suffix = stale ? `burst avg · ${fmt(burstAgeS, 0)} s ago` : null;
+  const wEntries = Object.entries(S?.workers || {});
+  const firstW = wEntries[0]?.[1] || null;
+  const firstWNode = wEntries.length ? activeNodes(topo).find((n) => n.id === wEntries[0][0]) : workerNodes(topo)[0];
+  const workerLbl = firstWNode ? `${firstWNode.label} / RPC` : "Worker / RPC";
+
+  if (m) {
+    const winRate = stepData.windows / Math.max(0.05, (stepData.span_ms || 250) / 1000);
+    const rows = stepData.rows_per_window, toks = stepData.toks_per_window;
+    const tx = stepData.wire?.tx_gbps || 0, fl = stepData.wire?.flight_gbps_dir || 0;
+    const gpuUs = firstW?.gpu_us_per_rpc ?? (m.worker_gpu * 1000 / Math.max(1, stepData.rpcs_per_window));
+    rail.append(
+      kpiTile("Step wall", fmt(m.wall, 1), "ms", suffix || `${fmt(winRate, 1)} windows/s · C=${running}`, null, stale),
+      kpiTile(drafter ? `${drafter.name} rows → tok` : "Rows / window", toks != null ? `${fmt(rows, 1)} → ${fmt(toks, 1)}` : fmt(rows, 1), "", suffix || (toks != null ? `${pct(toks / Math.max(1e-6, rows))} accepted` : "active rows / step"), "var(--tok-t)", stale),
+      kpiTile("Hidden by overlap", pct(stepData.hidden_ratio), "", suffix || `${fmt(m.hidden, 1)} of ${fmt(m.wire_rtt, 1)} ms RTT hidden`, "var(--wire-t)", stale),
+      kpiTile("Wire / direction", fmt(tx, 2), "Gbps avg", suffix || (tx > 0.005 ? `${fmt(fl, 1)} Gbps in flight · ${fmt(primaryLinkG / tx, 0)}× headroom` : "lanes quiet"), "var(--wire-t)", stale),
+      kpiTile(workerLbl, gpuUs ? fint(gpuUs) : "—", "µs", firstW?.keephot ? `keepHot ${firstW.keephot}` : `${wEntries.length || 1} worker(s)`, "var(--node-1-t)", false),
+      kpiTile("Cluster", `${activeNodes(topo).length} nodes`, "", `${topo?.placement?.spec || "standby"} · C=${running}/${maxSlots} · ${fint(maxCtx)} ctx`)
+    );
+  } else {
+    const gpuUs = firstW?.gpu_us_per_rpc ?? firstW?.rtt_us_per_rpc ?? null;
+    rail.append(
+      kpiTile("Step wall", "—", "ms", state === "prefill" ? "prefill in progress" : "waiting for decode windows"),
+      kpiTile(drafter ? `${drafter.name} (×${drafter.block || "?"})` : "Drafter", drafter ? "armed" : "none", "", drafter ? "speculative verification ready" : "undrafted decode", "var(--tok-t)"),
+      kpiTile("Hidden by overlap", "—", "", "derived from /afd_stats counters", "var(--wire-t)"),
+      kpiTile("Wire / direction", "0.00", "Gbps avg", "lanes quiet", "var(--wire-t)"),
+      kpiTile(workerLbl, gpuUs ? fint(gpuUs) : "—", "µs", firstW?.keephot ? `keepHot ${firstW.keephot}` : (wEntries.length ? `${wEntries.length} worker(s) reporting` : "worker standby"), "var(--node-1-t)"),
+      kpiTile("Cluster", `${activeNodes(topo).length} nodes`, "", `${topo?.placement?.spec || "standby"} · C=${running}/${maxSlots} · ${fint(maxCtx)} ctx`)
+    );
+  }
+  return rail;
+}
+
+function renderConsole(scopeOnly = false) {
+  const root = $("#tab-console");
+  const topo = activeTopology();
+  const Sraw = getLatestSample();
+  if (Sraw && Sraw.step && Sraw.step.ms) {
+    App.lastBurstStep = Sraw.step;
+    App.lastBurstAt = Date.now();
+  }
+  const makeScope = () => TILE_BY_ID.live_scope.render({
+    topology: topo,
+    samples: App.telemetry.samples,
+    scopeSec: App.scopeSec,
+    scopeHold: App.scopeHold,
+    onScopeSec: (sec) => { App.scopeSec = sec; renderConsole(); },
+    onScopeHold: () => { App.scopeHold = !App.scopeHold; renderConsole(); },
+    cls: "c9",
+  });
+
+  if (scopeOnly && consoleScopeMount && consoleScopeMount.isConnected) {
+    const nextScope = makeScope();
+    consoleScopeMount.replaceWith(nextScope);
+    consoleScopeMount = nextScope;
+    return;
+  }
+
+  const stepData = (Sraw && Sraw.step && Sraw.step.ms) ? Sraw.step : App.lastBurstStep;
+  const burstAgeS = App.lastBurstAt ? (Date.now() - App.lastBurstAt) / 1000 : 0;
+  if (stepData?.ms) {
+    const rawMax = Math.max(stepData.ms.work || 0, stepData.ms.wall || 0) * 1.08;
+    const nowWf = Date.now();
+    if (!App.wfAxisMax || rawMax > App.wfAxisMax || (nowWf - App.wfAxisPeakAt) > 6000) {
+      App.wfAxisMax = rawMax;
+      App.wfAxisPeakAt = nowWf;
+    }
+  }
+
+  const fabricEl = TILE_BY_ID.live_fabric.render({
+    topology: topo,
+    snapshot: App.snapshot,
+    sample: Sraw,
+    stepData,
+    animate: App.animate,
+    phi: App.phi,
+    onToggleAnimate: () => { App.animate = !App.animate; renderConsole(); },
+    cls: "c12",
+  });
+  activeFabricHandle = fabricEl._fabricHandle || null;
+
+  const waterfallEl = TILE_BY_ID.live_step_anatomy.render({
+    topology: topo,
+    sample: Sraw,
+    stepData,
+    wfAxisMax: App.wfAxisMax,
+    cls: "c8",
+  });
+
+  const guardsEl = renderGuards({
+    topology: topo,
+    snapshot: App.snapshot,
+    sample: Sraw,
+    planes: App.telemetry.planes,
+    cls: "c4",
+  });
+
+  consoleScopeMount = makeScope();
+
+  const ceilingsEl = TILE_BY_ID.live_ceilings.render({
+    topology: topo,
+    snapshot: App.snapshot,
+    sample: Sraw,
+    cls: "c3",
+  });
+
+  root.replaceChildren(
+    renderRail(Sraw, stepData, burstAgeS),
+    fabricEl,
+    waterfallEl,
+    guardsEl,
+    consoleScopeMount,
+    ceilingsEl
+  );
+  App.lastPanelRenderMs = performance.now();
+  App.lastRenderedState = Sraw ? Sraw.state : null;
+}
+
+// ───────────────────────── Tab 02 · Benchmarks Explorer ─────────────────────────
+function getFilteredRuns() {
+  const runs = App.catalog?.runs || [];
+  const f = App.filters;
+  const q = f.q.trim().toLowerCase();
+  const out = runs.filter((r) => {
+    const m = r.topology?.model || {}, cfg = r.config || {}, rig = r.rig || {};
+    if (f.model !== "ALL" && m.name !== f.model) return false;
+    if (f.rig !== "ALL" && rig.short_name !== f.rig) return false;
+    if (f.quant !== "ALL" && m.quant !== f.quant) return false;
+    if (f.drafter !== "ALL" && (cfg.drafter_name || "None") !== f.drafter) return false;
+    if (f.policy !== "ALL" && cfg.split_policy !== f.policy) return false;
+    if (f.hideBundled && (r.source?.origin || "bundled") === "bundled") return false;
+    if (q && !`${r.title} ${m.name} ${m.quant} ${rig.name} ${cfg.split_label} ${cfg.drafter_name || ""}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const val = (r) => {
+    if (f.sort === "code_desc") return r.metrics?.c1?.code_tok_s ?? r.metrics?.c1?.pooled_tok_s ?? -1;
+    if (f.sort === "rw_desc") return r.metrics?.c1?.rewrite?.decode_tok_s ?? -1;
+    if (f.sort === "conc_desc") return runPeakConc(r)?.agg_tok_s ?? -1;
+    if (f.sort === "lc32_desc") return runLcEntry(r, 32)?.cold_decode_tok_s ?? -1;
+    if (f.sort === "lc131_desc") return runLcEntry(r, 131)?.cold_decode_tok_s ?? -1;
+    return Date.parse(r.timestamp_utc || 0) || 0;
+  };
+  out.sort((a, b) => val(b) - val(a));
+  return out;
+}
+
+function renderBench() {
+  const root = $("#tab-bench"), cat = App.catalog;
+  if (!cat) {
+    root.replaceChildren(panel("c12", "Benchmarks", "discovering receipts...", []));
+    return;
+  }
+  const allRuns = cat.runs || [];
+  if (!App.selectionInitialized && allRuns.length) {
+    App.selectedIds = pickInitialPinned(allRuns);
+    App.inspectedId = App.selectedIds[0] || allRuns[0].id;
+    App.selectionInitialized = true;
+  }
+  const visiblePool = App.filters.hideBundled
+    ? allRuns.filter((r) => (r.source?.origin || "bundled") !== "bundled")
+    : allRuns;
+  const filtered = getFilteredRuns();
+  const selRuns = App.selectedIds.map((id) => visiblePool.find((r) => r.id === id)).filter(Boolean);
+  const colorById = {};
+  selRuns.forEach((r, idx) => { colorById[r.id] = SER_COLS[idx % SER_COLS.length]; });
+
+  root.replaceChildren();
+
+  // 1. Dynamic Filter & Sort Bar
+  const fac = cat.facets || {};
+  const mkSel = (lbl, key, opts) => h("label", {}, lbl,
+    h("select", { onchange: (e) => { App.filters[key] = e.target.value; renderBench(); } },
+      h("option", { value: "ALL", selected: App.filters[key] === "ALL", text: "All" }),
+      ...(opts || []).map((v) => h("option", { value: v, selected: App.filters[key] === v, text: v }))
+    )
+  );
+  const fPan = panel("c12", "Multi-System Benchmark Explorer", `${filtered.length} of ${allRuns.length} discovered runs · ${fac.models?.length || 0} models · ${fac.rigs?.length || 0} rigs`, [
+    h("span", { class: "chip", text: `${selRuns.length} / 6 pinned for comparison` }),
+    h("button", {
+      class: "tbtn" + (App.filters.hideBundled ? " on" : ""),
+      text: App.filters.hideBundled ? "Bundled: Hidden" : "Hide bundled",
+      title: "Hide reference receipts bundled with the repository (show only your local runs)",
+      onclick: () => { App.filters.hideBundled = !App.filters.hideBundled; renderBench(); },
+    }),
+    h("button", { class: "tbtn", text: "Refresh receipts", onclick: () => fetchBenchmarks(true) }),
+  ]);
+  fPan.append(h("div", { class: "fbar" },
+    mkSel("Model", "model", fac.models),
+    mkSel("Hardware Rig", "rig", fac.rigs),
+    mkSel("Quant", "quant", fac.quants),
+    mkSel("Drafter", "drafter", fac.drafters),
+    mkSel("Split Policy", "policy", fac.split_policies),
+    h("label", {}, "Sort By",
+      h("select", { onchange: (e) => { App.filters.sort = e.target.value; renderBench(); } },
+        ...[["code_desc", "C=1 Code tok/s"], ["rw_desc", "C=1 Rewrite tok/s"], ["conc_desc", "Peak Conc Agg"], ["lc32_desc", "32K Decode"], ["lc131_desc", "131K Decode"], ["newest", "Newest"]].map(([v, l]) =>
+          h("option", { value: v, selected: App.filters.sort === v, text: l })
+        )
+      )
+    ),
+    h("label", {}, "Search", h("input", { type: "search", placeholder: "filter model, split, rig...", value: App.filters.q, oninput: (e) => { App.filters.q = e.target.value; renderBench(); } })),
+    h("button", { class: "tbtn", style: "margin-top:12px", text: "Reset", onclick: () => { App.filters = { model: "ALL", rig: "ALL", quant: "ALL", drafter: "ALL", policy: "ALL", hideBundled: false, q: "", sort: "code_desc" }; renderBench(); } })
+  ));
+  const benchCmd = "python3 bench/run_bench.py --url http://127.0.0.1:8090 --out benchmarks/receipts/my_run.json";
+  const copyBtn = h("button", { class: "tbtn", type: "button", text: "Copy CLI" });
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(benchCmd);
+      copyBtn.textContent = "Copied";
+      setTimeout(() => { copyBtn.textContent = "Copy CLI"; }, 1400);
+    } catch (_) {
+      window.prompt("Copy benchmark command:", benchCmd);
+    }
+  });
+  fPan.append(
+    h("div", { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding:8px 10px;border:1px solid var(--hair);border-radius:6px;background:var(--well)" },
+      h("span", { class: "mono", style: "color:var(--ink-3);font-size:11px;text-transform:uppercase;letter-spacing:.06em", text: "Run Benchmark" }),
+      h("code", { class: "mono", style: "flex:1;min-width:240px;font-size:11.5px;color:var(--ink-1);overflow-x:auto;white-space:nowrap", text: benchCmd }),
+      copyBtn
+    )
+  );
+  if (cat.pairs && cat.pairs.length) {
+    const ps = h("div", { class: "pair-strip" });
+    cat.pairs.forEach((p) => {
+      ps.append(h("div", { class: "pair-card" },
+        `${p.model} (${p.split_label}) · ${p.drafter_name}: `,
+        h("b", { text: p.speedup_x ? `${fmt(p.speedup_x, 2)}×` : "paired" }),
+        ` (${fmt(p.undrafted_code_tok_s, 1)} → ${fmt(p.drafted_code_tok_s, 1)} tok/s${p.sha_matched ? ` · SHA ${p.sha_matched}` : ""})`
+      ));
+    });
+    fPan.append(ps);
+  }
+  root.append(fPan);
+
+  // 2. Overview Leaderboard
+  root.append(TILE_BY_ID.bench_leaderboard.render({
+    runs: filtered,
+    selectedIds: App.selectedIds,
+    inspectedId: App.inspectedId,
+    colorById,
+    cls: "c12",
+    onInspect: (id) => { App.inspectedId = id; renderBench(); },
+    onTogglePin: (id, checked) => {
+      if (checked) {
+        if (App.selectedIds.length >= 6) App.selectedIds.shift();
+        App.selectedIds.push(id);
+      } else {
+        App.selectedIds = App.selectedIds.filter((x) => x !== id);
+      }
+      renderBench();
+    },
+  }));
+
+  // 3. Universal Fabric Topology Inspector + Canonical Summary Card (/api/card/<run_id>.svg)
+  const inspRun = visiblePool.find((r) => r.id === App.inspectedId) || filtered[0] || visiblePool[0] || null;
+  if (inspRun && inspRun.topology) {
+    root.append(TILE_BY_ID.bench_topology.render({
+      run: inspRun,
+      showSummaryCard: true,
+      cls: "c12",
+    }));
+  }
+
+  // 4. Side-by-Side Comparison Stage (2..6 pinned runs)
+  if (!selRuns.length) {
+    root.append(panel("c12", "Side-by-Side Comparison", "pin 2–6 runs in the table above to render comparison charts", []));
+    return;
+  }
+
+  const leg = h("div", { class: "panel c12", style: "display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center" },
+    h("span", { class: "lab", text: "Pinned Comparison Set" }),
+    ...selRuns.map((r) => h("span", { style: "display:inline-flex;align-items:center;gap:6px;font:12px var(--f-ui)" },
+      h("i", { class: "pin-dot", style: `background:${colorById[r.id]};margin:0` }),
+      h("b", { text: r.title }),
+      h("span", { class: "mono", style: "color:var(--ink-3);font-size:10.5px", text: `(${r.rig?.short_name || ""})` })
+    ))
+  );
+  root.append(
+    leg,
+    TILE_BY_ID.bench_c1_suite.render({ runs: selRuns, colorById, cls: "c12" }),
+    TILE_BY_ID.bench_concurrency.render({ runs: selRuns, colorById, cls: "c6" }),
+    TILE_BY_ID.bench_long_context.render({ runs: selRuns, colorById, cls: "c6" }),
+    TILE_BY_ID.bench_memory.render({ runs: selRuns, colorById, cls: "c6" }),
+    TILE_BY_ID.bench_step_rpc.render({ runs: selRuns, colorById, cls: "c6" }),
+    TILE_BY_ID.bench_roofline.render({ runs: selRuns, colorById, cls: "c12" })
+  );
+}
+
+// ───────────────────────── Polling & Lifecycle ─────────────────────────
+const API_KEY_STORAGE = "hybridafd_dashboard_api_key";
+function getApiKey() {
+  try { return sessionStorage.getItem(API_KEY_STORAGE) || ""; } catch (_) { return ""; }
+}
+function promptApiKey() {
+  const cur = getApiKey();
+  const next = window.prompt("Enter HYBRIDAFD_API_KEY (stored in sessionStorage for Bearer auth):", cur);
+  if (next === null) return;
+  try {
+    const trimmed = next.trim();
+    if (trimmed) sessionStorage.setItem(API_KEY_STORAGE, trimmed);
+    else sessionStorage.removeItem(API_KEY_STORAGE);
+  } catch (_) {}
+  App.authRequired = false;
+  fetchSnapshot(true);
+  fetchBenchmarks(true);
+  pollTelemetry();
+}
+async function apiFetch(url) {
+  const headers = {};
+  const key = getApiKey();
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const r = await fetch(url, { cache: "no-store", headers });
+  if (r.status === 401) {
+    App.authRequired = true;
+    renderChrome();
+  } else if (r.ok && App.authRequired) {
+    App.authRequired = false;
+  }
+  return r;
+}
+async function fetchSnapshot(force = false) {
+  try {
+    const r = await apiFetch("/api/snapshot" + (force ? "?force=1" : ""));
+    if (r.ok) { App.snapshot = await r.json(); renderChrome(); if (App.tab === "console") renderConsole(); }
+  } catch (_) {}
+}
+async function fetchBenchmarks(force = false) {
+  try {
+    const r = await apiFetch("/api/benchmarks" + (force ? "?refresh=1" : ""));
+    if (r.ok) { App.catalog = await r.json(); if (App.tab === "bench") renderBench(); }
+  } catch (_) {}
+}
+async function pollTelemetry() {
+  if (!App.visible || App.scopeHold || App.tab !== "console") return;
+  try {
+    const q = App.telemetry.seq
+      ? `?since=${App.telemetry.seq}&limit=240&topo_ver=${App.telemetry.topoVer || 0}`
+      : "?limit=240&static=1";
+    const r = await apiFetch("/api/telemetry" + q);
+    if (!r.ok) return;
+    const d = await r.json();
+    App.telemetry.planes = d.planes;
+    if (d.topo_ver) App.telemetry.topoVer = d.topo_ver;
+    if (d.topology) App.telemetry.topology = d.topology;
+    if (d.engine_meta) App.telemetry.engine_meta = d.engine_meta;
+    if (d.gap) App.telemetry.samples = d.samples || [];
+    else if (d.samples && d.samples.length) {
+      App.telemetry.samples.push(...d.samples);
+      if (App.telemetry.samples.length > 2400) App.telemetry.samples = App.telemetry.samples.slice(-2400);
+    }
+    for (const smp of (d.samples || [])) {
+      if (smp && smp.step && smp.step.ms) { App.lastBurstStep = smp.step; App.lastBurstAt = smp.t_ms || Date.now(); }
+    }
+    if (d.seq_head) App.telemetry.seq = d.seq_head;
+    renderChrome();
+    const curState = getLatestSample()?.state || null;
+    const nowP = performance.now();
+    const needFull = !App.lastPanelRenderMs || curState !== App.lastRenderedState || (nowP - App.lastPanelRenderMs) >= 900;
+    renderConsole(!needFull);
+  } catch (_) {}
+}
+
+function animLoop(now) {
+  const dt = now - App.lastFrameMs;
+  App.lastFrameMs = now;
+  if (App.visible && App.tab === "console" && App.animate && activeFabricHandle?.ctxState?.active) {
+    App.phi = (App.phi + dt / 3200) % 1;
+    activeFabricHandle.paint(App.phi);
+  }
+  requestAnimationFrame(animLoop);
+}
+
+document.addEventListener("visibilitychange", () => { App.visible = !document.hidden; });
+document.addEventListener("keydown", (e) => {
+  if (e.target && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+  if (e.key === "1") { App.tab = "console"; location.hash = "console"; renderChrome(); showTab(); renderConsole(); }
+  else if (e.key === "2") { App.tab = "bench"; location.hash = "bench"; renderChrome(); showTab(); renderBench(); }
+  else if (e.key === "h" || e.key === "H") { App.scopeHold = !App.scopeHold; if (App.tab === "console") renderConsole(); }
+  else if (e.key === "t" || e.key === "T") toggleTheme();
+});
+addEventListener("resize", () => {
+  clearTimeout(renderConsole._rt);
+  renderConsole._rt = setTimeout(() => { if (App.tab === "console") renderConsole(); }, 120);
+});
+
+renderChrome();
+showTab();
+Promise.all([fetchSnapshot(true), fetchBenchmarks()]).then(() => {
+  if (App.tab === "console") { renderConsole(); pollTelemetry(); }
+  else renderBench();
+});
+setInterval(pollTelemetry, 500);
+setInterval(() => { if (App.visible && App.tab === "console") fetchSnapshot(false); }, 6000);
+requestAnimationFrame(animLoop);
+</script>
+</body>
+</html>

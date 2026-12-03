@@ -1,0 +1,570 @@
+{
+  "schema_version": "hybridafd.tuning.v1",
+  "source": "live_tuned_sm121",
+  "chip": "NVIDIA GB10",
+  "chip_slug": "sm_121",
+  "quant": "mxfp4_g32",
+  "memcpy_floor_gbps": 224.2494,
+  "shapes": {
+    "dsv41_decode": {
+      "hidden": 5120,
+      "inter": 2304,
+      "topk": 6,
+      "num_experts": 384
+    },
+    "dsv41_prefill": {
+      "hidden": 5120,
+      "inter": 2304,
+      "topk": 6,
+      "num_experts": 384
+    }
+  },
+  "entries": [
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 8,
+      "N": 1280,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 1,
+        "sk": 1
+      },
+      "baseline_us": 10.592,
+      "tuned_us": 10.528,
+      "tuned_gbps": 622.4924,
+      "speedup_vs_baseline": 1.0061,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 16,
+      "N": 1280,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 2,
+        "sk": 1
+      },
+      "baseline_us": 18.656,
+      "tuned_us": 18.656,
+      "tuned_gbps": 351.2864,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 32,
+      "N": 1280,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1
+      },
+      "baseline_us": 28.992,
+      "tuned_us": 28.96,
+      "tuned_gbps": 226.2983,
+      "speedup_vs_baseline": 1.0011,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 8,
+      "N": 5120,
+      "K": 5120,
+      "cfg": {
+        "nw": 4,
+        "mt": 1,
+        "sk": 1
+      },
+      "baseline_us": 76.0,
+      "tuned_us": 75.168,
+      "tuned_gbps": 348.7442,
+      "speedup_vs_baseline": 1.0111,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 16,
+      "N": 5120,
+      "K": 5120,
+      "cfg": {
+        "nw": 4,
+        "mt": 2,
+        "sk": 1
+      },
+      "baseline_us": 83.168,
+      "tuned_us": 83.168,
+      "tuned_gbps": 315.1982,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 32,
+      "N": 5120,
+      "K": 5120,
+      "cfg": {
+        "nw": 4,
+        "mt": 4,
+        "sk": 1
+      },
+      "baseline_us": 134.4,
+      "tuned_us": 134.4,
+      "tuned_gbps": 195.0476,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 8,
+      "N": 5120,
+      "K": 2304,
+      "cfg": {
+        "nw": 4,
+        "mt": 1,
+        "sk": 1
+      },
+      "baseline_us": 16.16,
+      "tuned_us": 15.552,
+      "tuned_gbps": 758.5185,
+      "speedup_vs_baseline": 1.0391,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 16,
+      "N": 5120,
+      "K": 2304,
+      "cfg": {
+        "nw": 4,
+        "mt": 2,
+        "sk": 1
+      },
+      "baseline_us": 21.12,
+      "tuned_us": 20.224,
+      "tuned_gbps": 583.2912,
+      "speedup_vs_baseline": 1.0443,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_v3",
+      "batch": 32,
+      "N": 5120,
+      "K": 2304,
+      "cfg": {
+        "nw": 4,
+        "mt": 4,
+        "sk": 1
+      },
+      "baseline_us": 23.008,
+      "tuned_us": 23.008,
+      "tuned_gbps": 512.7121,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_dual_v3",
+      "batch": 8,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 1,
+        "sk": 1
+      },
+      "baseline_us": 14.656,
+      "tuned_us": 14.624,
+      "tuned_gbps": 627.3961,
+      "speedup_vs_baseline": 1.0022,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_dual_v3",
+      "batch": 16,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 2,
+        "sk": 1
+      },
+      "baseline_us": 24.96,
+      "tuned_us": 24.928,
+      "tuned_gbps": 368.0616,
+      "speedup_vs_baseline": 1.0013,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "fp8_decode_dual_v3",
+      "batch": 32,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1
+      },
+      "baseline_us": 53.6,
+      "tuned_us": 53.6,
+      "tuned_gbps": 171.1761,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_decode_v3",
+      "batch": 8,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 1,
+        "sk": 1
+      },
+      "baseline_us": 24.864,
+      "tuned_us": 24.864,
+      "tuned_gbps": 527.1557,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_decode_v3",
+      "batch": 16,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 2,
+        "sk": 1
+      },
+      "baseline_us": 31.072,
+      "tuned_us": 31.072,
+      "tuned_gbps": 421.8332,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_decode_v3",
+      "batch": 32,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1
+      },
+      "baseline_us": 41.6,
+      "tuned_us": 41.6,
+      "tuned_gbps": 315.0769,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_decode_sk_v3",
+      "batch": 8,
+      "N": 384,
+      "K": 5120,
+      "cfg": {
+        "nw": 2,
+        "mt": 1,
+        "sk": 8
+      },
+      "baseline_us": 9.632,
+      "tuned_us": 9.632,
+      "tuned_gbps": 408.2392,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_decode_sk_v3",
+      "batch": 16,
+      "N": 384,
+      "K": 5120,
+      "cfg": {
+        "nw": 2,
+        "mt": 2,
+        "sk": 8
+      },
+      "baseline_us": 13.76,
+      "tuned_us": 13.728,
+      "tuned_gbps": 286.4336,
+      "speedup_vs_baseline": 1.0023,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_decode_sk_v3",
+      "batch": 32,
+      "N": 384,
+      "K": 5120,
+      "cfg": {
+        "nw": 2,
+        "mt": 4,
+        "sk": 8
+      },
+      "baseline_us": 19.872,
+      "tuned_us": 19.872,
+      "tuned_gbps": 197.8744,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_prefill",
+      "op": "fp8_gemm_bm128_v3",
+      "batch": 256,
+      "N": 0,
+      "K": 0,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1,
+        "stages": 3
+      },
+      "baseline_us": 170.304,
+      "tuned_us": 164.32,
+      "tuned_gbps": 159.5326,
+      "speedup_vs_baseline": 1.0364,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_prefill",
+      "op": "bf16_gemm_v3",
+      "batch": 256,
+      "N": 0,
+      "K": 0,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1,
+        "stages": 3
+      },
+      "baseline_us": 61.792,
+      "tuned_us": 61.792,
+      "tuned_gbps": 212.1181,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_prefill",
+      "op": "moe_gu_prefill_v3f",
+      "batch": 128,
+      "N": 1152,
+      "K": 5120,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1,
+        "stages": 3
+      },
+      "baseline_us": 96.672,
+      "tuned_us": 93.824,
+      "tuned_gbps": 62.8649,
+      "speedup_vs_baseline": 1.0304,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_prefill",
+      "op": "moe_down_prefill_v3",
+      "batch": 128,
+      "N": 5120,
+      "K": 1152,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1,
+        "stages": 3
+      },
+      "baseline_us": 22.912,
+      "tuned_us": 22.88,
+      "tuned_gbps": 128.8951,
+      "speedup_vs_baseline": 1.0014,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_lm_head_decode",
+      "batch": 1,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 4,
+        "mt": 1,
+        "sk": 1,
+        "chunk_r": 4
+      },
+      "baseline_us": 185.76,
+      "tuned_us": 181.6,
+      "tuned_gbps": 230.9639,
+      "speedup_vs_baseline": 1.0229,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "bf16_lm_head_decode",
+      "batch": 8,
+      "N": 0,
+      "K": 5120,
+      "cfg": {
+        "nw": 4,
+        "mt": 1,
+        "sk": 1,
+        "chunk_r": 8
+      },
+      "baseline_us": 199.136,
+      "tuned_us": 198.784,
+      "tuned_gbps": 210.9981,
+      "speedup_vs_baseline": 1.0018,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "nvfp4_decode_v3",
+      "batch": 8,
+      "N": 0,
+      "K": 0,
+      "cfg": {
+        "nw": 8,
+        "mt": 1,
+        "sk": 1
+      },
+      "baseline_us": 508.576,
+      "tuned_us": 499.808,
+      "tuned_gbps": 14.7513,
+      "speedup_vs_baseline": 1.0175,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "nvfp4_decode_v3",
+      "batch": 16,
+      "N": 0,
+      "K": 0,
+      "cfg": {
+        "nw": 8,
+        "mt": 2,
+        "sk": 1
+      },
+      "baseline_us": 1017.056,
+      "tuned_us": 1008.096,
+      "tuned_gbps": 7.3136,
+      "speedup_vs_baseline": 1.0089,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "shape": "dsv41_decode",
+      "op": "nvfp4_decode_v3",
+      "batch": 32,
+      "N": 0,
+      "K": 0,
+      "cfg": {
+        "nw": 8,
+        "mt": 4,
+        "sk": 1
+      },
+      "baseline_us": 3059.4561,
+      "tuned_us": 2537.2479,
+      "tuned_gbps": 2.9058,
+      "speedup_vs_baseline": 1.2058,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    }
+  ]
+}

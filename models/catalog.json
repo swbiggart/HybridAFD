@@ -1,0 +1,154 @@
+{
+  "schema_version": "hybridafd.catalog.v1",
+  "release": {
+    "version": "0.1.0",
+    "source_submodule": "third_party/tensorfold",
+    "bootstrap_script": "scripts/bootstrap.sh",
+    "mac_build_script": "scripts/build_mac.sh",
+    "rtx_compose_file": "docker/docker-compose.yml",
+    "cuda_build_script": "scripts/build_cuda.sh"
+  },
+  "metal_workers": {
+    "hybridafd-metal-mxfp4": {
+      "name": "hybridafd-metal-mxfp4",
+      "description": "Apple Silicon Metal 4 / NAX routed-MoE worker for MXFP4 (UE8M0 g32) and NVFP4 (FP8 E4M3 g16 + tensor scale) models",
+      "os": "darwin",
+      "arch": "arm64",
+      "quant_families": [
+        "mxfp4",
+        "nvfp4"
+      ],
+      "install_relpath": ".build/bin/hybridafd-mac-worker",
+      "build_target": "mxfp4"
+    }
+  },
+  "cuda_targets": {
+    "sm_120": {
+      "arch": "sm_120",
+      "devices": [
+        "NVIDIA RTX 5090",
+        "NVIDIA RTX PRO 6000 Blackwell"
+      ],
+      "memory_type": "discrete_gddr7",
+      "dockerfile": "docker/Dockerfile"
+    },
+    "sm_121": {
+      "arch": "sm_121",
+      "devices": [
+        "NVIDIA DGX Spark GB10"
+      ],
+      "memory_type": "unified_cuda",
+      "dockerfile": "docker/Dockerfile"
+    }
+  },
+  "hardware_tiers": {
+    "workstation": {
+      "label": "Workstation (2x RTX PRO 6000 / 2x DGX Spark + 1\u20132x Mac Studio / M5 Max)",
+      "examples": [
+        "2x RTX PRO 6000 Blackwell (192 GiB) + 1\u20132x 512 GB M5 Ultra (10GbE / 4x TB5 RDMA / Dual 10GbE)",
+        "2x DGX Spark GB10 (256 GiB, 400G RoCEv2) + 128 GB M5 Max / 256 GB / 2x 96\u2013256 GB M5 Ultra"
+      ],
+      "hero_models": [
+        "deepseek-v41-flash"
+      ]
+    }
+  },
+  "kernel_deps": {
+    "shared_wire": [
+      "proto/afd_protocol.h",
+      "cuda/afd_client.h",
+      "cuda/afd_model_spec.h",
+      "cuda/zstd_wire.h",
+      "metal/tuning_loader.zig",
+      "cuda/tuning_table.cuh",
+      "tuning/defaults.json"
+    ],
+    "mxfp4": [
+      "metal/kernels/fp4_common.metal",
+      "metal/kernels/mxfp4_moe.metal",
+      "metal/kernels/baselines/mxfp4_baseline.metal",
+      "metal/afd_moe_worker.zig",
+      "cuda/kernels_sm120_common.cuh",
+      "cuda/kernels_sm120_v3.cuh",
+      "cuda/kernels_afd_dspark.cuh",
+      "tuning/apple_m5_max_mxfp4.json",
+      "tuning/apple_m5_ultra_mxfp4.json",
+      "tuning/sm_120_mxfp4.json",
+      "tuning/sm_121_mxfp4.json"
+    ]
+  },
+  "models": [
+    {
+      "slug": "deepseek-v41-flash",
+      "name": "DeepSeek-V4.1-Flash-1017 (MXFP4 Exact)",
+      "upstream_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "quant": "MXFP4",
+      "quant_family": "mxfp4",
+      "fp4_mode": "mxfp4",
+      "metal_worker": "hybridafd-metal-mxfp4",
+      "cuda_targets": [
+        "sm_120",
+        "sm_121"
+      ],
+      "hardware_tiers": [
+        "creator",
+        "workstation"
+      ],
+      "layers": 40,
+      "total_gib": 475.0,
+      "per_layer_gib": 6.884,
+      "mac_per_layer_gib": 6.73,
+      "base_coord_gib": 16.2,
+      "engram_gib": 188.83,
+      "min_local_layers": 0,
+      "max_local_layers": 26,
+      "default_local_layers": 20,
+      "drafter": {
+        "name": "Adaptive DSpark-7",
+        "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "block": 7,
+        "gib": 3.45,
+        "bundled": true
+      },
+      "placement_policy": "prefix",
+      "shard_layout": "per_layer",
+      "min_rtx_gib": 32.0,
+      "min_mac_gib": 128.0,
+      "min_host_ram_gib": 16.0,
+      "min_link_gbps": 2.5,
+      "default_context": 131072,
+      "default_slots": 8,
+      "kv_gib_per_131k_slot": 0.42,
+      "mac_512gb": {
+        "mac_wired_cap_gib": 440.0,
+        "min_rtx_gib": 32.0,
+        "min_local_layers": 0,
+        "max_context_tokens": 262144,
+        "max_slots": 16
+      },
+      "golden_shas": {
+        "rewrite_1k": "73cd0e8cdb2d5a46",
+        "rewrite_4k": "4cdfca8269c6327a",
+        "rewrite_8k": "74eb7da635226d2d"
+      },
+      "lab_only": false,
+      "public_release": "0.1.0",
+      "default_wire_format": "bf16",
+      "measured_receipts": [
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_nvme.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_dual10gbe_nvme.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_tcp_nvme.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_dual10gbe_dspark7.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_1mac_dspark7.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_nvme_engram.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
+        "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
+        "benchmarks/receipts/workstation_2spark_256g_deepseek_v41_flash_v2.json",
+        "benchmarks/receipts/workstation_2spark_2x96g_tb5_rdma_deepseek_v41_flash_v2.json",
+        "benchmarks/receipts/workstation_2spark_2x256g_tb5_rdma_deepseek_v41_flash_v2.json",
+        "benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json"
+      ]
+    }
+  ]
+}

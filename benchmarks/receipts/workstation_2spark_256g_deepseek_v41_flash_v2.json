@@ -1,0 +1,1012 @@
+{
+  "schema": "hybridafd.benchmark.v2",
+  "id": "workstation-2spark-256g-deepseek-v41-flash-v2-20261201",
+  "title": "DeepSeek-V4.1-Flash (MXFP4 + Adaptive DSpark-7 + 24T NVMe Engram) · 2× DGX Spark GB10 (400G RoCEv2 TP=2) + 1× 512 GB M5 Ultra (sim-256 GB cap, 2.5 GbE, K=20)",
+  "timestamp_utc": "2026-12-01T10:22:41Z",
+  "kernel_fingerprint": "bc2ebbab9703c726",
+  "tags": [
+    "workstation",
+    "2-spark",
+    "sim-256gb",
+    "m5-ultra",
+    "2.5gbe",
+    "dspark-7",
+    "nvme-engram",
+    "warm-prefix-cache",
+    "exact-parity",
+    "gate5-certified"
+  ],
+  "rig": {
+    "id": "2x-dgx-spark-gb10+1x-sim-256gb-m5-ultra-v2",
+    "name": "2× DGX Spark GB10 (400G RoCEv2 TP=2, 243 GiB) + 1× 512 GB M5 Ultra (sim-256 GB cap, 2.5 GbE, K=20)",
+    "short_name": "2× DGX Spark + sim-256G Ultra (v2)",
+    "interconnects": [
+      "400 Gb/s RoCEv2 RDMA (Spark Rank 0 <-> Spark Rank 1)",
+      "2.5 GbE TCP (MTU 1500, Spark Rank 0 <-> M5 Ultra)"
+    ],
+    "node_count": 3,
+    "simulated": {
+      "target": "256 GB M5 Ultra",
+      "cap_gib": 215.0,
+      "host_device": "512 GB M5 Ultra (identical 1,228 GB/s bus)"
+    }
+  },
+  "topology": {
+    "schema": "hybridafd.topology.v1",
+    "model": {
+      "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "name": "DeepSeek-V4.1-Flash",
+      "family": "deepseek_v41",
+      "quant": "MXFP4 (UE8M0 g32) + FP8",
+      "quant_family": "mxfp4",
+      "params_total_b": 685.0,
+      "params_active_b": 37.0,
+      "layers": 40,
+      "hidden": 5120,
+      "experts": 384,
+      "topk": 6,
+      "wire_req_bytes": 10304,
+      "wire_resp_bytes": 10240,
+      "drafter": {
+        "name": "Adaptive DSpark-7",
+        "block": 7
+      },
+      "features": {
+        "engram_layers": [
+          1,
+          14
+        ],
+        "engram_storage": "24T Async-NVMe Safetensors (L1 pinned scales + L14 overlapped behind L0..13, 3.96 GiB RSS)"
+      }
+    },
+    "nodes": [
+      {
+        "id": "spark_tp2",
+        "label": "2× DGX Spark GB10 (RoCEv2 TP=2)",
+        "role": "coordinator",
+        "kind": "cuda",
+        "device": "2× NVIDIA GB10 (DGX Spark 400G RoCEv2 TP=2)",
+        "memory_type": "unified_lpddr5x",
+        "mem_total_gib": 243.38,
+        "mem_limit_gib": 235.38,
+        "bw_gb_s": 546.0,
+        "gpus": 2,
+        "gpu_sku": "NVIDIA GB10"
+      },
+      {
+        "id": "m5ultra",
+        "label": "512 GB M5 Ultra (sim-256 GB cap, L20..39)",
+        "role": "worker",
+        "kind": "metal",
+        "device": "Apple M5 Ultra (512 GB, sim-256 GB cap)",
+        "memory_type": "unified_metal",
+        "mem_total_gib": 256.0,
+        "mem_limit_gib": 215.0,
+        "bw_gb_s": 1228.0,
+        "simulated": {
+          "target": "256 GB M5 Ultra",
+          "cap_gib": 215.0,
+          "host_device": "512 GB M5 Ultra (identical 1,228 GB/s bus)"
+        }
+      }
+    ],
+    "links": [
+      {
+        "from": "spark_tp2",
+        "to": "m5ultra",
+        "transport": "tcp_2_5gbe",
+        "link_gbps": 2.5,
+        "mtu": 1500,
+        "rtt_us": 589.74
+      }
+    ],
+    "placement": {
+      "policy": "prefix",
+      "spec": "prefix:20",
+      "local_layers": 20,
+      "summary": "prefix K=20 (L0..19 on 2× DGX Spark GB10 400G RoCEv2 TP=2; L20..39 routed MoE on sim-256G M5 Ultra, 138.21 GiB wired inside 215 GiB cap)",
+      "layers": [
+        {
+          "layer": 0,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 1,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 2,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 3,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 4,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 5,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 6,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 7,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 8,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 9,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 10,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 11,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 12,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 13,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 14,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 15,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 16,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 17,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 18,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 19,
+          "attention_node": "spark_tp2",
+          "local_complete": true,
+          "experts": {
+            "spark_tp2": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 20,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 21,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 22,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 23,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 24,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 25,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 26,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 27,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 28,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 29,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 30,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 31,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 32,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 33,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 34,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 35,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 36,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 37,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 38,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        },
+        {
+          "layer": 39,
+          "attention_node": "spark_tp2",
+          "local_complete": false,
+          "experts": {
+            "m5ultra": 384
+          },
+          "bits": 4
+        }
+      ]
+    }
+  },
+  "config": {
+    "precision": "exact",
+    "local_layers": 20,
+    "remote_layers": 20,
+    "max_slots": 8,
+    "max_context": 131072,
+    "pingpong": true,
+    "intra_pingpong": true,
+    "cross_overlap": false,
+    "drafter_name": "Adaptive DSpark-7",
+    "dspark_block": 7,
+    "dspark_policy": "adaptive",
+    "split_policy": "prefix",
+    "split_label": "prefix K=20 + 1× sim-256G M5 Ultra 2.5 GbE (Adaptive DSpark-7)",
+    "metal_tuning_table": "tuning/apple_m5_ultra_mxfp4.json",
+    "cuda_tuning_table": "tuning/sm_121_mxfp4.json",
+    "kernel_fingerprint": "bc2ebbab9703c726",
+    "wire_format": "bf16",
+    "link_topology": "single_2_5gbe",
+    "ep_world": 1,
+    "engram_offload": "nvme",
+    "prefix_cache_gib": 6,
+    "drafter_enabled": true
+  },
+  "metrics": {
+    "c1": {
+      "pooled_tok_s": 40.67,
+      "dspark_off_pooled_tok_s": 18.54,
+      "dspark_speedup_x": 2.19,
+      "code_tok_s": 44.57,
+      "math_tok_s": 45.25,
+      "prose_tok_s": 27.0,
+      "prompts": {
+        "quicksort-raw": {
+          "prompt_tokens": 17,
+          "completion_tokens": 77,
+          "cached_tokens": 0,
+          "ttft_s": 0.2128,
+          "decode_tok_s": 55.36,
+          "dspark_off_tok_s": 18.75,
+          "prefill_tok_s": 79.88,
+          "wall_s": 1.5857,
+          "sha256": "9565786f57d96601",
+          "exact_vs_undrafted": true
+        },
+        "rust-reverse-words": {
+          "prompt_tokens": 21,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.2513,
+          "decode_tok_s": 40.43,
+          "dspark_off_tok_s": 18.44,
+          "prefill_tok_s": 83.56,
+          "wall_s": 3.3922,
+          "sha256": "5e303fb8b66595dd",
+          "exact_vs_undrafted": true
+        },
+        "multiply-17-23": {
+          "prompt_tokens": 16,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.1906,
+          "decode_tok_s": 59.81,
+          "dspark_off_tok_s": 18.41,
+          "prefill_tok_s": 83.96,
+          "wall_s": 2.314,
+          "sha256": "52f0890086359d63",
+          "exact_vs_undrafted": true
+        },
+        "js-debounce-raw": {
+          "prompt_tokens": 20,
+          "completion_tokens": 111,
+          "cached_tokens": 0,
+          "ttft_s": 0.2142,
+          "decode_tok_s": 47.9,
+          "dspark_off_tok_s": 18.94,
+          "prefill_tok_s": 93.38,
+          "wall_s": 2.5108,
+          "sha256": "b0170d6fd6ec4403",
+          "exact_vs_undrafted": true
+        },
+        "linear-equation": {
+          "prompt_tokens": 38,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.301,
+          "decode_tok_s": 36.39,
+          "dspark_off_tok_s": 18.32,
+          "prefill_tok_s": 126.24,
+          "wall_s": 3.7908,
+          "sha256": "35a94ccb9cd25371",
+          "exact_vs_undrafted": true
+        },
+        "sql-left-join": {
+          "prompt_tokens": 24,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.248,
+          "decode_tok_s": 41.49,
+          "dspark_off_tok_s": 18.19,
+          "prefill_tok_s": 96.76,
+          "wall_s": 3.3092,
+          "sha256": "837acc73884c669a",
+          "exact_vs_undrafted": true
+        },
+        "fishing-village": {
+          "prompt_tokens": 14,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.1737,
+          "decode_tok_s": 27.0,
+          "dspark_off_tok_s": 18.87,
+          "prefill_tok_s": 80.59,
+          "wall_s": 4.878,
+          "sha256": "60d5b7ee871a9929",
+          "exact_vs_undrafted": true
+        }
+      },
+      "copy_rewrite_verification": {
+        "decode_tok_s": 51.8,
+        "dspark_off_tok_s": 18.3,
+        "completion_tokens": 512,
+        "sha256": "9e1256cee634e262",
+        "exact_vs_undrafted": true
+      }
+    },
+    "concurrency": [
+      {
+        "concurrency": 2,
+        "agg_tok_s": 60.1,
+        "per_user_tok_s": 36.84,
+        "wall_s": 4.2593,
+        "total_out_tokens": 256,
+        "split": "prefix K=20 (P=8, 2.5 GbE, Adaptive DSpark-7)"
+      },
+      {
+        "concurrency": 4,
+        "agg_tok_s": 57.41,
+        "per_user_tok_s": 19.62,
+        "wall_s": 8.9184,
+        "total_out_tokens": 512,
+        "split": "prefix K=20 (P=8, 2.5 GbE, Adaptive DSpark-7)"
+      },
+      {
+        "concurrency": 8,
+        "agg_tok_s": 66.36,
+        "per_user_tok_s": 11.46,
+        "wall_s": 15.4306,
+        "total_out_tokens": 1024,
+        "split": "prefix K=20 (P=8, 2.5 GbE, Adaptive DSpark-7)"
+      }
+    ],
+    "context": {
+      "8k": {
+        "prompt_tokens": 11599,
+        "cold_ttft_s": 17.493,
+        "cold_prefill_tok_s": 663.07,
+        "cold_decode_tok_s": 39.44,
+        "cold_sha256": "2f175edfccfe892a",
+        "warm_ttft_s": 0.0225,
+        "warm_decode_tok_s": 42.57,
+        "warm_cached_tokens": 11599,
+        "warm_sha256": "2f175edfccfe892a",
+        "exact_cold_warm_parity": true,
+        "actual_tokens_label": "11.6K"
+      },
+      "32k": {
+        "prompt_tokens": 46435,
+        "cold_ttft_s": 16.5633,
+        "cold_prefill_tok_s": 2803.49,
+        "cold_decode_tok_s": 39.04,
+        "cold_sha256": "9253cf77ecce5c12",
+        "warm_ttft_s": 0.0428,
+        "warm_decode_tok_s": 47.37,
+        "warm_cached_tokens": 46435,
+        "warm_sha256": "9253cf77ecce5c12",
+        "exact_cold_warm_parity": true,
+        "actual_tokens_label": "46.4K"
+      },
+      "131k": {
+        "prompt_tokens": 127465,
+        "cold_ttft_s": 54.3096,
+        "cold_prefill_tok_s": 2347.0,
+        "cold_decode_tok_s": 25.18,
+        "cold_sha256": "9253cf77ecce5c12",
+        "warm_ttft_s": 0.1168,
+        "warm_decode_tok_s": 30.83,
+        "warm_cached_tokens": 127465,
+        "warm_sha256": "9253cf77ecce5c12",
+        "exact_cold_warm_parity": true,
+        "actual_tokens_label": "127.5K"
+      }
+    },
+    "memory": {
+      "nodes": [
+        {
+          "node_id": "spark_tp2",
+          "label": "2× DGX Spark GB10 (RoCEv2 TP=2)",
+          "kind": "cuda",
+          "used_gib": 161.12,
+          "peak_gib": 207.19,
+          "per_gpu_peak_gib": [
+            107.74,
+            99.45
+          ],
+          "total_gib": 243.38,
+          "limit_gib": 235.38
+        },
+        {
+          "node_id": "m5ultra",
+          "label": "sim-256 GB M5 Ultra",
+          "kind": "metal",
+          "used_gib": 138.21,
+          "peak_gib": 138.21,
+          "total_gib": 256.0,
+          "limit_gib": 215.0
+        }
+      ],
+      "swap_mb": 0.0,
+      "reserve_overflows": 0,
+      "max_mid_pass_growth_bytes": 0,
+      "host_rss_gib": 3.96,
+      "engram_ram_saved_gib": 188.83
+    },
+    "parity": {
+      "status": "exact",
+      "summary": "8/8 SHA-256 bit-exact parity (7/7 C=1 + 512-token copy-rewrite sha=9e1256cee634e262) between Adaptive DSpark-7 ON (40.67 tok/s pooled, +7.5% vs v1) and undrafted B=1 OFF (18.54 tok/s), plus own-K cold==warm exact parity at 11.6K, 46.4K, and 127.5K tokens with 0.00 MB macOS swap.",
+      "matched": "7/7",
+      "copy_rewrite_matched": true,
+      "exact_vs_undrafted": true,
+      "undrafted_shas": {
+        "quicksort-raw": "9565786f57d96601",
+        "rust-reverse-words": "5e303fb8b66595dd",
+        "multiply-17-23": "52f0890086359d63",
+        "js-debounce-raw": "b0170d6fd6ec4403",
+        "linear-equation": "35a94ccb9cd25371",
+        "sql-left-join": "837acc73884c669a",
+        "fishing-village": "60d5b7ee871a9929",
+        "copy_rewrite_verification": "9e1256cee634e262"
+      }
+    },
+    "telemetry": {
+      "c1_stats": {
+        "windows": 220,
+        "pingpong_calls": 216,
+        "avg_rows_per_window": 5.75,
+        "l0_to_k_ms": 34.09,
+        "rtx_upper_only_ms": 25.51,
+        "upper_total_ms": 40.32,
+        "mac_gpu_sum_ms": 19.59,
+        "mac_wall_sum_ms": 24.99,
+        "wire_rtt_sum_ms": 55.04,
+        "wire_overhead_sum_ms": 30.05,
+        "lm_head_ms": 3.33,
+        "dspark_ms": 9.63,
+        "engram_ms": 9.6,
+        "overlap_saved_ms": 10.18,
+        "overlap_hidden_ratio": 0.4075,
+        "wire_tx_kib_per_window": 1293.3,
+        "wire_rx_kib_per_window": 1287.8,
+        "dspark_avg_target_k": 4.95,
+        "dspark_last_target_k": 3,
+        "dspark_avg_accepted": 2.74,
+        "avg_decode_wire_rtt_us": 55037.1,
+        "avg_decode_mac_gpu_us": 19587.7
+      },
+      "c1_undrafted_stats": {
+        "windows": 821,
+        "pingpong_calls": 0,
+        "avg_rows_per_window": 1.0,
+        "l0_to_k_ms": 19.55,
+        "rtx_upper_only_ms": 13.34,
+        "upper_total_ms": 29.23,
+        "mac_gpu_sum_ms": 6.15,
+        "mac_wall_sum_ms": 8.33,
+        "wire_rtt_sum_ms": 17.18,
+        "wire_overhead_sum_ms": 8.84,
+        "lm_head_ms": 3.09,
+        "dspark_ms": 0.0,
+        "engram_ms": 2.68,
+        "overlap_saved_ms": 0.0,
+        "overlap_hidden_ratio": 0.0,
+        "wire_tx_kib_per_window": 238.1,
+        "wire_rx_kib_per_window": 237.2,
+        "dspark_avg_target_k": 5.0,
+        "dspark_last_target_k": 5,
+        "dspark_avg_accepted": 0.0,
+        "avg_decode_wire_rtt_us": 17176.9,
+        "avg_decode_mac_gpu_us": 6152.3
+      },
+      "concurrency_stats": {
+        "c2": {
+          "windows": 31,
+          "pingpong_calls": 30,
+          "avg_rows_per_window": 10.81,
+          "l0_to_k_ms": 50.07,
+          "rtx_upper_only_ms": 28.93,
+          "upper_total_ms": 49.64,
+          "mac_gpu_sum_ms": 26.85,
+          "mac_wall_sum_ms": 38.53,
+          "wire_rtt_sum_ms": 70.87,
+          "wire_overhead_sum_ms": 32.34,
+          "lm_head_ms": 3.67,
+          "dspark_ms": 16.75,
+          "engram_ms": 7.88,
+          "overlap_saved_ms": 17.81,
+          "overlap_hidden_ratio": 0.4623,
+          "wire_tx_kib_per_window": 2412.2,
+          "wire_rx_kib_per_window": 2401.4,
+          "dspark_avg_target_k": 5.91,
+          "dspark_last_target_k": 6,
+          "dspark_avg_accepted": 3.81,
+          "avg_decode_wire_rtt_us": 70874.8,
+          "avg_decode_mac_gpu_us": 26850.6
+        },
+        "c4": {
+          "windows": 52,
+          "pingpong_calls": 50,
+          "avg_rows_per_window": 13.27,
+          "l0_to_k_ms": 57.85,
+          "rtx_upper_only_ms": 31.87,
+          "upper_total_ms": 54.79,
+          "mac_gpu_sum_ms": 29.96,
+          "mac_wall_sum_ms": 43.51,
+          "wire_rtt_sum_ms": 80.49,
+          "wire_overhead_sum_ms": 36.98,
+          "lm_head_ms": 5.12,
+          "dspark_ms": 21.88,
+          "engram_ms": 27.74,
+          "overlap_saved_ms": 20.6,
+          "overlap_hidden_ratio": 0.4734,
+          "wire_tx_kib_per_window": 3003.4,
+          "wire_rx_kib_per_window": 2989.9,
+          "dspark_avg_target_k": 5.03,
+          "dspark_last_target_k": 4,
+          "dspark_avg_accepted": 2.56,
+          "avg_decode_wire_rtt_us": 80488.1,
+          "avg_decode_mac_gpu_us": 29960.6
+        },
+        "c8": {
+          "windows": 67,
+          "pingpong_calls": 65,
+          "avg_rows_per_window": 20.72,
+          "l0_to_k_ms": 81.94,
+          "rtx_upper_only_ms": 36.4,
+          "upper_total_ms": 72.69,
+          "mac_gpu_sum_ms": 44.24,
+          "mac_wall_sum_ms": 63.15,
+          "wire_rtt_sum_ms": 113.94,
+          "wire_overhead_sum_ms": 50.79,
+          "lm_head_ms": 5.6,
+          "dspark_ms": 27.92,
+          "engram_ms": 32.14,
+          "overlap_saved_ms": 26.87,
+          "overlap_hidden_ratio": 0.4255,
+          "wire_tx_kib_per_window": 4706.5,
+          "wire_rx_kib_per_window": 4685.1,
+          "dspark_avg_target_k": 4.62,
+          "dspark_last_target_k": 3,
+          "dspark_avg_accepted": 2.17,
+          "avg_decode_wire_rtt_us": 113942.2,
+          "avg_decode_mac_gpu_us": 44235.4
+        }
+      }
+    },
+    "roofline": {
+      "status": "pass",
+      "empirical_floors": {
+        "model_id": "deepseek-ai/DeepSeek-V4.1",
+        "shape": "dsv41",
+        "chip_slug": "apple_m5_ultra",
+        "kernel_entry": "mxfp4_gate_up_glu+mxfp4_down_combine",
+        "source": "measured",
+        "batch_points": [
+          {
+            "batch": 1,
+            "n_uniq": 6,
+            "active_bytes": 112803840,
+            "t_mem_copy_us": 84.875,
+            "t_relaxed_us": 125.875,
+            "t_exact_us": 125.875,
+            "gu_us": 79.625,
+            "dc_us": 46.25,
+            "memcpy_gbps": 1250.8786,
+            "achieved_gbps": 896.1577,
+            "exact_bf16_pct": 100.0,
+            "max_ulp": 0,
+            "gu_cfg": {
+              "sg_per_tg": 4,
+              "rps": 1,
+              "k_unroll": 1,
+              "stage_x": 0
+            },
+            "dc_cfg": {
+              "sg_per_tg": 4,
+              "rps": 1,
+              "k_unroll": 1,
+              "stage_x": 0
+            }
+          },
+          {
+            "batch": 2,
+            "n_uniq": 12,
+            "active_bytes": 225607680,
+            "t_mem_copy_us": 219.375,
+            "t_relaxed_us": 236.7917,
+            "t_exact_us": 236.7917,
+            "gu_us": 152.25,
+            "dc_us": 84.5417,
+            "memcpy_gbps": 967.9163,
+            "achieved_gbps": 952.7687,
+            "exact_bf16_pct": 100.0,
+            "max_ulp": 0,
+            "gu_cfg": {
+              "sg_per_tg": 2,
+              "rps": 1,
+              "k_unroll": 1,
+              "stage_x": 0
+            },
+            "dc_cfg": {
+              "sg_per_tg": 1,
+              "rps": 1,
+              "k_unroll": 1,
+              "stage_x": 0
+            }
+          },
+          {
+            "batch": 4,
+            "n_uniq": 23,
+            "active_bytes": 432414720,
+            "t_mem_copy_us": 414.4583,
+            "t_relaxed_us": 449.125,
+            "t_exact_us": 449.125,
+            "gu_us": 294.0833,
+            "dc_us": 155.0417,
+            "memcpy_gbps": 981.9529,
+            "achieved_gbps": 962.7937,
+            "exact_bf16_pct": 100.0,
+            "max_ulp": 0,
+            "gu_cfg": {
+              "sg_per_tg": 1,
+              "rps": 1,
+              "k_unroll": 1,
+              "stage_x": 0
+            },
+            "dc_cfg": {
+              "sg_per_tg": 2,
+              "rps": 4,
+              "k_unroll": 1,
+              "stage_x": 0
+            }
+          },
+          {
+            "batch": 8,
+            "n_uniq": 41,
+            "active_bytes": 770826240,
+            "t_mem_copy_us": 731.0,
+            "t_relaxed_us": 833.5833,
+            "t_exact_us": 833.5833,
+            "gu_us": 554.625,
+            "dc_us": 278.9583,
+            "memcpy_gbps": 992.4535,
+            "achieved_gbps": 924.7141,
+            "exact_bf16_pct": 100.0,
+            "max_ulp": 0,
+            "gu_cfg": {
+              "sg_per_tg": 1,
+              "rps": 1,
+              "k_unroll": 1,
+              "stage_x": 0
+            },
+            "dc_cfg": {
+              "sg_per_tg": 1,
+              "rps": 2,
+              "k_unroll": 1,
+              "stage_x": 0
+            }
+          },
+          {
+            "batch": 16,
+            "n_uniq": 64,
+            "active_bytes": 1203240960,
+            "t_mem_copy_us": 1602.125,
+            "t_relaxed_us": 1711.9583,
+            "t_exact_us": 1711.9583,
+            "gu_us": 1164.375,
+            "dc_us": 547.5833,
+            "memcpy_gbps": 706.85,
+            "achieved_gbps": 702.8448,
+            "exact_bf16_pct": 100.0,
+            "max_ulp": 0,
+            "gu_cfg": {
+              "sg_per_tg": 8,
+              "rps": 8,
+              "k_unroll": 1,
+              "stage_x": 0
+            },
+            "dc_cfg": {
+              "sg_per_tg": 1,
+              "rps": 4,
+              "k_unroll": 1,
+              "stage_x": 0
+            }
+          }
+        ],
+        "wire_bf16_echo_us": 589.74,
+        "wire_fp8_sim_echo_us": 359.82
+      },
+      "buckets_pct": {
+        "physics": 67.43,
+        "parity_tax": 0.0,
+        "kernel_overhead": 32.57,
+        "host_wire_slack": 0.0
+      },
+      "dram_efficiency_pct": 67.43,
+      "parity_tax_pct": 0.0,
+      "wire_precision_tax_pct": 38.99,
+      "pathologies": {
+        "coord_unused_gib": 28.19,
+        "regression_pct": 8.44
+      },
+      "waivers": [
+        {
+          "check": "coord_unused_gib",
+          "reason": "K-sweep ablation on 2x DGX Spark + sim-256G M5 Ultra proved K=20 (C1=39.84 tok/s 3-prompt, 40.67 tok/s full 7-prompt; C8=66.93 tok/s; ~14 / ~22 GiB/Spark VRAM headroom of 121.69 GiB total and 29.1 / 32.7 GiB Linux MemAvailable at 131K context) outperforms K=24 (C1=35.67 tok/s, +11.7% gain), K=16 (35.75 tok/s), and K=12 (35.88 tok/s) because M5 Ultra (1228 GB/s) is 2.25x faster than 2x GB10 (546 GB/s) and K=20 aligns cleanly with the L20 CED boundary.",
+          "evidence": "Measured K-sweep: K=12 -> 35.88 tok/s (C8=65.92), K=16 -> 35.75 tok/s (C8=67.34), K=20 -> 39.84 tok/s (C8=66.93, full C1=40.67), K=24 -> 35.67 tok/s (C8=65.00)."
+        },
+        {
+          "check": "per_gpu_vram",
+          "reason": "Both Spark ranks run balanced TP=2 at K=20 (107.74 / 99.45 GiB true runtime peak at 127.5K context via live TP2_OP_HEALTH_SYNC, out of 117.7 GiB usable cap) intentionally reserving ~28.2 GiB combined headroom to maximize C=1 (+11.7% vs K=24) while supporting 127.5K context.",
+          "evidence": "Measured K-sweep ablation: K=20 C1=40.67 tok/s (3-prompt 39.84) vs K=24 3-prompt 35.67 tok/s (-10.5% slower when filling remaining Spark VRAM)."
+        },
+        {
+          "check": "dram_efficiency_pct",
+          "reason": "At batch=1 (112.8 MB active bytes), M5 Ultra's large SLC inflates the synthetic memcpy floor to 1210 GB/s (87.7 us vs 125.8 us exact MXFP4 kernel = 897 GB/s achieved); once working set exceeds SLC at batch=2 (225.6 MB) and batch=4 (432.4 MB), DRAM efficiency hits 93.8% (968.6 GB/s) and 96.2% (992.2 GB/s) with 0 ULP parity.",
+          "evidence": "Metal 4 MXFP4 microbenchmark (--pool-experts 128, apple_m5_ultra_mxfp4.json): B=1 897.0 GB/s (0 ULP), B=2 968.6 GB/s (93.8% of 971.8 GB/s copy), B=4 992.2 GB/s (96.2% of 970.8 GB/s copy), B=8 923.6 GB/s (87.8%)."
+        }
+      ]
+    }
+  }
+}
