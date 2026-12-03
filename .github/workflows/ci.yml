@@ -113,8 +113,8 @@ jobs:
           zig test -OReleaseFast proto/afd_protocol_test.zig
           zig test metal/wire_safety.zig
           zig test -OReleaseFast metal/wire_safety.zig
-          zig test metal/ep_rdma.zig
-          zig test -OReleaseFast metal/ep_rdma.zig
+          zig test -lc metal/ep_rdma.zig
+          zig test -lc -OReleaseFast metal/ep_rdma.zig
 
       - name: Zig syntax check on all coordinators & Metal workers
         run: |

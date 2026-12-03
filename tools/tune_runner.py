@@ -735,7 +735,6 @@ def run_tune(
     effective_stability_runs = max(int(stability_runs), 2) if strict_stability else int(stability_runs)
 
     chip, chip_slug = detect_apple_chip(run_fn=run_fn)
-    drv = driver_bin or ensure_driver_built(force_rebuild=rebuild, run_fn=run_fn)
     batches_str = ",".join(str(int(b)) for b in batches)
 
     if quant == "all":
@@ -760,6 +759,14 @@ def run_tune(
         quants = [q_resolved["name"]]
     if out_path is not None and len(quants) > 1:
         raise ValueError("--out can only be used with a single --quant (not --quant all)")
+
+    if replay_only:
+        for qname in quants:
+            q_out = out_path if out_path is not None else (tuning_dir / f"{chip_slug}_{qname}.json")
+            if not q_out.is_file():
+                raise FileNotFoundError(f"Tuning table not found for replay: {q_out}")
+
+    drv = driver_bin or ensure_driver_built(force_rebuild=rebuild, run_fn=run_fn)
 
     per_quant: dict[str, dict[str, Any]] = {}
     all_ok = True
