@@ -2,6 +2,13 @@
 
 All notable changes to HybridAFD are documented in this file.
 
+## [Unreleased]
+
+### CI, Release Automation & Build Portability
+- **Hardened Path-Filtered PR CI (`.github/workflows/ci.yml`):** Pinned all GitHub Actions to full 40-character commit SHAs with `persist-credentials: false` and least-privilege `contents: read`, added always-on `preflight-hygiene` (`tools/preflight.py`), path-filtered `macos-26` (`--cpu apple_m1`) and CUDA `13.3.1` `sm_120a` (`--cpu baseline`) build jobs with packaging hygiene checks, and a single required `ci-gate` aggregator job for GitHub Rulesets.
+- **Unified Multi-Platform Release Pipeline (`.github/workflows/release.yml`):** Replaced standalone `docker-publish.yml` with tag-driven SemVer/changelog/preflight validation, parallel 3-platform portable tarball builds (`darwin-arm64`, `linux-x86_64-sm120`, `linux-aarch64-sm121`), hermetic multi-arch GHCR Docker builds holding `:latest` until publish, `SHA256SUMS.txt` + SLSA Build Provenance Attestations on Draft Releases, and monotonic `:latest` promotion + live `scripts/fetch_binaries.py` verification on `release: [published]` in the protected `release` environment.
+- **Portable CPU Build Targets:** Added `--cpu` flag and `HYBRIDAFD_RELEASE_BUILD=1` portable defaults (`apple_m1` in `scripts/build_mac.sh`, `baseline` in `scripts/build_cuda.sh`, wired through `scripts/bootstrap.sh`, `scripts/build_release.sh`, and `docker/Dockerfile`).
+
 ## [0.1.0] - 2026-12-02
 
 Initial public release of **HybridAFD** — Attention-FFN Disaggregation across NVIDIA Blackwell GPUs and Apple Silicon over standard TCP/IP.

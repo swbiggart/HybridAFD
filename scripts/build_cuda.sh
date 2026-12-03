@@ -6,7 +6,7 @@
 #   - p2p_probe                    (CUDA P2P / NVLink capability probe)
 #
 # Usage:
-#   scripts/build_cuda.sh [--arch sm_120a|sm_121a] [--target all|dsv41|lib] [--out <dir>]
+#   scripts/build_cuda.sh [--arch sm_120a|sm_121a] [--target all|dsv41|lib] [--cpu baseline|native|<zig-cpu>] [--out <dir>]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,13 +14,15 @@ BUILD_TREE="${REPO_ROOT}/.build/tf-patched"
 OUT_DIR="${REPO_ROOT}/.build"
 TARGET="all"
 CUDA_SM_ARCH=""
+CPU_MODEL="${HYBRIDAFD_CPU:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) CUDA_SM_ARCH="$2"; shift 2 ;;
     --target) TARGET="$2"; shift 2 ;;
+    --cpu) CPU_MODEL="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
-    *) echo "Unknown arg: $1 (expected --arch sm_120a|sm_121a --target all|dsv41|lib --out <dir>)" >&2; exit 2 ;;
+    *) echo "Unknown arg: $1 (expected --arch sm_120a|sm_121a --target all|dsv41|lib --cpu <cpu> --out <dir>)" >&2; exit 2 ;;
   esac
 done
 
@@ -32,6 +34,31 @@ if [[ -z "${CUDA_SM_ARCH}" ]]; then
     CUDA_SM_ARCH="sm_120a"
   fi
 fi
+if [[ -z "${CPU_MODEL}" && "${HYBRIDAFD_RELEASE_BUILD:-0}" == "1" ]]; then
+  CPU_MODEL="baseline"
+fi
+
+ZIG_CPU_FLAGS=()
+CXX_CPU_FLAGS=()
+NVCC_CPU_OPT=""
+if [[ -n "${CPU_MODEL}" && "${CPU_MODEL}" != "native" ]]; then
+  ZIG_CPU_FLAGS+=("-Dcpu=${CPU_MODEL}")
+  if [[ "${HOST_ARCH}" == "x86_64" ]]; then
+    case "${CPU_MODEL}" in
+      baseline) CXX_CPU_FLAGS+=("-march=x86-64"); NVCC_CPU_OPT=",-march=x86-64" ;;
+      x86_64_v2) CXX_CPU_FLAGS+=("-march=x86-64-v2"); NVCC_CPU_OPT=",-march=x86-64-v2" ;;
+      x86_64_v3) CXX_CPU_FLAGS+=("-march=x86-64-v3"); NVCC_CPU_OPT=",-march=x86-64-v3" ;;
+      x86_64_v4) CXX_CPU_FLAGS+=("-march=x86-64-v4"); NVCC_CPU_OPT=",-march=x86-64-v4" ;;
+      *) CXX_CPU_FLAGS+=("-march=${CPU_MODEL//_/-}"); NVCC_CPU_OPT=",-march=${CPU_MODEL//_/-}" ;;
+    esac
+  elif [[ "${HOST_ARCH}" == "aarch64" || "${HOST_ARCH}" == "arm64" ]]; then
+    case "${CPU_MODEL}" in
+      baseline) CXX_CPU_FLAGS+=("-march=armv8-a"); NVCC_CPU_OPT=",-march=armv8-a" ;;
+      *) CXX_CPU_FLAGS+=("-mcpu=${CPU_MODEL//_/-}"); NVCC_CPU_OPT=",-mcpu=${CPU_MODEL//_/-}" ;;
+    esac
+  fi
+fi
+
 CUDA_COMPUTE_ARCH="${CUDA_SM_ARCH/sm_/compute_}"
 BIN_DIR="${OUT_DIR}/bin"
 LIB_DIR="${OUT_DIR}/lib"
@@ -42,7 +69,7 @@ command -v zig >/dev/null 2>&1 || { echo "ERROR: zig 0.17.0 not found in PATH." 
 command -v strip >/dev/null 2>&1 || { echo "ERROR: strip (binutils) not found in PATH." >&2; exit 1; }
 
 build_lib() {
-  echo "[build_cuda] Building libdsv41_hybrid_afd.so (${HOST_ARCH}, ${CUDA_SM_ARCH})..."
+  echo "[build_cuda] Building libdsv41_hybrid_afd.so (${HOST_ARCH}, ${CUDA_SM_ARCH}, cpu=${CPU_MODEL:-native})..."
   local nccl_flags=()
   local nccl_libs=()
   local has_nccl=0
@@ -69,7 +96,7 @@ build_lib() {
   (
     cd "${REPO_ROOT}"
     nvcc -O3 -std=c++17 -gencode="arch=${CUDA_COMPUTE_ARCH},code=${CUDA_SM_ARCH}" \
-      -Xcompiler "-fPIC,-ffile-prefix-map=${REPO_ROOT}=." -shared \
+      -Xcompiler "-fPIC,-ffile-prefix-map=${REPO_ROOT}=.${NVCC_CPU_OPT}" -shared \
       "${nccl_flags[@]}" \
       -Iproto -Icuda \
       cuda/hybrid_afd_engine.cu \
@@ -82,7 +109,7 @@ build_lib() {
   if [[ -f "${REPO_ROOT}/cuda/stage4_rank1_main.cpp" ]]; then
     (
       cd "${REPO_ROOT}"
-      g++ -O3 -std=c++17 "-ffile-prefix-map=${REPO_ROOT}=." \
+      g++ -O3 -std=c++17 ${CXX_CPU_FLAGS[@]+"${CXX_CPU_FLAGS[@]}"} "-ffile-prefix-map=${REPO_ROOT}=." \
         -Icuda cuda/stage4_rank1_main.cpp \
         -L"${LIB_DIR}" -Wl,-rpath,'$ORIGIN/../lib' -ldsv41_hybrid_afd -lpthread \
         -o "${BIN_DIR}/hybridafd-dsv41-rank1"
@@ -94,7 +121,7 @@ build_lib() {
   (
     cd "${REPO_ROOT}"
     nvcc -O3 -std=c++17 -gencode="arch=${CUDA_COMPUTE_ARCH},code=${CUDA_SM_ARCH}" \
-      -Xcompiler "-ffile-prefix-map=${REPO_ROOT}=." \
+      -Xcompiler "-ffile-prefix-map=${REPO_ROOT}=.${NVCC_CPU_OPT}" \
       planner/p2p_probe.cu \
       -o "${BIN_DIR}/p2p_probe" "${cuda_lib_flags[@]}" -lcudart
   )
@@ -107,8 +134,8 @@ bootstrap_tree() {
 }
 
 build_dsv41() {
-  echo "[build_cuda] Building hybridafd-dsv41-server + Engram pack tools (${HOST_ARCH}, ReleaseFast)..."
-  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" -Doptimize=ReleaseFast -Dafd-lib-dir="${LIB_DIR}" dsv41-hybrid-afd-serve dsv41-engram-pack dsv41-assets)
+  echo "[build_cuda] Building hybridafd-dsv41-server + Engram pack tools (${HOST_ARCH}, ReleaseFast, cpu=${CPU_MODEL:-native})..."
+  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=ReleaseFast -Dafd-lib-dir="${LIB_DIR}" dsv41-hybrid-afd-serve dsv41-engram-pack dsv41-assets)
   cp "${BUILD_TREE}/zig-out/bin/tensorfold-dsv41-hybrid-afd" "${BIN_DIR}/hybridafd-dsv41-server"
   cp "${BUILD_TREE}/zig-out/bin/tf-dsv41-engram-pack" "${BIN_DIR}/tf-dsv41-engram-pack"
   cp "${BUILD_TREE}/zig-out/bin/tf-dsv41-token-map" "${BIN_DIR}/tf-dsv41-token-map"
@@ -117,11 +144,11 @@ build_dsv41() {
 }
 
 build_native() {
-  echo "[build_cuda] Building hybridafd-server multi-family CUDA coordinator (${HOST_ARCH}, ${CUDA_SM_ARCH})..."
+  echo "[build_cuda] Building hybridafd-server multi-family CUDA coordinator (${HOST_ARCH}, ${CUDA_SM_ARCH}, cpu=${CPU_MODEL:-native})..."
   local tf_arch="${CUDA_SM_ARCH%a}"
   local nvcc_bin
   nvcc_bin="$(command -v nvcc)"
-  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" -Doptimize=ReleaseFast -Dgpu="${tf_arch}" -Dnvcc="${nvcc_bin}" install)
+  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=ReleaseFast -Dgpu="${tf_arch}" -Dnvcc="${nvcc_bin}" install)
   if [[ -f "${BUILD_TREE}/zig-out/native/bin/tensorfold-native" ]]; then
     cp "${BUILD_TREE}/zig-out/native/bin/tensorfold-native" "${BIN_DIR}/hybridafd-server"
   elif [[ -f "${BUILD_TREE}/zig-out/bin/tensorfold-native" ]]; then

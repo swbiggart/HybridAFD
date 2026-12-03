@@ -5,31 +5,95 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZIG_VERSION: "0.17.0"
+  ZIG_SHA256_LINUX_X86_64: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+  ZIG_SHA256_MACOS_ARM64: "b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a"
+  CUDA_DEVEL_IMAGE: "nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87"
 
 jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      macos_build: ${{ steps.filter.outputs.macos_build }}
+      cuda_build: ${{ steps.filter.outputs.cuda_build }}
+    steps:
+      - name: Checkout repository history for diff
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Evaluate path filters
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          MACOS_BUILD="false"
+          CUDA_BUILD="false"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" || "${EVENT_NAME}" == "merge_group" ]]; then
+            MACOS_BUILD="true"
+            CUDA_BUILD="true"
+          else
+            CHANGED=""
+            if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git -c core.quotepath=off diff -z --no-renames --name-only "${PR_BASE_SHA}...HEAD" | tr '\0' '\n')"
+            elif [[ -n "${PUSH_BEFORE_SHA}" && "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git -c core.quotepath=off diff -z --no-renames --name-only "${PUSH_BEFORE_SHA}" "${HEAD_SHA}" | tr '\0' '\n')"
+            else
+              MACOS_BUILD="true"
+              CUDA_BUILD="true"
+            fi
+
+            if [[ -n "${CHANGED}" ]]; then
+              echo "Changed files ($(printf '%s\n' "${CHANGED}" | wc -l | tr -d ' ')):"
+              printf '%s\n' "${CHANGED}" | sed 's/^/  changed: /'
+              if grep -Eq '^(metal/|proto/|patches/|third_party/|\.gitmodules$|scripts/build_mac\.sh$|scripts/build_release\.sh$|scripts/bootstrap\.sh$|\.github/workflows/ci\.yml$)' <<< "${CHANGED}"; then
+                MACOS_BUILD="true"
+              fi
+              if grep -Eq '^(cuda/|coordinators/|planner/|proto/|patches/|third_party/|\.gitmodules$|scripts/build_cuda\.sh$|scripts/build_release\.sh$|scripts/bootstrap\.sh$|docker/Dockerfile$|\.github/workflows/ci\.yml$)' <<< "${CHANGED}"; then
+                CUDA_BUILD="true"
+              fi
+            fi
+          fi
+
+          echo "macos_build=${MACOS_BUILD}" | tee -a "${GITHUB_OUTPUT}"
+          echo "cuda_build=${CUDA_BUILD}" | tee -a "${GITHUB_OUTPUT}"
+
   zig-and-patch:
     name: Surgical Patch & Zig 0.17.0 Checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout with TensorFold submodule
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           submodules: true
 
       - name: Install Zig 0.17.0
         run: |
-          ZIG_SHA256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
-          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o /tmp/zig.tar.xz
-          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA256_LINUX_X86_64}  /tmp/zig.tar.xz" | sha256sum -c -
           mkdir -p "$HOME/.local/zig"
           tar -xf /tmp/zig.tar.xz -C "$HOME/.local/zig" --strip-components=1
           rm -f /tmp/zig.tar.xz
@@ -37,12 +101,14 @@ jobs:
 
       - name: Verify surgical hook patch applies cleanly to pinned TensorFold
         run: |
+          set -euo pipefail
           zig version
           git -C third_party/tensorfold apply --check "$PWD/patches/0001-tensorfold-afd-hooks.patch"
           git apply --stat patches/0001-tensorfold-afd-hooks.patch
 
       - name: Protocol & wire safety Debug + ReleaseFast unit tests
         run: |
+          set -euo pipefail
           zig test proto/afd_protocol_test.zig
           zig test -OReleaseFast proto/afd_protocol_test.zig
           zig test metal/wire_safety.zig
@@ -52,37 +118,217 @@ jobs:
 
       - name: Zig syntax check on all coordinators & Metal workers
         run: |
+          set -euo pipefail
           for f in coordinators/*/*.zig metal/*.zig; do
             zig ast-check "$f"
           done
 
       - name: Verify bootstrap overlay & Linux coordinator cross-type-check
         run: |
+          set -euo pipefail
           bash scripts/bootstrap.sh --out .build/tf-patched
-          (cd .build/tf-patched && zig build -Dtarget=x86_64-linux-gnu -Doptimize=Debug)
-          (cd .build/tf-patched && zig build -Dtarget=aarch64-linux-gnu -Doptimize=Debug)
+          (cd .build/tf-patched && zig build -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=Debug)
+          (cd .build/tf-patched && zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=Debug)
 
   python-tests:
-    name: Public CLI, Catalog, Protocol & Dashboard Tests
-    runs-on: ubuntu-latest
+    name: Public CLI, Catalog, Host C++17 & Unit Tests
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Compile C++ FP8 wire & tuning table host tests
+      - name: Compile & run C++17 FP8 wire and tuning table host tests
         run: |
+          set -euo pipefail
           make -C cuda test-fp8-wire
           g++ -O2 -std=c++17 -Iproto -Icuda cuda/test_tuning_table.cpp -o /tmp/test_tuning_table
           /tmp/test_tuning_table
 
-      - name: Run Python unit test suite & receipt validator
+      - name: Run CLI contract, receipt validator & Python unit test suite
         run: |
+          set -euo pipefail
           ./hybridafd --help-json > /dev/null
           python3 bench/validate_receipts.py benchmarks/receipts
           python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  preflight-hygiene:
+    name: Preflight Hygiene, Bloat & Receipt Integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run HybridAFD preflight checks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            python3 tools/preflight.py --base-ref "${PR_BASE_SHA}" --skip-tests --json
+          else
+            python3 tools/preflight.py --lane code --skip-tests --json
+          fi
+
+  macos-build:
+    name: macOS 26 Metal 4 Worker Build (apple_m1)
+    needs: [changes]
+    if: needs.changes.outputs.macos_build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout with TensorFold submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Verify Xcode & Metal toolchain availability
+        run: |
+          set -euo pipefail
+          xcodebuild -version || true
+          xcrun --show-sdk-path
+          xcrun metal --version
+          xcrun --find metallib
+
+      - name: Install Zig 0.17.0 (aarch64-macos)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA256_MACOS_ARM64}  /tmp/zig.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/zig"
+          tar -xf /tmp/zig.tar.xz -C "$HOME/.local/zig" --strip-components=1
+          rm -f /tmp/zig.tar.xz
+          echo "$HOME/.local/zig" >> "$GITHUB_PATH"
+
+      - name: Build & package-verify portable macOS arm64 worker and autotuner
+        env:
+          HYBRIDAFD_RELEASE_BUILD: "1"
+          MACOS_DEPLOYMENT_TARGET: "26.0"
+        run: |
+          set -euo pipefail
+          zig version
+          bash scripts/build_mac.sh --cpu apple_m1
+          for b in .build/bin/hybridafd-mac-worker .build/bin/hybridafd-tune-metal; do
+            test -x "$b"
+            minos="$(otool -l "$b" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
+            echo "$b: minos=${minos:-unknown}"
+            test "${minos}" = "26.0"
+          done
+          bash scripts/build_release.sh --version v0.0.0-ci --target darwin-arm64 --out-dir /tmp/ci-dist
+          test -f /tmp/ci-dist/v0.0.0-ci/hybridafd-v0.0.0-ci-darwin-arm64.tar.gz
+
+  cuda-sm120-compile:
+    name: CUDA 13.3 sm_120a Coordinator Compile (baseline x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.cuda_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout with TensorFold submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Compile & package-verify CUDA sm_120a coordinator inside CUDA 13.3.1-devel container
+        run: |
+          set -euo pipefail
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e HYBRIDAFD_RELEASE_BUILD=1 \
+            -e ZIG_VERSION="${ZIG_VERSION}" \
+            -e ZIG_SHA256="${ZIG_SHA256_LINUX_X86_64}" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            "${CUDA_DEVEL_IMAGE}" \
+            bash -euo pipefail -c '
+              trap "chown -R ${HOST_UID}:${HOST_GID} /work/.build 2>/dev/null || true" EXIT
+              apt-get update
+              apt-get install -y --no-install-recommends --allow-change-held-packages \
+                build-essential ca-certificates curl git libnccl2 libnccl-dev libzstd-dev pkg-config python3 xz-utils zlib1g-dev
+              curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+                "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+              echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+              mkdir -p /opt/zig
+              tar -xf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig
+              rm -f /tmp/zig.tar.xz
+              export PATH="/opt/zig:${PATH}"
+              zig version
+              nvcc --version
+              bash scripts/build_cuda.sh --arch sm_120a --cpu baseline --target all
+              test -f .build/lib/libdsv41_hybrid_afd.so
+              test -x .build/bin/hybridafd-dsv41-server
+              test -x .build/bin/p2p_probe
+              bash scripts/build_release.sh --version v0.0.0-ci --target linux-x86_64-sm120 --out-dir /tmp/ci-dist
+              test -f /tmp/ci-dist/v0.0.0-ci/hybridafd-v0.0.0-ci-linux-x86_64-sm120.tar.gz
+            '
+
+  ci-gate:
+    name: ci-gate
+    needs:
+      - changes
+      - zig-and-patch
+      - python-tests
+      - preflight-hygiene
+      - macos-build
+      - cuda-sm120-compile
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required and path-filtered CI jobs passed or were skipped
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_ZIG: ${{ needs.zig-and-patch.result }}
+          RES_PYTHON: ${{ needs.python-tests.result }}
+          RES_PREFLIGHT: ${{ needs.preflight-hygiene.result }}
+          RES_MACOS: ${{ needs.macos-build.result }}
+          RES_CUDA: ${{ needs.cuda-sm120-compile.result }}
+        run: |
+          set -euo pipefail
+          echo "changes:            ${RES_CHANGES}"
+          echo "zig-and-patch:      ${RES_ZIG}"
+          echo "python-tests:       ${RES_PYTHON}"
+          echo "preflight-hygiene:  ${RES_PREFLIGHT}"
+          echo "macos-build:        ${RES_MACOS}"
+          echo "cuda-sm120-compile: ${RES_CUDA}"
+
+          FAILED=0
+          for req in "${RES_CHANGES}" "${RES_ZIG}" "${RES_PYTHON}" "${RES_PREFLIGHT}"; do
+            if [[ "${req}" != "success" ]]; then
+              FAILED=1
+            fi
+          done
+          for opt in "${RES_MACOS}" "${RES_CUDA}"; do
+            if [[ "${opt}" != "success" && "${opt}" != "skipped" ]]; then
+              FAILED=1
+            fi
+          done
+          if [[ "${FAILED}" != "0" ]]; then
+            echo "ERROR: one or more upstream CI jobs failed or were cancelled." >&2
+            exit 1
+          fi
+          echo "ci-gate passed."

@@ -91,13 +91,33 @@ macos_sdk = sys.argv[3]
 bz = out_dir / "build.zig"
 if bz.is_file():
     txt = bz.read_text(encoding="utf-8")
+    # Resolve standardTargetOptions before dsv41_* steps so explicit -Dcpu=<model>
+    # (e.g. -Dcpu=baseline on x86_64 CI or -Dcpu=apple_m1 on macOS) applies to
+    # all host-targeted binaries (dsv41-hybrid-afd-serve, engram-pack, assets, mac worker).
+    target_line = "    const target = b.standardTargetOptions(.{});\n"
+    anchor_line = '    @import("zig/build/dsv41_shared.zig").steps(b);\n'
+    if target_line not in txt or anchor_line not in txt:
+        sys.exit(
+            "ERROR: build.zig anchor missing for portable -Dcpu host-target patch; "
+            "refusing to fall back silently to runner-native CPU."
+        )
+    txt = txt.replace(target_line, "", 1)
+    target_patch = (
+        target_line
+        + '    if (b.user_input_options.contains("cpu") and target.result.os.tag == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch) {\n'
+        + "        b.graph.host = target;\n"
+        + "    }\n"
+        + anchor_line
+    )
+    txt = txt.replace(anchor_line, target_patch, 1)
     old = "const budget_mods = metalEngineModules(b, b.graph.host, .Debug, draft_ids);"
     new = (
         "const metal_target = if (target.result.os.tag == .macos) target else b.graph.host;\n"
         "        const budget_mods = metalEngineModules(b, metal_target, .Debug, draft_ids);"
     )
     if old in txt:
-        bz.write_text(txt.replace(old, new, 1), encoding="utf-8")
+        txt = txt.replace(old, new, 1)
+    bz.write_text(txt, encoding="utf-8")
 
 dm = out_dir / "zig/build/dsv41_metal.zig"
 if dm.is_file():

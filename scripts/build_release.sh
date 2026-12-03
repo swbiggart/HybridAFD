@@ -102,7 +102,7 @@ mkdir -p "${STAGE}/bin" "${STAGE}/lib"
 case "${TARGET}" in
   darwin-arm64)
     if [[ "${BUILD_FIRST}" == "1" ]]; then
-      bash "${REPO_ROOT}/scripts/build_mac.sh"
+      HYBRIDAFD_RELEASE_BUILD=1 bash "${REPO_ROOT}/scripts/build_mac.sh" --cpu apple_m1
     fi
     for b in hybridafd-mac-worker hybridafd-tune-metal; do
       src="${REPO_ROOT}/.build/bin/${b}"
@@ -115,7 +115,7 @@ case "${TARGET}" in
     ;;
   linux-x86_64-sm120|linux-aarch64-sm121)
     if [[ "${BUILD_FIRST}" == "1" ]]; then
-      bash "${REPO_ROOT}/scripts/build_cuda.sh"
+      HYBRIDAFD_RELEASE_BUILD=1 bash "${REPO_ROOT}/scripts/build_cuda.sh" --cpu baseline
     fi
     for b in hybridafd-dsv41-server hybridafd-dsv41-rank1 tf-dsv41-engram-pack tf-dsv41-token-map p2p_probe; do
       src="${REPO_ROOT}/.build/bin/${b}"

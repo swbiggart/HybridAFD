@@ -2,8 +2,8 @@
 # HybridAFD Multi-Arch CUDA Coordinator Image (x86_64 RTX sm_120a & aarch64 DGX Spark sm_121a)
 # Uses Zig 0.17.0 + CUDA 13.3 + pinned upstream TensorFold (95ae40817) + surgical hook patch + in-tree coordinators.
 
-ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04
-ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.3.1-runtime-ubuntu24.04
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.3.1-runtime-ubuntu24.04@sha256:63da350831208559df18c7b8f3e0d5d1c984eaa815cdde690aacd6606cd0cb11
 
 FROM ${CUDA_DEVEL_IMAGE} AS builder
 
@@ -51,7 +51,7 @@ RUN set -eux; \
         *) SM="sm_120a" ;; \
       esac; \
     fi; \
-    bash /src/hybridafd/scripts/build_cuda.sh --arch "${SM}" --target all --out /opt/hybridafd; \
+    HYBRIDAFD_RELEASE_BUILD=1 bash /src/hybridafd/scripts/build_cuda.sh --arch "${SM}" --target all --cpu baseline --out /opt/hybridafd; \
     rm -rf /src/hybridafd/.build
 
 FROM ${CUDA_RUNTIME_IMAGE} AS runtime
