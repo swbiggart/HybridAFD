@@ -1,0 +1,78 @@
+{
+  "schema": "hybridafd.prompts.v1",
+  "description": "Exact public certification prompts for HybridAFD C=1, C=2/4/8 concurrency, and cold/warm prefill benchmarks.",
+  "c1_prompts": [
+    {
+      "name": "quicksort-raw",
+      "category": "code",
+      "kind": "completion",
+      "max_tokens": 128,
+      "prompt": "def quicksort(xs):\n    \"\"\"Sort a list with quicksort.\"\"\"\n"
+    },
+    {
+      "name": "rust-reverse-words",
+      "category": "code",
+      "kind": "chat",
+      "max_tokens": 128,
+      "prompt": "Write a Rust function that reverses the words of a sentence, with a unit test."
+    },
+    {
+      "name": "multiply-17-23",
+      "category": "math",
+      "kind": "chat",
+      "max_tokens": 128,
+      "prompt": "What is 17 times 23? Show the steps."
+    },
+    {
+      "name": "js-debounce-raw",
+      "category": "code",
+      "kind": "completion",
+      "max_tokens": 128,
+      "prompt": "// A JavaScript debounce helper with a cancel method\nfunction debounce(fn, ms) {\n"
+    },
+    {
+      "name": "linear-equation",
+      "category": "math",
+      "kind": "chat",
+      "max_tokens": 128,
+      "prompt": "Solve for x: 3x + 7 = 31, then check the answer by substitution, and explain each step to a student who is new to algebra."
+    },
+    {
+      "name": "sql-left-join",
+      "category": "code",
+      "kind": "chat",
+      "max_tokens": 128,
+      "prompt": "Explain what a SQL LEFT JOIN returns compared with an INNER JOIN, with a tiny example table."
+    },
+    {
+      "name": "fishing-village",
+      "category": "prose",
+      "kind": "chat",
+      "max_tokens": 128,
+      "prompt": "Describe a quiet morning in a small fishing village."
+    }
+  ],
+  "concurrency_prompts": [
+    "Write a Rust function that reverses the words of a sentence, with a unit test.",
+    "What is 17 times 23? Show the steps.",
+    "Give me three tips for sleeping better.",
+    "Solve for x: 3x + 7 = 31, then check the answer by substitution, and explain each step to a student who is new to algebra.",
+    "Describe a quiet morning in a small fishing village.",
+    "Explain what a SQL LEFT JOIN returns compared with an INNER JOIN, with a tiny example table.",
+    "A rectangle is 12 cm by 7 cm. Find its area, its perimeter and the length of its diagonal.",
+    "Write a bash one-liner that counts the lines of every .py file under the current directory and prints the total."
+  ],
+  "prefill": {
+    "line_template": "Entry {idx:05d}: module=afd_wire_router layer={layer:02d} experts_active=8 transport=tcp_bf16 checksum=0x{chk:08x} status=ok",
+    "approx_tokens_per_line": 28,
+    "cold_question": "Which entry number immediately follows Entry 00042? Reply with just the entry number and module name.",
+    "warm_question": "Which entry number immediately follows Entry 00108? Reply with just the entry number and module name.",
+    "max_tokens": 64
+  },
+  "copy_rewrite_verification": {
+    "name": "rewrite-c-ringbuf",
+    "kind": "chat",
+    "max_tokens": 512,
+    "prompt": "Rewrite the following C ring buffer implementation cleanly without changing any function names, signatures, or semantics, and add brief comments on each function:\n\n```c\n#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n\ntypedef struct {\n    uint8_t *buf;\n    size_t cap;\n    size_t head;\n    size_t tail;\n    size_t len;\n} ringbuf_t;\n\nvoid ringbuf_init(ringbuf_t *rb, uint8_t *storage, size_t cap) {\n    rb->buf = storage;\n    rb->cap = cap;\n    rb->head = 0;\n    rb->tail = 0;\n    rb->len = 0;\n}\n\nbool ringbuf_is_empty(const ringbuf_t *rb) {\n    return rb->len == 0;\n}\n\nbool ringbuf_is_full(const ringbuf_t *rb) {\n    return rb->len == rb->cap;\n}\n\nsize_t ringbuf_size(const ringbuf_t *rb) {\n    return rb->len;\n}\n\nsize_t ringbuf_free(const ringbuf_t *rb) {\n    return rb->cap - rb->len;\n}\n\nbool ringbuf_push(ringbuf_t *rb, uint8_t v) {\n    if (rb->len == rb->cap) return false;\n    rb->buf[rb->head] = v;\n    rb->head = (rb->head + 1) % rb->cap;\n    rb->len += 1;\n    return true;\n}\n\nbool ringbuf_pop(ringbuf_t *rb, uint8_t *out) {\n    if (rb->len == 0) return false;\n    *out = rb->buf[rb->tail];\n    rb->tail = (rb->tail + 1) % rb->cap;\n    rb->len -= 1;\n    return true;\n}\n\nsize_t ringbuf_write(ringbuf_t *rb, const uint8_t *src, size_t n) {\n    size_t written = 0;\n    while (written < n && ringbuf_push(rb, src[written])) {\n        written += 1;\n    }\n    return written;\n}\n\nsize_t ringbuf_read(ringbuf_t *rb, uint8_t *dst, size_t n) {\n    size_t rd = 0;\n    while (rd < n && ringbuf_pop(rb, &dst[rd])) {\n        rd += 1;\n    }\n    return rd;\n}\n```"
+  }
+}
