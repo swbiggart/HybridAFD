@@ -1,0 +1,672 @@
+# SPDX-License-Identifier: Apache-2.0
+name: HybridAFD Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.2.0)"
+        required: true
+      dry_run:
+        description: "Build & verify tarballs and images without pushing GHCR or creating a Draft Release"
+        type: boolean
+        default: true
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/hybridafd
+  ZIG_VERSION: "0.17.0"
+  CUDA_DEVEL_IMAGE: "nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87"
+
+jobs:
+  validate:
+    name: Validate Tag, Immutability, Changelog, Preflight & Receipts
+    if: github.event_name != 'release' && github.repository == 'swbiggart/HybridAFD'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
+      dry_run: ${{ steps.tag.outputs.dry_run }}
+    steps:
+      - name: Validate strict SemVer tag & refuse overwriting published releases
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RAW_TAG="${INPUT_TAG}"
+            DRY_RUN="${INPUT_DRY_RUN}"
+          else
+            RAW_TAG="${REF_NAME}"
+            DRY_RUN="false"
+          fi
+          if [[ ! "${RAW_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "ERROR: invalid SemVer release tag '${RAW_TAG}' (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-pre)" >&2
+            exit 1
+          fi
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            set +e
+            API_OUT="$(gh api "repos/${GH_REPO}/releases/tags/${RAW_TAG}" --jq '{draft: .draft}' 2>&1)"
+            API_RC=$?
+            set -e
+            if [[ "${API_RC}" -eq 0 ]]; then
+              if [[ "${API_OUT}" != *'"draft":true'* ]]; then
+                echo "ERROR: release ${RAW_TAG} is already published; refusing to rebuild or overwrite published images/assets." >&2
+                exit 1
+              fi
+            elif [[ "${API_OUT}" != *"404"* && "${API_OUT}" != *"Not Found"* ]]; then
+              echo "ERROR: failed to verify release immutability for ${RAW_TAG} (fail-closed): ${API_OUT}" >&2
+              exit 1
+            fi
+          fi
+          VER="${RAW_TAG#v}"
+          IS_PRERELEASE="true"
+          if [[ "${RAW_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            IS_PRERELEASE="false"
+          fi
+          {
+            echo "tag=${RAW_TAG}"
+            echo "version=${VER}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "dry_run=${DRY_RUN}"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+          submodules: true
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Assert pyproject.toml, models/catalog.json & CHANGELOG.md match release version
+        env:
+          RELEASE_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "${RELEASE_VERSION}" <<'PY'
+          import json, pathlib, re, sys
+
+          ver = sys.argv[1]
+          base_ver = ver.split("-", 1)[0]
+
+          pyproject = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, flags=re.M)
+          if not m_ver:
+              sys.exit("ERROR: pyproject.toml missing project version field.")
+          if m_ver.group(1) != base_ver:
+              sys.exit(
+                  f"ERROR: pyproject.toml version ({m_ver.group(1)!r}) does not match release tag base version ({base_ver!r})."
+              )
+
+          cat = json.loads(pathlib.Path("models/catalog.json").read_text(encoding="utf-8"))
+          cat_ver = str((cat.get("release") or {}).get("version") or "").strip()
+          if cat_ver != base_ver:
+              sys.exit(
+                  f"ERROR: models/catalog.json release.version ({cat_ver!r}) does not match release tag base version ({base_ver!r})."
+              )
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          candidates = [ver] if ver == base_ver else [ver, base_ver]
+          matched = any(
+              re.search(rf"^## \[{re.escape(cand)}\](?:\s|$)", changelog, flags=re.M)
+              for cand in candidates
+          )
+          if not matched:
+              sys.exit(f"ERROR: CHANGELOG.md is missing a '## [{ver}]' release section.")
+          print(f"pyproject.toml, models/catalog.json ({base_ver}), and CHANGELOG.md verified for release {ver}.")
+          PY
+
+      - name: Run full preflight, receipt validation & Python unit tests
+        run: |
+          set -euo pipefail
+          python3 tools/preflight.py --lane code --skip-tests --json
+          python3 bench/validate_receipts.py benchmarks/receipts
+          python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  build-binaries:
+    name: Build Release Tarball (${{ matrix.target }})
+    if: github.event_name != 'release' && github.repository == 'swbiggart/HybridAFD'
+    needs: [validate]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-26
+            os_kind: macos
+            zig_arch: aarch64-macos
+            zig_sha256: b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
+            cuda_sm: ""
+            cpu: apple_m1
+          - target: linux-x86_64-sm120
+            runner: ubuntu-24.04
+            os_kind: linux
+            zig_arch: x86_64-linux
+            zig_sha256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+            cuda_sm: sm_120a
+            cpu: baseline
+          - target: linux-aarch64-sm121
+            runner: ubuntu-24.04-arm
+            os_kind: linux
+            zig_arch: aarch64-linux
+            zig_sha256: 9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
+            cuda_sm: sm_121a
+            cpu: baseline
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout release tag with submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify Xcode & Metal toolchain availability on macOS
+        if: matrix.os_kind == 'macos'
+        run: |
+          set -euo pipefail
+          xcodebuild -version || true
+          xcrun --show-sdk-path
+          xcrun metal --version
+          xcrun --find metallib
+
+      - name: Install Zig 0.17.0 & build macOS arm64 release tarball
+        if: matrix.os_kind == 'macos'
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          ZIG_ARCH: ${{ matrix.zig_arch }}
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          CPU_MODEL: ${{ matrix.cpu }}
+          HYBRIDAFD_RELEASE_BUILD: "1"
+          MACOS_DEPLOYMENT_TARGET: "26.0"
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/zig"
+          tar -xf /tmp/zig.tar.xz -C "$HOME/.local/zig" --strip-components=1
+          rm -f /tmp/zig.tar.xz
+          export PATH="$HOME/.local/zig:${PATH}"
+          zig version
+
+          bash scripts/build_mac.sh --cpu "${CPU_MODEL}"
+          for b in .build/bin/hybridafd-mac-worker .build/bin/hybridafd-tune-metal; do
+            test -x "$b"
+            minos="$(otool -l "$b" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
+            echo "$b: minos=${minos:-unknown}"
+            test "${minos}" = "26.0"
+          done
+          bash scripts/build_release.sh --version "${TAG}" --target darwin-arm64
+          test -f "dist/${TAG}/hybridafd-${TAG}-darwin-arm64.tar.gz"
+
+      - name: Build Linux CUDA release tarball inside CUDA 13.3.1-devel container
+        if: matrix.os_kind == 'linux'
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ZIG_ARCH: ${{ matrix.zig_arch }}
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          CUDA_SM: ${{ matrix.cuda_sm }}
+          CPU_MODEL: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e HYBRIDAFD_RELEASE_BUILD=1 \
+            -e TAG="${TAG}" \
+            -e TARGET="${TARGET}" \
+            -e ZIG_VERSION="${ZIG_VERSION}" \
+            -e ZIG_ARCH="${ZIG_ARCH}" \
+            -e ZIG_SHA256="${ZIG_SHA256}" \
+            -e CUDA_SM="${CUDA_SM}" \
+            -e CPU_MODEL="${CPU_MODEL}" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            "${CUDA_DEVEL_IMAGE}" \
+            bash -euo pipefail -c '
+              trap "chown -R ${HOST_UID}:${HOST_GID} /work/.build /work/dist 2>/dev/null || true" EXIT
+              apt-get update
+              apt-get install -y --no-install-recommends --allow-change-held-packages \
+                build-essential ca-certificates curl git libnccl2 libnccl-dev libzstd-dev pkg-config python3 xz-utils zlib1g-dev
+              curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+                "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+              echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+              mkdir -p /opt/zig
+              tar -xf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig
+              rm -f /tmp/zig.tar.xz
+              export PATH="/opt/zig:${PATH}"
+              zig version
+              nvcc --version
+              bash scripts/build_cuda.sh --arch "${CUDA_SM}" --cpu "${CPU_MODEL}" --target all
+              bash scripts/build_release.sh --version "${TAG}" --target "${TARGET}"
+              test -f "dist/${TAG}/hybridafd-${TAG}-${TARGET}.tar.gz"
+            '
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-tarball-${{ matrix.target }}
+          path: dist/${{ needs.validate.outputs.tag }}/hybridafd-${{ needs.validate.outputs.tag }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-docker-arch:
+    name: Build GHCR Docker Image (${{ matrix.platform }} / ${{ matrix.cuda_sm }})
+    if: github.event_name != 'release' && github.repository == 'swbiggart/HybridAFD'
+    needs: [validate]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            arch_slug: amd64
+            cuda_sm: sm_120a
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch_slug: arm64
+            cuda_sm: sm_121a
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout release tag with submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Resolve checked-out commit SHA
+        id: rev
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve pinned TensorFold submodule SHA
+        id: tf
+        run: echo "sha=$(git -C third_party/tensorfold rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Free runner disk space for CUDA BuildKit stages
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af --volumes || true
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: needs.validate.outputs.dry_run != 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Normalize image name to lowercase
+        id: img
+        run: echo "repo=$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push ${{ matrix.platform }} (${{ matrix.cuda_sm }}) by digest
+        id: build
+        if: needs.validate.outputs.dry_run != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CUDA_SM_ARCH=${{ matrix.cuda_sm }}
+            TENSORFOLD_SHA=${{ steps.tf.outputs.sha }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.validate.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.sha }}
+          outputs: type=image,name=${{ steps.img.outputs.repo }},push-by-digest=true,name-canonical=true,push=true
+          no-cache: true
+
+      - name: Dry-run build ${{ matrix.platform }} (${{ matrix.cuda_sm }}) without pushing
+        if: needs.validate.outputs.dry_run == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CUDA_SM_ARCH=${{ matrix.cuda_sm }}
+            TENSORFOLD_SHA=${{ steps.tf.outputs.sha }}
+          push: false
+          no-cache: true
+
+      - name: Export digest artifact
+        if: needs.validate.outputs.dry_run != 'true'
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${BUILD_DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: needs.validate.outputs.dry_run != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-digests-${{ matrix.arch_slug }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-docker-manifest:
+    name: Publish Version-Tagged Multi-Arch GHCR Manifest (Holding :latest)
+    if: github.event_name != 'release' && github.repository == 'swbiggart/HybridAFD' && needs.validate.outputs.dry_run != 'true'
+    needs: [validate, build-binaries, build-docker-arch]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: docker-digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push version-tagged multi-arch manifest list
+        env:
+          VER: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          REPO="$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          IMAGES=()
+          for f in /tmp/digests/*; do
+            IMAGES+=("${REPO}@sha256:$(basename "$f")")
+          done
+          # Push :vX.Y.Z and :X.Y.Z only; :latest is promoted only on release: [published]
+          docker buildx imagetools create \
+            -t "${REPO}:v${VER}" \
+            -t "${REPO}:${VER}" \
+            "${IMAGES[@]}"
+          docker buildx imagetools inspect "${REPO}:${VER}"
+
+  draft-release:
+    name: Assemble Checksums, SLSA Provenance & Draft GitHub Release
+    if: >-
+      !cancelled()
+      && github.event_name != 'release'
+      && github.repository == 'swbiggart/HybridAFD'
+      && needs.validate.result == 'success'
+      && needs.build-binaries.result == 'success'
+      && needs.build-docker-arch.result == 'success'
+      && (needs.merge-docker-manifest.result == 'success' || (needs.validate.outputs.dry_run == 'true' && needs.merge-docker-manifest.result == 'skipped'))
+    needs: [validate, build-binaries, build-docker-arch, merge-docker-manifest]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download all platform release tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist/${{ needs.validate.outputs.tag }}
+          pattern: release-tarball-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & verify offline fetch_binaries.py parity
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for tgt in darwin-arm64 linux-x86_64-sm120 linux-aarch64-sm121; do
+            test -f "dist/${TAG}/hybridafd-${TAG}-${tgt}.tar.gz"
+          done
+          bash scripts/build_release.sh --version "${TAG}" --checksums-only
+          test -f "dist/${TAG}/SHA256SUMS.txt"
+          for tgt in darwin-arm64 linux-x86_64-sm120 linux-aarch64-sm121; do
+            python3 scripts/fetch_binaries.py \
+              --version "${TAG}" \
+              --local-dir "dist/${TAG}" \
+              --target "${tgt}" \
+              --build-dir "/tmp/smoke-${tgt}" \
+              --json
+            rm -rf "/tmp/smoke-${tgt}"
+          done
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "${RELEASE_VERSION}" /tmp/release-notes.md <<'PY'
+          import pathlib, re, sys
+
+          ver = sys.argv[1]
+          out_path = pathlib.Path(sys.argv[2])
+          base_ver = ver.split("-", 1)[0]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+          section = None
+          for cand in ([ver] if ver == base_ver else [ver, base_ver]):
+              m = re.search(rf"^## \[{re.escape(cand)}\][^\n]*\n(.*?)(?=^## |\Z)", text, flags=re.M | re.S)
+              if m:
+                  body = m.group(1).strip()
+                  # Strip trailing markdown reference link definitions (e.g. `[0.1.0]: https://...`)
+                  lines = body.splitlines()
+                  while lines and re.match(r"^\s*\[[^\]]+\]:\s+\S+", lines[-1]):
+                      lines.pop()
+                  section = "\n".join(lines).strip()
+                  break
+          if not section:
+              sys.exit(f"ERROR: failed to extract release notes for {ver} from CHANGELOG.md")
+          out_path.write_text(section + "\n", encoding="utf-8")
+          print(f"Extracted {len(section)} chars of release notes for {ver}.")
+          PY
+
+      - name: Generate GitHub SLSA Build Provenance Attestations
+        if: needs.validate.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/${{ needs.validate.outputs.tag }}/hybridafd-${{ needs.validate.outputs.tag }}-darwin-arm64.tar.gz
+            dist/${{ needs.validate.outputs.tag }}/hybridafd-${{ needs.validate.outputs.tag }}-linux-x86_64-sm120.tar.gz
+            dist/${{ needs.validate.outputs.tag }}/hybridafd-${{ needs.validate.outputs.tag }}-linux-aarch64-sm121.tar.gz
+            dist/${{ needs.validate.outputs.tag }}/SHA256SUMS.txt
+
+      - name: Create or update Draft GitHub Release
+        if: needs.validate.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/${TAG}/hybridafd-${TAG}-darwin-arm64.tar.gz"
+            "dist/${TAG}/hybridafd-${TAG}-linux-x86_64-sm120.tar.gz"
+            "dist/${TAG}/hybridafd-${TAG}-linux-aarch64-sm121.tar.gz"
+            "dist/${TAG}/SHA256SUMS.txt"
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq .isDraft)"
+            if [[ "${IS_DRAFT}" != "true" ]]; then
+              echo "ERROR: release ${TAG} is already published; refusing to overwrite." >&2
+              exit 1
+            fi
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" \
+              --draft \
+              --prerelease="${IS_PRERELEASE}" \
+              --title "HybridAFD ${TAG}" \
+              --notes-file /tmp/release-notes.md
+          else
+            CREATE_FLAGS=(--draft --verify-tag --title "HybridAFD ${TAG}" --notes-file /tmp/release-notes.md)
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              CREATE_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" "${CREATE_FLAGS[@]}"
+          fi
+
+  promote-published-release:
+    name: Promote GHCR :latest & Smoke-Check Published Release
+    if: github.event_name == 'release' && github.event.action == 'published' && github.repository == 'swbiggart/HybridAFD'
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Validate published release tag & check monotonic SemVer ordering
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "ERROR: unexpected release tag '${TAG}'" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          PROMOTE_LATEST="false"
+          if [[ "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "${PRERELEASE}" != "true" ]]; then
+            PUBLISHED_TAGS="$(gh release list --repo "${GH_REPO}" --limit 100 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName')"
+            IS_HIGHEST="$(python3 - "${TAG}" "${PUBLISHED_TAGS}" <<'PY'
+          import re, sys
+
+          cur = sys.argv[1]
+          tags = [t.strip() for t in sys.argv[2].splitlines() if t.strip()]
+          rx = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+          def key(t: str) -> tuple[int, int, int]:
+              m = rx.match(t)
+              assert m is not None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+          cur_k = key(cur)
+          stable_keys = [key(t) for t in tags if rx.match(t)]
+          highest = max(stable_keys) if stable_keys else cur_k
+          print("true" if cur_k >= highest else "false")
+          PY
+            )"
+            PROMOTE_LATEST="${IS_HIGHEST}"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "version=${VER}"
+            echo "promote_latest=${PROMOTE_LATEST}"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Checkout published release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.rel.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Smoke-check fetch_binaries.py --dry-run and live verified fetch across all 3 platforms
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for tgt in darwin-arm64 linux-x86_64-sm120 linux-aarch64-sm121; do
+            python3 scripts/fetch_binaries.py --version "${TAG}" --target "${tgt}" --dry-run --json
+            python3 scripts/fetch_binaries.py \
+              --version "${TAG}" \
+              --target "${tgt}" \
+              --build-dir "/tmp/smoke-live-${tgt}" \
+              --json
+            rm -rf "/tmp/smoke-live-${tgt}"
+          done
+
+      - name: Set up Docker Buildx
+        if: steps.rel.outputs.promote_latest == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: steps.rel.outputs.promote_latest == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote GHCR :latest for highest stable release
+        if: steps.rel.outputs.promote_latest == 'true'
+        env:
+          VER: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          REPO="$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create -t "${REPO}:latest" "${REPO}:${VER}"
+          docker buildx imagetools inspect "${REPO}:latest"

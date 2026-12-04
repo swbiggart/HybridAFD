@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+services:
+  hybridafd-coordinator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        TENSORFOLD_SHA: ${TENSORFOLD_SHA:-}
+    image: ghcr.io/swbiggart/hybridafd:${HYBRIDAFD_IMAGE_TAG:-0.1.0}
+    network_mode: host
+    # Required for NCCL shared-memory (SHM) transport across multi-GPU TP=2 ranks
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
+      - AFD_TP_SIZE=${AFD_TP_SIZE:-2}
+      # Default coordinator is DeepSeek-V4.1-Flash (`dsv41`)
+      - HYBRIDAFD_COORDINATOR=${HYBRIDAFD_COORDINATOR:-dsv41}
+      - AFD_PEER_HOST=${AFD_PEER_HOST:-${AFD_MAC_HOST:-127.0.0.1}}
+      - AFD_PEER_PORT=${AFD_PEER_PORT:-29950}
+      - AFD_PEER1_HOST=${AFD_PEER1_HOST:-}
+      - AFD_PEER1_PORT=${AFD_PEER1_PORT:-29950}
+      - AFD_LINK_TOPOLOGY=${AFD_LINK_TOPOLOGY:-}
+      - AFD_NIC0_IFACE=${AFD_NIC0_IFACE:-}
+      - AFD_NIC0_SRC_IP=${AFD_NIC0_SRC_IP:-}
+      - AFD_NIC1_IFACE=${AFD_NIC1_IFACE:-}
+      - AFD_NIC1_SRC_IP=${AFD_NIC1_SRC_IP:-}
+      - AFD_LOCAL_LAYERS=${AFD_LOCAL_LAYERS:-20}
+      - AFD_ENGRAM_OFFLOAD=${AFD_ENGRAM_OFFLOAD:-auto}
+      - AFD_FP8_WIRE=0
+      - HYBRIDAFD_TUNING_JSON=${HYBRIDAFD_TUNING_JSON:-}
+      # Multi-host TP=2 (2x DGX Spark): set AFD_TP_RANK=0|1, AFD_TP_MASTER=<rank0-ip>, AFD_TP_PORT=29970
+      - AFD_CKPT_DIR=${AFD_CKPT_DIR:-/models/checkpoint}
+      - AFD_TP_RANK=${AFD_TP_RANK:-}
+      - AFD_TP_MASTER=${AFD_TP_MASTER:-}
+      - AFD_TP_PORT=${AFD_TP_PORT:-29970}
+      - AFD_TP_TOKEN=${AFD_TP_TOKEN:-}
+      # Auto-derived by docker/entrypoint.sh as API_PORT + 1 (default 28131) when unset
+      - AFD_STATS_PORT=${AFD_STATS_PORT:-}
+      # Auto-derived by docker/entrypoint.sh: 1 only when BIND_HOST is non-loopback and HYBRIDAFD_API_KEY is set
+      - AFD_STATS_BIND_LAN=${AFD_STATS_BIND_LAN:-}
+      # Set HYBRIDAFD_TOKEN from `./hybridafd worker` before `docker compose up`
+      # (default empty so `docker compose build` succeeds prior to token generation; runtime enforces auth)
+      - HYBRIDAFD_TOKEN=${HYBRIDAFD_TOKEN:-}
+      - HYBRIDAFD_API_KEY=${HYBRIDAFD_API_KEY:-}
+      - LD_LIBRARY_PATH=/opt/hybridafd/lib
+    volumes:
+      - ${GPU_MODEL_DIR:-${HYBRIDAFD_WEIGHTS_DIR:-/models/checkpoint}}:/models/checkpoint:ro
+    command:
+      - serve
+      - /models/checkpoint
+      - --host
+      - ${BIND_HOST:-127.0.0.1}
+      - --port
+      - ${API_PORT:-28130}
+      - --no-update-check
+    restart: unless-stopped

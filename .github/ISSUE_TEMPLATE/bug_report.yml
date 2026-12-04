@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a build failure, runtime crash, wire handshake error, or CLI issue in HybridAFD.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include exact hardware, OS/CUDA/macOS versions, and scrubbed logs (no private LAN IPs, hostnames, or API tokens).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction command(s)
+      description: Exact `./hybridafd` or build command(s) that triggered the issue.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & software versions
+      description: |
+        Include GPU model + VRAM, Mac chip + unified RAM, interconnect (10GbE / 2.5GbE / TB5), macOS version, CUDA version, and binary `--version` output.
+      placeholder: |
+        - Release / commit: v0.1.0
+        - Linux GPU host: Ubuntu 24.04, CUDA 13.3, 2x RTX PRO 6000 (192 GiB)
+        - Mac worker: macOS 26.x, M5 Ultra 256 GB, iogpu.wired_limit_mb=0
+        - Interconnect: Direct 10GbE TCP
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Scrubbed logs / error output
+      description: Paste relevant JSON error codes (`ERR_*`) or stderr output with IPs/tokens redacted.
+      render: text

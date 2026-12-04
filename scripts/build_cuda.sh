@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build HybridAFD CUDA coordinators on Linux (x86_64 RTX sm_120a or aarch64 DGX Spark sm_121a):
+#   - libdsv41_hybrid_afd.so       (Blackwell CUDA master engine for DeepSeek-V4.1-Flash)
+#   - hybridafd-dsv41-server       (DeepSeek-V4.1-Flash HybridAFD OpenAI coordinator)
+#   - p2p_probe                    (CUDA P2P / NVLink capability probe)
+#
+# Usage:
+#   scripts/build_cuda.sh [--arch sm_120a|sm_121a] [--target all|dsv41|lib] [--cpu baseline|native|<zig-cpu>] [--out <dir>]
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_TREE="${REPO_ROOT}/.build/tf-patched"
+OUT_DIR="${REPO_ROOT}/.build"
+TARGET="all"
+CUDA_SM_ARCH=""
+CPU_MODEL="${HYBRIDAFD_CPU:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --arch) CUDA_SM_ARCH="$2"; shift 2 ;;
+    --target) TARGET="$2"; shift 2 ;;
+    --cpu) CPU_MODEL="$2"; shift 2 ;;
+    --out) OUT_DIR="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1 (expected --arch sm_120a|sm_121a --target all|dsv41|lib --cpu <cpu> --out <dir>)" >&2; exit 2 ;;
+  esac
+done
+
+HOST_ARCH="$(uname -m)"
+if [[ -z "${CUDA_SM_ARCH}" ]]; then
+  if [[ "${HOST_ARCH}" == "aarch64" || "${HOST_ARCH}" == "arm64" ]]; then
+    CUDA_SM_ARCH="sm_121a"
+  else
+    CUDA_SM_ARCH="sm_120a"
+  fi
+fi
+case "${CUDA_SM_ARCH}" in
+  sm_120a|sm_121a) ;;
+  *)
+    echo "ERROR: unsupported --arch '${CUDA_SM_ARCH}' (supported: sm_120a, sm_121a)" >&2
+    exit 2
+    ;;
+esac
+if [[ -z "${CPU_MODEL}" && "${HYBRIDAFD_RELEASE_BUILD:-0}" == "1" ]]; then
+  CPU_MODEL="baseline"
+fi
+
+ZIG_CPU_FLAGS=()
+CXX_CPU_FLAGS=()
+NVCC_CPU_OPT=""
+if [[ -n "${CPU_MODEL}" && "${CPU_MODEL}" != "native" ]]; then
+  ZIG_CPU_FLAGS+=("-Dcpu=${CPU_MODEL}")
+  if [[ "${HOST_ARCH}" == "x86_64" ]]; then
+    case "${CPU_MODEL}" in
+      baseline) CXX_CPU_FLAGS+=("-march=x86-64"); NVCC_CPU_OPT=",-march=x86-64" ;;
+      x86_64_v2) CXX_CPU_FLAGS+=("-march=x86-64-v2"); NVCC_CPU_OPT=",-march=x86-64-v2" ;;
+      x86_64_v3) CXX_CPU_FLAGS+=("-march=x86-64-v3"); NVCC_CPU_OPT=",-march=x86-64-v3" ;;
+      x86_64_v4) CXX_CPU_FLAGS+=("-march=x86-64-v4"); NVCC_CPU_OPT=",-march=x86-64-v4" ;;
+      *) CXX_CPU_FLAGS+=("-march=${CPU_MODEL//_/-}"); NVCC_CPU_OPT=",-march=${CPU_MODEL//_/-}" ;;
+    esac
+  elif [[ "${HOST_ARCH}" == "aarch64" || "${HOST_ARCH}" == "arm64" ]]; then
+    case "${CPU_MODEL}" in
+      baseline) CXX_CPU_FLAGS+=("-march=armv8-a"); NVCC_CPU_OPT=",-march=armv8-a" ;;
+      *) CXX_CPU_FLAGS+=("-mcpu=${CPU_MODEL//_/-}"); NVCC_CPU_OPT=",-mcpu=${CPU_MODEL//_/-}" ;;
+    esac
+  fi
+fi
+
+CUDA_COMPUTE_ARCH="${CUDA_SM_ARCH/sm_/compute_}"
+BIN_DIR="${OUT_DIR}/bin"
+LIB_DIR="${OUT_DIR}/lib"
+mkdir -p "${BIN_DIR}" "${LIB_DIR}"
+
+command -v nvcc >/dev/null 2>&1 || { echo "ERROR: nvcc not found in PATH." >&2; exit 1; }
+command -v zig >/dev/null 2>&1 || { echo "ERROR: zig 0.17.0 not found in PATH." >&2; exit 1; }
+command -v strip >/dev/null 2>&1 || { echo "ERROR: strip (binutils) not found in PATH." >&2; exit 1; }
+
+build_lib() {
+  echo "[build_cuda] Building libdsv41_hybrid_afd.so (${HOST_ARCH}, ${CUDA_SM_ARCH}, cpu=${CPU_MODEL:-native})..."
+  local nccl_flags=()
+  local nccl_libs=()
+  local has_nccl=0
+  for h in /usr/include/nccl.h /usr/local/cuda/include/nccl.h /usr/local/cuda/targets/sbsa-linux/include/nccl.h /usr/local/cuda/targets/x86_64-linux/include/nccl.h; do
+    if [[ -f "${h}" ]]; then
+      has_nccl=1
+      break
+    fi
+  done
+  if [[ "${has_nccl}" == "1" ]]; then
+    nccl_libs=(-lnccl)
+  else
+    echo "[build_cuda] libnccl-dev header not found; compiling libdsv41_hybrid_afd.so with -DHYBRIDAFD_NO_NCCL"
+    nccl_flags=(-DHYBRIDAFD_NO_NCCL)
+  fi
+
+  local cuda_lib_flags=()
+  for d in /usr/local/cuda/lib64 /usr/local/cuda/targets/sbsa-linux/lib /usr/local/cuda/targets/x86_64-linux/lib; do
+    if [[ -d "${d}" ]]; then
+      cuda_lib_flags+=(-L"${d}")
+    fi
+  done
+
+  (
+    cd "${REPO_ROOT}"
+    nvcc -O3 -std=c++17 -gencode="arch=${CUDA_COMPUTE_ARCH},code=${CUDA_SM_ARCH}" \
+      -Xcompiler "-fPIC,-ffile-prefix-map=${REPO_ROOT}=.${NVCC_CPU_OPT}" -shared \
+      "${nccl_flags[@]}" \
+      -Iproto -Icuda \
+      cuda/hybrid_afd_engine.cu \
+      -o "${LIB_DIR}/libdsv41_hybrid_afd.so" \
+      "${cuda_lib_flags[@]}" -lcudart -lcublas "${nccl_libs[@]}" -lpthread
+  )
+  strip --strip-unneeded "${LIB_DIR}/libdsv41_hybrid_afd.so"
+  echo "[build_cuda] Built: ${LIB_DIR}/libdsv41_hybrid_afd.so"
+
+  if [[ ! -f "${REPO_ROOT}/cuda/tp_rank1_main.cpp" ]]; then
+    echo "ERROR: Missing required TP rank-1 daemon source: ${REPO_ROOT}/cuda/tp_rank1_main.cpp" >&2
+    exit 1
+  fi
+  (
+    cd "${REPO_ROOT}"
+    g++ -O3 -std=c++17 ${CXX_CPU_FLAGS[@]+"${CXX_CPU_FLAGS[@]}"} "-ffile-prefix-map=${REPO_ROOT}=." \
+      -Icuda cuda/tp_rank1_main.cpp \
+      -L"${LIB_DIR}" -Wl,-rpath,'$ORIGIN/../lib' -ldsv41_hybrid_afd -lpthread \
+      -o "${BIN_DIR}/hybridafd-dsv41-rank1"
+  )
+  strip -s "${BIN_DIR}/hybridafd-dsv41-rank1"
+  echo "[build_cuda] Built: ${BIN_DIR}/hybridafd-dsv41-rank1"
+
+  (
+    cd "${REPO_ROOT}"
+    nvcc -O3 -std=c++17 -gencode="arch=${CUDA_COMPUTE_ARCH},code=${CUDA_SM_ARCH}" \
+      -Xcompiler "-ffile-prefix-map=${REPO_ROOT}=.${NVCC_CPU_OPT}" \
+      planner/p2p_probe.cu \
+      -o "${BIN_DIR}/p2p_probe" "${cuda_lib_flags[@]}" -lcudart
+  )
+  strip -s "${BIN_DIR}/p2p_probe"
+  echo "[build_cuda] Built: ${BIN_DIR}/p2p_probe"
+}
+
+bootstrap_tree() {
+  bash "${REPO_ROOT}/scripts/bootstrap.sh" --out "${BUILD_TREE}"
+}
+
+build_dsv41() {
+  echo "[build_cuda] Building hybridafd-dsv41-server + Engram pack tools (${HOST_ARCH}, ReleaseFast, cpu=${CPU_MODEL:-native})..."
+  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=ReleaseFast -Dafd-lib-dir="${LIB_DIR}" dsv41-hybrid-afd-serve dsv41-engram-pack dsv41-assets)
+  cp "${BUILD_TREE}/zig-out/bin/tensorfold-dsv41-hybrid-afd" "${BIN_DIR}/hybridafd-dsv41-server"
+  cp "${BUILD_TREE}/zig-out/bin/tf-dsv41-engram-pack" "${BIN_DIR}/tf-dsv41-engram-pack"
+  cp "${BUILD_TREE}/zig-out/bin/tf-dsv41-token-map" "${BIN_DIR}/tf-dsv41-token-map"
+  strip -s "${BIN_DIR}/hybridafd-dsv41-server" "${BIN_DIR}/tf-dsv41-engram-pack" "${BIN_DIR}/tf-dsv41-token-map"
+  echo "[build_cuda] Built: ${BIN_DIR}/hybridafd-dsv41-server, ${BIN_DIR}/tf-dsv41-engram-pack, ${BIN_DIR}/tf-dsv41-token-map"
+}
+
+build_native() {
+  echo "[build_cuda] Building hybridafd-server multi-family CUDA coordinator (${HOST_ARCH}, ${CUDA_SM_ARCH}, cpu=${CPU_MODEL:-native})..."
+  local tf_arch="${CUDA_SM_ARCH%a}"
+  local nvcc_bin
+  nvcc_bin="$(command -v nvcc)"
+  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=ReleaseFast -Dgpu="${tf_arch}" -Dnvcc="${nvcc_bin}" install)
+  if [[ -f "${BUILD_TREE}/zig-out/native/bin/tensorfold-native" ]]; then
+    cp "${BUILD_TREE}/zig-out/native/bin/tensorfold-native" "${BIN_DIR}/hybridafd-server"
+  elif [[ -f "${BUILD_TREE}/zig-out/bin/tensorfold-native" ]]; then
+    cp "${BUILD_TREE}/zig-out/bin/tensorfold-native" "${BIN_DIR}/hybridafd-server"
+  elif [[ -f "${BUILD_TREE}/zig-out/bin/tensorfold" ]]; then
+    cp "${BUILD_TREE}/zig-out/bin/tensorfold" "${BIN_DIR}/hybridafd-server"
+  else
+    echo "ERROR: tensorfold-native binary not found under ${BUILD_TREE}/zig-out" >&2
+    exit 1
+  fi
+  echo "[build_cuda] Built: ${BIN_DIR}/hybridafd-server"
+}
+
+has_extra_coordinators() {
+  local d
+  for d in "${REPO_ROOT}/coordinators/"*; do
+    if [[ -d "${d}" && "$(basename "${d}")" != "deepseek_v41" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "${TARGET}" in
+  lib)
+    build_lib
+    ;;
+  dsv41)
+    build_lib
+    bootstrap_tree
+    build_dsv41
+    ;;
+  native)
+    if ! has_extra_coordinators; then
+      echo "ERROR: multi-family native coordinator target is not included in this release (expected --target all|dsv41|lib)." >&2
+      exit 2
+    fi
+    bootstrap_tree
+    build_native
+    ;;
+  all)
+    build_lib
+    bootstrap_tree
+    build_dsv41
+    if has_extra_coordinators; then
+      build_native
+    fi
+    ;;
+  *)
+    echo "ERROR: unknown --target '${TARGET}' (expected all|dsv41|lib)" >&2
+    exit 2
+    ;;
+esac
