@@ -1,0 +1,1797 @@
+{
+  "schema": "hybridafd.tuning.v1",
+  "generated_at_utc": "2026-12-03T16:57:28Z",
+  "source": "live_tuned",
+  "chip": "Apple M5 Ultra",
+  "chip_slug": "apple_m5_ultra",
+  "quant": "mxfp4_g32",
+  "memcpy_floor_gbps": 963.5242,
+  "shapes": {
+    "dsv41": {
+      "hidden": 5120,
+      "inter": 2304,
+      "topk": 6,
+      "num_experts": 24,
+      "no_gate": false,
+      "use_ptrs": false,
+      "kernel_variant": "fused",
+      "memcpy_floor_gbps": 963.5242,
+      "gpu_footprint_mib": 431.64
+    }
+  },
+  "zero_overhead_verified": true,
+  "stability_runs": 2,
+  "stability_verified": true,
+  "provenance": {
+    "shader_sha256": "91acb6811e236c955031ffc339fb0c40e285c784a2afec4e47598d58d05ff9ec",
+    "warmup_cv_pct": 0.1987,
+    "interleaved_rounds": 45,
+    "hysteresis_pct": 2.5,
+    "align_offset": 0,
+    "deterministic": true,
+    "stability_runs": 2,
+    "stability_verified": true
+  },
+  "entries": [
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 1,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 1,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 85.125,
+      "tuned_us": 80.0937,
+      "baseline_gbps": 883.44,
+      "tuned_gbps": 938.93,
+      "baseline_pct_memcpy": 91.69,
+      "tuned_pct_memcpy": 97.45,
+      "speedup_vs_baseline": 1.0628,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 1.4167,
+        "cv_pct": 2.1329,
+        "paired_wins": 45,
+        "tie_break_reason": "canonical_tie_break",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 79.9062,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 80.0937,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 80.4583,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 80.75,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 84.8542,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 85.125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 85.1771,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 85.2292,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 85.3437,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 85.625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 85.8958,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 88.3021,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 93.9167,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 94.0833,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 94.5937,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 94.9896,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 1,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 47.8438,
+      "tuned_us": 45.0729,
+      "baseline_gbps": 785.92,
+      "tuned_gbps": 834.23,
+      "baseline_pct_memcpy": 81.57,
+      "tuned_pct_memcpy": 86.58,
+      "speedup_vs_baseline": 1.0615,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 16.6458,
+        "cv_pct": 52.7085,
+        "paired_wins": 38,
+        "tie_break_reason": "canonical_tie_break",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 41.9167,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 43.7812,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 43.8542,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 44.3542,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 45.0729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 45.625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 45.6875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 46.3125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 46.8438,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 47.1042,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 47.8438,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 48.9271,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 80.2396,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 82.0625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 89.0729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 98.7187,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 2,
+      "cfg": {
+        "sg_per_tg": 2,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 122.0729,
+      "tuned_us": 122.0729,
+      "baseline_gbps": 1026.74,
+      "tuned_gbps": 1026.74,
+      "baseline_pct_memcpy": 106.56,
+      "tuned_pct_memcpy": 106.56,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 2.1875,
+        "cv_pct": 1.2914,
+        "paired_wins": 22,
+        "tie_break_reason": "kept_default_within_hysteresis",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 121.8229,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 121.8646,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 121.8958,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 122.0729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 122.7396,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 122.9687,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 123.0104,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 123.5,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 123.5625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 123.7292,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 123.9167,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 124.5729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 128.2917,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 129.0625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 129.125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 135.125,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 2,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 4,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 62.3854,
+      "tuned_us": 58.3542,
+      "baseline_gbps": 1004.54,
+      "tuned_gbps": 1073.94,
+      "baseline_pct_memcpy": 104.26,
+      "tuned_pct_memcpy": 111.46,
+      "speedup_vs_baseline": 1.0691,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 1.8125,
+        "cv_pct": 3.3039,
+        "paired_wins": 42,
+        "tie_break_reason": "canonical_tie_break",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 57.375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 57.5208,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 58.3542,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 59.2083,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 59.6458,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 59.7604,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 59.8229,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 59.9375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 60.9687,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 61.9896,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 62.3854,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 63.5417,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 91.7292,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 92.7708,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 100.4479,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 102.9687,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 4,
+      "cfg": {
+        "sg_per_tg": 2,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 232.1354,
+      "tuned_us": 232.1354,
+      "baseline_gbps": 809.9,
+      "tuned_gbps": 809.9,
+      "baseline_pct_memcpy": 84.06,
+      "tuned_pct_memcpy": 84.06,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 2.7083,
+        "cv_pct": 0.7109,
+        "paired_wins": 11,
+        "tie_break_reason": "kept_default_within_hysteresis",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 230.875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 231.1979,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 231.25,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 232.1354,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 232.6146,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 232.6354,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 233.0729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 233.125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 233.1354,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 233.2813,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 233.6146,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 234.7813,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 239.4687,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 240.0,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 242.9479,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 244.7292,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 4,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 4,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 111.3125,
+      "tuned_us": 106.2917,
+      "baseline_gbps": 844.5,
+      "tuned_gbps": 884.39,
+      "baseline_pct_memcpy": 87.65,
+      "tuned_pct_memcpy": 91.79,
+      "speedup_vs_baseline": 1.0472,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 1.8125,
+        "cv_pct": 1.6235,
+        "paired_wins": 42,
+        "tie_break_reason": "canonical_tie_break",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 105.6042,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 106.2917,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 107.2188,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 109.4687,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 110.1875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 111.1563,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 111.3125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 111.9375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 112.1875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 112.7083,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 116.0417,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 116.5729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 164.0625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 172.0833,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 172.6458,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 172.6875,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 8,
+      "cfg": {
+        "sg_per_tg": 2,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 505.2083,
+      "tuned_us": 505.2083,
+      "baseline_gbps": 595.42,
+      "tuned_gbps": 595.42,
+      "baseline_pct_memcpy": 61.8,
+      "tuned_pct_memcpy": 61.8,
+      "speedup_vs_baseline": 1.0,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 2.125,
+        "cv_pct": 0.3305,
+        "paired_wins": 3,
+        "tie_break_reason": "kept_default_within_hysteresis",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 501.2917,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 501.5833,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 501.8333,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 502.3125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 505.2083,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 505.5417,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 506.25,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 506.8333,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 511.4167,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 511.6875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 511.875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 514.5,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 515.875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 520.7083,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 520.7083,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 521.4167,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 8,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 205.9063,
+      "tuned_us": 195.7708,
+      "baseline_gbps": 730.45,
+      "tuned_gbps": 768.27,
+      "baseline_pct_memcpy": 75.81,
+      "tuned_pct_memcpy": 79.74,
+      "speedup_vs_baseline": 1.0518,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 3.6354,
+        "cv_pct": 1.6148,
+        "paired_wins": 44,
+        "tie_break_reason": "canonical_tie_break",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 191.0,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 191.1146,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 195.4583,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 195.7708,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 197.0313,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 202.0313,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 205.375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 205.5,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 205.9063,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 207.6875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 210.375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 221.8125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 305.4688,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 305.5625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 309.5312,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 324.75,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "gate_up_glu",
+      "batch": 16,
+      "cfg": {
+        "sg_per_tg": 8,
+        "rps": 8,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 916.625,
+      "tuned_us": 887.0,
+      "baseline_gbps": 328.17,
+      "tuned_gbps": 339.13,
+      "baseline_pct_memcpy": 34.06,
+      "tuned_pct_memcpy": 35.2,
+      "speedup_vs_baseline": 1.0334,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 99.7708,
+        "cv_pct": 21.7115,
+        "paired_wins": 45,
+        "tie_break_reason": "clear_winner",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 887.0,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 911.4167,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 911.4375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 911.75,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 911.8542,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 912.4583,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 913.5,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 914.1875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 914.2917,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 914.75,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 914.9375,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 915.875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 916.625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 916.8125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 917.8125,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 918.4375,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    },
+    {
+      "shape": "dsv41",
+      "op": "down_combine",
+      "batch": 16,
+      "cfg": {
+        "sg_per_tg": 1,
+        "rps": 4,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "baseline_us": 363.7083,
+      "tuned_us": 332.0729,
+      "baseline_gbps": 413.53,
+      "tuned_gbps": 452.93,
+      "baseline_pct_memcpy": 42.92,
+      "tuned_pct_memcpy": 47.01,
+      "speedup_vs_baseline": 1.0953,
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0,
+      "stats": {
+        "iqr_us": 0.9375,
+        "cv_pct": 0.2029,
+        "paired_wins": 45,
+        "tie_break_reason": "clear_winner",
+        "paired_rounds": 45,
+        "guided_16_regret_us": 0.0
+      },
+      "candidates": [
+        {
+          "sg_per_tg": 1,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 332.0729,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 346.9063,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 347.1458,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 349.0313,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 361.9062,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 363.7083,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 369.6562,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 2,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 383.1875,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 4,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 383.3333,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 388.5,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 396.4583,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 1,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 415.1979,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 4,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 533.1771,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 8,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 548.5625,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 2,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 586.6771,
+          "stage2": true,
+          "guided_16": true
+        },
+        {
+          "sg_per_tg": 1,
+          "rps": 8,
+          "k_unroll": 1,
+          "stage_x": 0,
+          "median_us": 618.4167,
+          "stage2": true,
+          "guided_16": true
+        }
+      ]
+    }
+  ]
+}

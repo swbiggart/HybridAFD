@@ -1,0 +1,66 @@
+{
+  "schema": "hybridafd.tuning.v1",
+  "source": "default_verified",
+  "chip": "Generic Baseline (nvfp4 Defaults)",
+  "chip_slug": "defaults",
+  "quant": "nvfp4_g16",
+  "memcpy_floor_gbps": 800.0,
+  "dispatch_thresholds": {
+    "nax_min_rows": 129,
+    "xmma_decode": true
+  },
+  "shapes": {
+    "moe_d6144_i2560_g16": {
+      "hidden": 6144,
+      "inter": 2560,
+      "topk": 8,
+      "num_experts": 16,
+      "no_gate": false,
+      "use_ptrs": false,
+      "kernel_variant": "fused"
+    },
+    "minimax_m3": {
+      "hidden": 6144,
+      "inter": 3072,
+      "topk": 4,
+      "num_experts": 16,
+      "no_gate": false,
+      "use_ptrs": true,
+      "kernel_variant": "ptrs_dec"
+    }
+  },
+  "entries": [
+    {
+      "quant": "nvfp4_g16",
+      "shape": "moe_d6144_i2560_g16",
+      "op": "gate_up_glu",
+      "batch": 1,
+      "cfg": {
+        "sg_per_tg": 2,
+        "rps": 2,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    },
+    {
+      "quant": "nvfp4_g16",
+      "shape": "moe_d6144_i2560_g16",
+      "op": "down_combine",
+      "batch": 1,
+      "cfg": {
+        "sg_per_tg": 4,
+        "rps": 4,
+        "k_unroll": 1,
+        "stage_x": 0
+      },
+      "parity_ok": true,
+      "exact_bf16_pct": 100.0,
+      "max_ulp": 0,
+      "mismatches": 0
+    }
+  ]
+}
