@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Declarative model & runtime catalog loader, schema validator, and layer-split math (`models/catalog.json`)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from cli.errors import HybridAFDError
+
+from cli.schemas import CATALOG_SCHEMA
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CATALOG_PATH = REPO_ROOT / "models" / "catalog.json"
+
+REQUIRED_METAL_WORKERS = (
+    "hybridafd-metal-mxfp4",
+)
+REQUIRED_CUDA_TARGETS = ("sm_120", "sm_121")
+ALLOWED_POLICIES = ("prefix", "asym")
+ALLOWED_SHARD_LAYOUTS = ("per_layer", "mixed_mlx")
+ALLOWED_HARDWARE_TIERS = ("compact", "prosumer", "creator", "workstation")
+REQUIRED_KERNEL_DEP_QUANTS = ("mxfp4",)
+
+REQUIRED_MODEL_FIELDS: dict[str, tuple[type, ...]] = {
+    "slug": (str,),
+    "name": (str,),
+    "upstream_repo": (str,),
+    "quant": (str,),
+    "metal_worker": (str,),
+    "cuda_targets": (list,),
+    "layers": (int,),
+    "total_gib": (int, float),
+    "per_layer_gib": (int, float),
+    "base_coord_gib": (int, float),
+    "placement_policy": (str,),
+    "shard_layout": (str,),
+    "min_rtx_gib": (int, float),
+    "min_mac_gib": (int, float),
+    "golden_shas": (dict,),
+    "measured_receipts": (list,),
+}
+
+
+class CatalogValidationError(ValueError):
+    """Raised when models/catalog.json fails schema validation."""
+
+
+def model_backbone_layers(model: dict[str, Any]) -> int:
+    """Return total backbone layer count (equals `layers` on uniform models, 88 on Nemotron-H)."""
+    arch = model.get("architecture") or {}
+    return int(arch.get("total_backbone_layers") or model["layers"])
+
+
+def model_local_layer_bounds(model: dict[str, Any]) -> tuple[int, int]:
+    """Return engine-supported inclusive [min_k, max_k] backbone cutoff bounds."""
+    backbone_layers = model_backbone_layers(model)
+    min_k = max(0, int(model.get("min_local_layers", 0)))
+    max_k = min(backbone_layers - 1, int(model.get("max_local_layers", backbone_layers - 1)))
+    return min_k, max_k
+
+
+def model_moe_layer_indices(model: dict[str, Any]) -> list[int]:
+    """Return exact sorted backbone indices of routed-MoE layers for a model."""
+    arch = model.get("architecture") or {}
+    explicit = arch.get("moe_layer_indices")
+    if isinstance(explicit, list) and explicit:
+        return [int(i) for i in explicit]
+    pat = arch.get("hybrid_override_pattern")
+    if isinstance(pat, str) and pat:
+        return [i for i, ch in enumerate(pat) if ch == "E"]
+    layers = int(model["layers"])
+    dense = int(arch.get("dense_layers", 0) or 0)
+    return list(range(dense, layers))
+
+
+def model_layer_stats(
+    model: dict[str, Any],
+    local_layers: int,
+    rank1_local_layers: int | None = None,
+) -> dict[str, int]:
+    """Single source of truth for backbone cutoff (`--local-layers`) -> exact local/remote MoE counts.
+
+    `--local-layers` (K0) and optional `--rank1-local-layers` (K1) are ALWAYS backbone layer
+    indices matching `--start-layer` on the Mac worker and `TF_AFD_LOCAL_LAYERS` /
+    `TF_AFD_RANK1_LOCAL_LAYERS` / `AFD_LOCAL_LAYERS` on the CUDA coordinator:
+      - Backbone layers `< K0`: local on GPU (or TP=2 across both GPUs)
+      - Backbone layers `[K0, K1)`: local full on GPU rank 1 (asymmetric TP=2 when K1 > K0)
+      - Backbone MoE layers `>= max(K0, K1)`: remote routed MoE on Apple Silicon Mac worker
+    """
+    backbone_layers = model_backbone_layers(model)
+    moe_indices = model_moe_layer_indices(model)
+    k0 = int(local_layers)
+    k1 = int(rank1_local_layers) if rank1_local_layers is not None else k0
+    if k1 < k0:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--rank1-local-layers ({k1}) must be >= --local-layers ({k0}).",
+        )
+    remote_start = max(k0, k1)
+    tp2_local_moe = sum(1 for idx in moe_indices if idx < k0)
+    rank1_local_moe = sum(1 for idx in moe_indices if k0 <= idx < remote_start)
+    local_moe = tp2_local_moe + rank1_local_moe
+    remote_moe = sum(1 for idx in moe_indices if idx >= remote_start)
+    return {
+        "backbone_layers": backbone_layers,
+        "total_moe_layers": len(moe_indices),
+        "local_layers": k0,
+        "rank1_local_layers": k1,
+        "remote_start_layer": remote_start,
+        "tp2_local_moe_layers": tp2_local_moe,
+        "rank1_local_moe_layers": rank1_local_moe,
+        "local_moe_layers": local_moe,
+        "remote_moe_layers": remote_moe,
+    }
+
+
+def backbone_cutoff_for_local_moe_count(model: dict[str, Any], target_local_moe: int) -> int:
+    """Return the smallest backbone cutoff K such that at most `target_local_moe` MoE layers have idx < K."""
+    moe_indices = model_moe_layer_indices(model)
+    backbone_layers = model_backbone_layers(model)
+    if target_local_moe <= 0:
+        return 0
+    if target_local_moe >= len(moe_indices):
+        return backbone_layers
+    # Putting cutoff right after the (target_local_moe - 1)-th MoE layer (i.e. at the next MoE index)
+    return moe_indices[target_local_moe]
+
+
+def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
+    """Strictly validate the declarative catalog structure and cross-references."""
+    if not isinstance(data, dict):
+        raise CatalogValidationError("Catalog root must be a JSON object.")
+
+    if data.get("schema") != CATALOG_SCHEMA:
+        raise CatalogValidationError(
+            f"Unsupported catalog schema: {data.get('schema')!r} (expected {CATALOG_SCHEMA!r})"
+        )
+
+    release = data.get("release")
+    if not isinstance(release, dict):
+        raise CatalogValidationError("Missing or invalid 'release' section.")
+    for key in ("version", "source_submodule", "bootstrap_script", "mac_build_script", "cuda_build_script"):
+        if not isinstance(release.get(key), str) or not release[key].strip():
+            raise CatalogValidationError(f"release.{key} must be a non-empty string.")
+
+    metal_workers = data.get("metal_workers")
+    if not isinstance(metal_workers, dict):
+        raise CatalogValidationError("Missing or invalid 'metal_workers' section.")
+    for req_worker in REQUIRED_METAL_WORKERS:
+        if req_worker not in metal_workers:
+            raise CatalogValidationError(f"Required Metal worker missing from catalog: {req_worker}")
+    for wkey, wval in metal_workers.items():
+        if not isinstance(wval, dict):
+            raise CatalogValidationError(f"metal_workers.{wkey} must be an object.")
+        for f in ("name", "os", "arch", "install_relpath"):
+            if not isinstance(wval.get(f), str) or not wval[f].strip():
+                raise CatalogValidationError(f"metal_workers.{wkey}.{f} must be a non-empty string.")
+        if wval["os"] != "darwin" or wval["arch"] != "arm64":
+            raise CatalogValidationError(f"metal_workers.{wkey} must target darwin/arm64.")
+
+    cuda_targets = data.get("cuda_targets")
+    if not isinstance(cuda_targets, dict):
+        raise CatalogValidationError("Missing or invalid 'cuda_targets' section.")
+    for req_arch in REQUIRED_CUDA_TARGETS:
+        if req_arch not in cuda_targets:
+            raise CatalogValidationError(f"Required CUDA target missing from catalog: {req_arch}")
+    for akey, aval in cuda_targets.items():
+        if not isinstance(aval, dict):
+            raise CatalogValidationError(f"cuda_targets.{akey} must be an object.")
+        for f in ("arch", "memory_type"):
+            if not isinstance(aval.get(f), str) or not aval[f].strip():
+                raise CatalogValidationError(f"cuda_targets.{akey}.{f} must be a non-empty string.")
+        if not isinstance(aval.get("devices"), list) or not aval["devices"]:
+            raise CatalogValidationError(f"cuda_targets.{akey}.devices must be a non-empty list.")
+
+    models = data.get("models")
+    if not isinstance(models, list) or not models:
+        raise CatalogValidationError("'models' must be a non-empty list.")
+
+    seen_slugs: set[str] = set()
+    for idx, model in enumerate(models):
+        if not isinstance(model, dict):
+            raise CatalogValidationError(f"models[{idx}] must be an object.")
+        for field, expected_types in REQUIRED_MODEL_FIELDS.items():
+            if field not in model:
+                raise CatalogValidationError(f"models[{idx}] missing required field '{field}'.")
+            val = model[field]
+            if isinstance(val, bool) or not isinstance(val, expected_types):
+                raise CatalogValidationError(
+                    f"models[{idx}].{field} has invalid type {type(val).__name__}."
+                )
+
+        slug = model["slug"]
+        if slug in seen_slugs:
+            raise CatalogValidationError(f"Duplicate model slug in catalog: {slug}")
+        seen_slugs.add(slug)
+
+        is_lab = bool(model.get("lab_only", False))
+        if not is_lab and model["metal_worker"] not in metal_workers:
+            raise CatalogValidationError(
+                f"Model {slug}: unknown metal_worker {model['metal_worker']!r}."
+            )
+        if not model["cuda_targets"] or any(t not in cuda_targets for t in model["cuda_targets"]):
+            raise CatalogValidationError(
+                f"Model {slug}: invalid cuda_targets {model['cuda_targets']!r}."
+            )
+        if not is_lab and model["placement_policy"] not in ALLOWED_POLICIES:
+            raise CatalogValidationError(
+                f"Model {slug}: placement_policy must be one of {ALLOWED_POLICIES}."
+            )
+        if not is_lab and model["shard_layout"] not in ALLOWED_SHARD_LAYOUTS:
+            raise CatalogValidationError(
+                f"Model {slug}: shard_layout must be one of {ALLOWED_SHARD_LAYOUTS}."
+            )
+        if model["layers"] <= 0:
+            raise CatalogValidationError(f"Model {slug}: layers must be positive.")
+        for num_field in ("total_gib", "per_layer_gib", "base_coord_gib", "min_rtx_gib", "min_mac_gib"):
+            if model[num_field] <= 0:
+                raise CatalogValidationError(f"Model {slug}: {num_field} must be > 0.")
+
+        min_host_ram = model.get("min_host_ram_gib")
+        if min_host_ram is not None:
+            if isinstance(min_host_ram, bool) or not isinstance(min_host_ram, (int, float)) or min_host_ram <= 0:
+                raise CatalogValidationError(f"Model {slug}: min_host_ram_gib must be a positive number.")
+            host_ram_cap = 512.0 if float(model.get("engram_gib") or 0.0) > 0.0 else 64.0
+            if float(min_host_ram) > host_ram_cap:
+                raise CatalogValidationError(
+                    f"Model {slug}: min_host_ram_gib ({min_host_ram} GiB) exceeds the {host_ram_cap:.0f} GiB host RAM cap."
+                )
+
+        mac_512 = model.get("mac_512gb")
+        if mac_512 is not None:
+            if not isinstance(mac_512, dict):
+                raise CatalogValidationError(f"Model {slug}: mac_512gb must be an object.")
+            for req_f in ("mac_wired_cap_gib", "max_context_tokens", "max_slots"):
+                v = mac_512.get(req_f)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                    raise CatalogValidationError(f"Model {slug}: mac_512gb.{req_f} must be a positive number.")
+
+        drafter = model.get("drafter")
+        if drafter is not None:
+            if not isinstance(drafter, dict):
+                raise CatalogValidationError(f"Model {slug}: drafter must be an object or null.")
+            for df in ("name", "repo"):
+                if not isinstance(drafter.get(df), str) or not drafter[df].strip():
+                    raise CatalogValidationError(f"Model {slug}: drafter.{df} must be a non-empty string.")
+            if not isinstance(drafter.get("block"), int) or drafter["block"] <= 0:
+                raise CatalogValidationError(f"Model {slug}: drafter.block must be a positive int.")
+            if isinstance(drafter.get("gib"), bool) or not isinstance(drafter.get("gib"), (int, float)):
+                raise CatalogValidationError(f"Model {slug}: drafter.gib must be a number.")
+
+        if not model["golden_shas"]:
+            raise CatalogValidationError(f"Model {slug}: golden_shas must contain at least one verified digest.")
+        for pname, digest in model["golden_shas"].items():
+            if not isinstance(pname, str) or not isinstance(digest, str) or len(digest) < 8:
+                raise CatalogValidationError(f"Model {slug}: invalid golden_shas entry {pname!r}: {digest!r}.")
+
+        receipts = model["measured_receipts"]
+        if not all(isinstance(r, str) and r for r in receipts):
+            raise CatalogValidationError(f"Model {slug}: measured_receipts must be a list of non-empty strings.")
+        if not is_lab and not receipts:
+            raise CatalogValidationError(f"Model {slug}: public launch model must have at least one measured_receipts entry.")
+
+        hw_tiers = model.get("hardware_tiers")
+        if hw_tiers is not None:
+            if not isinstance(hw_tiers, list) or not hw_tiers or any(t not in ALLOWED_HARDWARE_TIERS for t in hw_tiers):
+                raise CatalogValidationError(
+                    f"Model {slug}: hardware_tiers must be a non-empty subset of {ALLOWED_HARDWARE_TIERS}."
+                )
+
+    kernel_deps = data.get("kernel_deps")
+    if kernel_deps is not None:
+        if not isinstance(kernel_deps, dict):
+            raise CatalogValidationError("'kernel_deps' must be a JSON object when present.")
+        needed_quants = set(REQUIRED_KERNEL_DEP_QUANTS)
+        for m in models:
+            if not bool(m.get("lab_only", False)):
+                qf = str(m.get("quant_family") or "").strip().lower()
+                if qf:
+                    needed_quants.add(qf)
+        for qkey in sorted(needed_quants):
+            qpaths = kernel_deps.get(qkey)
+            if not isinstance(qpaths, list) or not qpaths or not all(isinstance(p, str) and p for p in qpaths):
+                raise CatalogValidationError(f"kernel_deps.{qkey} must be a non-empty list of repo-relative paths.")
+        if "shared_wire" in kernel_deps:
+            sw = kernel_deps["shared_wire"]
+            if not isinstance(sw, list) or not all(isinstance(p, str) and p for p in sw):
+                raise CatalogValidationError("kernel_deps.shared_wire must be a list of repo-relative paths.")
+
+    return data
+
+
+class Catalog:
+    """In-memory accessor over the validated declarative catalog."""
+
+    def __init__(self, data: dict[str, Any], path: Path | None = None) -> None:
+        self.data = validate_catalog(data)
+        self.path = path or DEFAULT_CATALOG_PATH
+        self._models_by_slug: dict[str, dict[str, Any]] = {
+            m["slug"]: m for m in self.data["models"]
+        }
+
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> "Catalog":
+        p = Path(path) if path else DEFAULT_CATALOG_PATH
+        if not p.exists():
+            raise CatalogValidationError(f"Catalog file not found: {p}")
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CatalogValidationError(f"Failed to read catalog {p}: {exc}") from exc
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise CatalogValidationError(f"Invalid JSON in catalog {p}: {exc}") from exc
+        return cls(raw, path=p)
+
+    @property
+    def release(self) -> dict[str, Any]:
+        return self.data["release"]
+
+    @property
+    def metal_workers(self) -> dict[str, dict[str, Any]]:
+        return self.data["metal_workers"]
+
+    @property
+    def cuda_targets(self) -> dict[str, dict[str, Any]]:
+        return self.data["cuda_targets"]
+
+    @property
+    def models(self) -> list[dict[str, Any]]:
+        return list(self.data["models"])
+
+    def public_models(self, include_lab: bool = False) -> list[dict[str, Any]]:
+        if include_lab:
+            return list(self.data["models"])
+        return [m for m in self.data["models"] if not m.get("lab_only", False)]
+
+    @property
+    def hardware_tiers(self) -> dict[str, dict[str, Any]]:
+        return dict(self.data.get("hardware_tiers") or {})
+
+    @property
+    def kernel_deps(self) -> dict[str, list[str]]:
+        return {k: list(v) for k, v in (self.data.get("kernel_deps") or {}).items()}
+
+    def slugs(self, include_lab: bool = False) -> list[str]:
+        return [m["slug"] for m in self.public_models(include_lab=include_lab)]
+
+    def get_model(self, slug_or_repo: str) -> dict[str, Any]:
+        key = slug_or_repo.strip()
+        if key in self._models_by_slug:
+            return self._models_by_slug[key]
+        low = key.lower()
+        for m in self.data["models"]:
+            if m["slug"].lower() == low or m["upstream_repo"].lower() == low:
+                return m
+        raise HybridAFDError(
+            "ERR_UNSUPPORTED_MODEL",
+            f"Model '{slug_or_repo}' is not present in models/catalog.json.",
+            fix=f"Use one of the supported catalog slugs: {', '.join(self.slugs())}.",
+            details={"requested": slug_or_repo, "supported_slugs": self.slugs()},
+        )
+
+    def get_metal_worker(self, name: str) -> dict[str, Any]:
+        if name not in self.metal_workers:
+            raise CatalogValidationError(f"Unknown Metal worker: {name}")
+        return self.metal_workers[name]
+
+    def get_cuda_target(self, arch: str) -> dict[str, Any]:
+        if arch not in self.cuda_targets:
+            raise HybridAFDError(
+                "ERR_UNSUPPORTED_MODEL",
+                f"CUDA architecture '{arch}' has no supported coordinator target in catalog.",
+                fix=f"Supported CUDA targets: {', '.join(sorted(self.cuda_targets))}.",
+                details={"arch": arch, "supported_cuda_targets": sorted(self.cuda_targets)},
+            )
+        return self.cuda_targets[arch]
