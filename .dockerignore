@@ -1,0 +1,10 @@
+.git
+.build
+logs
+models/*
+!models/catalog.json
+hybridafd.toml
+docs/assets
+**/__pycache__
+**/*.pyc
+**/.DS_Store

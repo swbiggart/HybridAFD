@@ -1,0 +1,25 @@
+# Build artifacts & local state
+.build/
+dist/
+.local/
+.patch_stage/
+zig-out/
+.zig-cache/
+*.o
+*.so
+*.dylib
+*.a
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local config & runtime logs (never commit personal IPs/paths)
+hybridafd.toml
+.env
+*.log
+*.pid
+logs/
+models/*
+!models/catalog.json
+checkpoints/
+.DS_Store

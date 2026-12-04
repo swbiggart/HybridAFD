@@ -1,0 +1,132 @@
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index a3f55af35e..fb38a425fb 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -21,6 +21,28 @@ pub fn steps(b: *std.Build) void {
+     b.step("test-draft-dsv41-host", "DeepSeek draft source metadata without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source, .filters = &.{"draft sources:"} })).step);
+     const verdicts = @import("dsv41_cuda.zig").module(b, b.graph.host, "sched_verdict_test.zig", false);
+     b.step("test-dsv41-wait-reasons-host", "DeepSeek planner verdicts reach the load ledger as their wait reasons, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verdicts })).step);
++    if (b.graph.host.result.os.tag == .linux) {
++        const lib_dir = b.option([]const u8, "afd-lib-dir", "Directory holding libdsv41_hybrid_afd.so") orelse "/opt/hybridafd/lib";
++        const host = @import("dsv41_shared.zig").moduleAt(b, b.graph.host, .ReleaseFast, "neutral.zig");
++        addImportsAt(b, host, b.graph.host, .ReleaseFast);
++        const afd_mod = b.createModule(.{
++            .root_source_file = b.path("zig/src/families/deepseek_v41/hybrid_afd/cuda_afd.zig"),
++            .target = b.graph.host,
++            .optimize = .ReleaseFast,
++            .link_libc = true,
++            .imports = &.{.{ .name = "dsv41", .module = host }},
++        });
++        for ([_][]const u8{ "engine_api", "core", "tokenizer", "dsv41_serve", "lanes", "json" }) |nm| {
++            afd_mod.addImport(nm, host.import_table.get(nm).?);
++        }
++        afd_mod.addLibraryPath(.{ .cwd_relative = lib_dir });
++        afd_mod.addRPathSpecial("$ORIGIN/../lib");
++        afd_mod.linkSystemLibrary("dsv41_hybrid_afd", .{});
++        const afd_exe = serverOn(b, b.graph.host, .ReleaseFast, afd_mod);
++        afd_exe.name = "tensorfold-dsv41-hybrid-afd";
++        afd_exe.each_lib_rpath = false;
++        b.step("dsv41-hybrid-afd-serve", "Build and install Linux HybridAFD DeepSeek-V4.1 OpenAI server").dependOn(&b.addInstallArtifact(afd_exe, .{}).step);
++    }
+     inline for (.{ false, true }) |cross| {
+         const target = if (cross) b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }) else b.graph.host;
+         const root = @import("dsv41_cuda.zig").module(b, target, "device_host_test.zig", cross);
+diff --git a/zig/build/dsv41_metal.zig b/zig/build/dsv41_metal.zig
+index 5b6f7721d5..082012c55d 100644
+--- a/zig/build/dsv41_metal.zig
++++ b/zig/build/dsv41_metal.zig
+@@ -201,4 +201,14 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
+     // tensorfold-dsv41 over Metal: the native server with this family's lane engine (the CUDA pair's macOS twin)
+     const exe = @import("dsv41_draft.zig").serverOn(b, b.graph.host, .ReleaseSafe, engine(b, metal, sources, .ReleaseFast));
+     b.step("dsv41-metal-serve", "Install tensorfold-dsv41 over Metal (DeepSeek-V4.1 release checkpoints on this Mac)").dependOn(&b.addInstallArtifact(exe, .{}).step);
++
++    const afd_mod = b.createModule(.{
++        .root_source_file = b.path("zig/src/families/deepseek_v41/metal/afd_moe_worker.zig"),
++        .target = b.graph.host, .optimize = .ReleaseFast, .strip = true, .link_libc = true,
++        .imports = &.{ .{ .name = "dsv41_metal", .module = fast.pkg }, .{ .name = "dsv41", .module = fast.host }, .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources } },
++    });
++    afd_mod.addIncludePath(b.path("zig/src/families/deepseek_v41/metal"));
++    afd_mod.addCSourceFile(.{ .file = b.path("zig/src/families/deepseek_v41/metal/tb5_rdma.c"), .flags = &.{"-O3"} });
++    b.step("dsv41-mac-moe-worker", "Build Apple Silicon Metal 4 FP4 Routed-MoE worker").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "dsv41-mac-moe-worker", .root_module = afd_mod }), .{}).step);
++
+ }
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 9eb9d39ded..f95636d4b2 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -32,6 +32,8 @@ pub const seedFor = lanes.sampling.seedFor;
+ pub const LogprobRow = lanes.LogprobRow;
+ 
+ pub const CallGate = @import("engine_request_controls.zig").CallGate;
++pub var afd_stats_fn: ?*const fn (std.mem.Allocator) anyerror![]u8 = null;
++pub var afd_reset_stats_fn: ?*const fn () void = null;
+ pub const Structure = @import("engine_request_controls.zig").Structure;
+ 
+ pub const grammar = lanes.grammar;
+diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
+index b67783a6ba..0a7f642832 100644
+--- a/zig/src/server/routes.zig
++++ b/zig/src/server/routes.zig
+@@ -114,6 +114,14 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
+     if (std.mem.eql(u8, route, recall.path)) return recall.get(srv, conn, a);
+     if (std.mem.eql(u8, route, "/v1/benchmark/manifest")) return status.manifestRoute(srv, conn, a) catch {};
+     if (std.mem.eql(u8, route, witness.path)) return witness.route(srv, conn, a);
++    if (std.mem.eql(u8, route, "/afd_stats")) {
++        if (!conn.auth_enabled and !auth.loopback(conn.peer)) return conn.sendJson(401, "{\"error\":\"loopback_or_api_key_required\"}");
++        if (api.afd_stats_fn) |f| {
++            const body = f(a) catch return conn.sendJson(500, "{\"error\":\"afd_stats_failed\"}");
++            return conn.sendJson(200, body);
++        }
++        return conn.sendJson(200, "{\"stats_schema\":1,\"active\":false}");
++    }
+     if (route.len == 0 or std.mem.eql(u8, route, "/health")) return status.health(srv, conn, a) catch {};
+     if (std.mem.eql(u8, route, "/api/tags")) return ollama.tags(srv, conn, a);
+     if (std.mem.eql(u8, route, "/api/show")) return ollama.show(srv, conn, a);
+@@ -131,6 +139,12 @@ fn discardBody(conn: *Conn, a: Allocator) void {
+ 
+ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     const route = auth.routePath(conn.path);
++    if (std.mem.eql(u8, route, "/afd_reset_stats")) {
++        discardBody(conn, a);
++        if (!conn.auth_enabled and !auth.loopback(conn.peer)) return conn.sendJson(401, "{\"error\":\"loopback_or_api_key_required\"}");
++        if (api.afd_reset_stats_fn) |f| f();
++        return conn.sendJson(200, "{\"ok\":true}");
++    }
+     if (cancel_ids.match(route)) |rid| { // an admin action: answered at once, outside admission
+         discardBody(conn, a);
+         return cancel_ids.post(srv, conn, a, rid);
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index 7d0de7fb0f..1ecf218d7d 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -153,11 +153,12 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+     stop_count.store(0, .release);
+     stop_signal.store(0, .release);
+     var problem: []const u8 = "";
+-    if (@import("listen_fd.zig").keyRefusal(args, env(s, "TENSORFOLD_API_KEY") orelse "")) |why| {
++    const env_key = env(s, "HYBRIDAFD_API_KEY") orelse "";
++    if (@import("listen_fd.zig").keyRefusal(args, env_key)) |why| {
+         std.debug.print("tensorfold: {s}\n", .{why});
+         return 2;
+     }
+-    var store = auth.Store.init(gpa, args.api_key, env(s, "TENSORFOLD_API_KEY") orelse "", args.api_key_file, args.metrics_open, &problem) catch {
++    var store = auth.Store.init(gpa, args.api_key, env_key, args.api_key_file, args.metrics_open, &problem) catch {
+         std.debug.print("tensorfold: {s}\n", .{if (problem.len > 0) problem else "API key file cannot be opened safely"});
+         return 1;
+     };
+@@ -166,7 +167,14 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         std.debug.print("tensorfold: {s}\n", .{why});
+         return 2;
+     }
+-    if (!store.enabled() and !auth.loopback(args.host)) log.line("warning: non-loopback server has no API key; requests are open", .{});
++    if (!store.enabled() and !auth.loopback(args.host)) {
++        const allow_unsafe = std.mem.eql(u8, env(s, "HYBRIDAFD_ALLOW_UNAUTHENTICATED_LAN") orelse "", "1");
++        if (!allow_unsafe) {
++            std.debug.print("hybridafd: refusing non-loopback --host {s} without --api-key or HYBRIDAFD_API_KEY (set HYBRIDAFD_ALLOW_UNAUTHENTICATED_LAN=1 to override)\n", .{args.host});
++            return 2;
++        }
++        log.line("warning: non-loopback server running unauthenticated via explicit override", .{});
++    }
+     var ids: std.ArrayList([]const u8) = .empty;
+     for ([_][]const []const u8{ &.{s.served}, args.alias }) |group| for (group) |raw| {
+         const id = std.mem.trim(u8, raw, " \t\r\n");
