@@ -399,7 +399,13 @@ def detect_lane(target_files: Sequence[Path], repo_root: Path) -> str:
     for path in target_files:
         rel = _rel_display(path, repo_root)
         parts = Path(rel).parts
-        if path.suffix.lower() in KERNEL_SUFFIXES or (parts and parts[0] in KERNEL_DIRS) or rel in kernel_dep_paths:
+        is_standalone_prober = (
+            len(parts) >= 2
+            and parts[0] == "packages"
+            and parts[1] == "fabrictune"
+            and rel not in kernel_dep_paths
+        )
+        if not is_standalone_prober and (path.suffix.lower() in KERNEL_SUFFIXES or (parts and parts[0] in KERNEL_DIRS) or rel in kernel_dep_paths):
             has_kernel = True
         if rel == "models/catalog.json" or (parts and parts[0] == "profiles"):
             has_profile = True

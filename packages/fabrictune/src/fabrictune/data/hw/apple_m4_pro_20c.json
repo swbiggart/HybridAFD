@@ -1,0 +1,37 @@
+{
+  "schema": "fabrictune.hardware_receipt.v1",
+  "sku_id": "apple_m4_pro_20c",
+  "device_name": "Apple M4 Pro",
+  "vendor": "apple",
+  "arch": "apple_gpu_m4",
+  "gpu_cores_or_sms": 20,
+  "provenance": {
+    "source": "lab_native",
+    "measured_at_utc": "2026-12-05T16:33:59Z",
+    "os": "macOS 27.2.1 (26B131)",
+    "driver_or_sdk": "Xcode 26.3 (17C529) / Metal 4",
+    "power_limit_w": null,
+    "default_tdp_w": null,
+    "boost_clock_mhz": null,
+    "ecc_enabled": null,
+    "iogpu_wired_limit_mb": 0,
+    "low_power_mode": null
+  },
+  "ceilings": {
+    "dram_floor_GB_s": 260.4618,
+    "dram_probe_window_ms": 5.6684,
+    "dram_probe_buffer_mib": 384,
+    "fp16_tflops": 7.9548,
+    "bf16_tflops": 7.0617,
+    "fp8_tflops": null,
+    "fp4_tflops": null,
+    "int8_tflops": 0.7881
+  },
+  "verification": {
+    "parity_0ulp_ok": true,
+    "parity_0ulp_sha256": "366e6bca4aabe867da5a638469cc2e78c95d74c089ec2052cd9c6875c17a3064",
+    "probe_footprint_mib": 384.8369,
+    "warmup_ms": 700,
+    "cv_pct": 0.3037
+  }
+}

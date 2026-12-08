@@ -1,0 +1,183 @@
+{
+  "schema": "fabrictune.model_intelligence.v1",
+  "updated_at_utc": "2026-12-05T15:50:00Z",
+  "staleness_days": 180,
+  "domains": {
+    "composite": {
+      "source_id": "synthetic_eval_v1",
+      "scale_id": "synthetic_0_100",
+      "scale_min": 0.0,
+      "scale_max": 100.0,
+      "description": "Synthetic composite eval fixture (0-100) for BYO-eval unit testing only."
+    },
+    "coding": {
+      "source_id": "synthetic_coding_v1",
+      "scale_id": "synthetic_0_100",
+      "scale_min": 0.0,
+      "scale_max": 100.0,
+      "description": "Synthetic coding eval fixture (0-100) for BYO-eval unit testing only."
+    },
+    "reasoning": {
+      "source_id": "synthetic_reasoning_v1",
+      "scale_id": "synthetic_0_100",
+      "scale_min": 0.0,
+      "scale_max": 100.0,
+      "description": "Synthetic reasoning eval fixture (0-100) for BYO-eval unit testing only."
+    }
+  },
+  "heuristic_tier_retention_defaults": {
+    "tier_a": 1.000,
+    "tier_b": 0.995,
+    "tier_c": 0.985,
+    "tier_d": 0.950
+  },
+  "models": {
+    "synthetic/model-large": {
+      "display_name": "Synthetic Model Large",
+      "status": "ranked",
+      "reference_quant": "MXFP4",
+      "source_id": "synthetic_eval_v1",
+      "scale_id": "synthetic_0_100",
+      "source_url": "https://example.invalid/evals/synthetic-model-large",
+      "benchmark_date_utc": "2026-10-20T00:00:00Z",
+      "retrieved_at_utc": "2026-12-05T15:35:00Z",
+      "license_note": "Synthetic test fixture; not a real-world model ranking.",
+      "scores": {
+        "composite": 32.0,
+        "coding": null,
+        "reasoning": null
+      },
+      "retention": {
+        "MXFP4": {
+          "factor": 1.000,
+          "retention_source": "cited_eval",
+          "source_url": "https://example.invalid/evals/synthetic-model-large",
+          "benchmark_date_utc": "2026-10-20T00:00:00Z"
+        },
+        "NVFP4": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "FP8": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "BF16": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "TRELLIS_4BPW": {
+          "factor": 0.950,
+          "retention_source": "heuristic_default"
+        }
+      }
+    },
+    "synthetic/model-mid": {
+      "display_name": "Synthetic Model Mid",
+      "status": "ranked",
+      "reference_quant": "BF16",
+      "source_id": "synthetic_eval_v1",
+      "scale_id": "synthetic_0_100",
+      "source_url": "https://example.invalid/evals/synthetic-model-mid",
+      "benchmark_date_utc": "2026-12-01T00:00:00Z",
+      "retrieved_at_utc": "2026-12-05T15:35:00Z",
+      "license_note": "Synthetic test fixture; not a real-world model ranking.",
+      "scores": {
+        "composite": 25.0,
+        "coding": null,
+        "reasoning": null
+      },
+      "retention": {
+        "BF16": {
+          "factor": 1.000,
+          "retention_source": "cited_eval",
+          "source_url": "https://example.invalid/evals/synthetic-model-mid",
+          "benchmark_date_utc": "2026-12-01T00:00:00Z"
+        },
+        "FP8": {
+          "factor": 0.995,
+          "retention_source": "heuristic_default"
+        },
+        "MXFP4": {
+          "factor": 0.985,
+          "retention_source": "heuristic_default"
+        },
+        "NVFP4": {
+          "factor": 0.980,
+          "retention_source": "heuristic_default"
+        },
+        "TRELLIS_4BPW": {
+          "factor": 0.950,
+          "retention_source": "heuristic_default"
+        }
+      }
+    },
+    "synthetic/model-small": {
+      "display_name": "Synthetic Model Small",
+      "status": "ranked",
+      "reference_quant": "NVFP4",
+      "source_id": "synthetic_eval_v1",
+      "scale_id": "synthetic_0_100",
+      "source_url": "https://example.invalid/evals/synthetic-model-small",
+      "benchmark_date_utc": "2026-07-15T00:00:00Z",
+      "retrieved_at_utc": "2026-12-05T15:35:00Z",
+      "license_note": "Synthetic test fixture; not a real-world model ranking.",
+      "scores": {
+        "composite": 19.0,
+        "coding": null,
+        "reasoning": null
+      },
+      "retention": {
+        "NVFP4": {
+          "factor": 1.000,
+          "retention_source": "cited_eval",
+          "source_url": "https://example.invalid/evals/synthetic-model-small",
+          "benchmark_date_utc": "2026-07-15T00:00:00Z"
+        },
+        "MXFP4": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "FP8": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "BF16": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        }
+      }
+    },
+    "synthetic/model-unranked": {
+      "display_name": "Synthetic Model Unranked",
+      "status": "unranked",
+      "unranked_reason": "No verified score on synthetic_eval_v1 (excluded to enforce single-scale comparability).",
+      "reference_quant": "NVFP4",
+      "source_id": "synthetic_eval_v1",
+      "scale_id": "synthetic_0_100",
+      "source_url": "https://example.invalid/evals/synthetic-model-unranked",
+      "benchmark_date_utc": null,
+      "retrieved_at_utc": "2026-12-05T15:35:00Z",
+      "license_note": "Synthetic test fixture; unranked entry.",
+      "scores": {
+        "composite": null,
+        "coding": null,
+        "reasoning": null
+      },
+      "retention": {
+        "NVFP4": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "FP8": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        },
+        "BF16": {
+          "factor": 1.000,
+          "retention_source": "heuristic_default"
+        }
+      }
+    }
+  }
+}

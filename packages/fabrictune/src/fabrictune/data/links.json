@@ -1,0 +1,52 @@
+{
+  "schema": "fabrictune.link_baseline.v1",
+  "updated_at_utc": "2026-12-05T15:50:00Z",
+  "classes": {
+    "1gbe": {
+      "label": "1 GbE Ethernet",
+      "media": "ethernet",
+      "nominal_gbps": 1.0,
+      "expected_bw_bidir_GB_s": 0.115,
+      "expected_rtt_p50_us": 220.0,
+      "max_healthy_rtt_us": 600.0,
+      "default_mtu": 1500
+    },
+    "2.5gbe": {
+      "label": "2.5 GbE Ethernet",
+      "media": "ethernet",
+      "nominal_gbps": 2.5,
+      "expected_bw_bidir_GB_s": 0.285,
+      "expected_rtt_p50_us": 380.0,
+      "max_healthy_rtt_us": 600.0,
+      "default_mtu": 1500
+    },
+    "10gbe": {
+      "label": "10 GbE Ethernet",
+      "media": "ethernet",
+      "nominal_gbps": 10.0,
+      "expected_bw_bidir_GB_s": 1.15,
+      "expected_rtt_p50_us": 180.0,
+      "max_healthy_rtt_us": 600.0,
+      "default_mtu": 1500,
+      "jumbo_mtu": 9000
+    },
+    "40g_usb4": {
+      "label": "40 Gbps USB4 / Thunderbolt 4 IP Bridge",
+      "media": "thunderbolt",
+      "nominal_gbps": 40.0,
+      "expected_bw_bidir_GB_s": 2.40,
+      "expected_rtt_p50_us": 160.0,
+      "max_healthy_rtt_us": 450.0,
+      "default_mtu": 1500
+    },
+    "80g_tb5": {
+      "label": "80 Gbps Thunderbolt 5 RDMA / IP Bridge",
+      "media": "thunderbolt",
+      "nominal_gbps": 80.0,
+      "expected_bw_bidir_GB_s": 6.40,
+      "expected_rtt_p50_us": 85.0,
+      "max_healthy_rtt_us": 250.0,
+      "default_mtu": 1500
+    }
+  }
+}
