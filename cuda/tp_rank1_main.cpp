@@ -7,6 +7,10 @@
 #include "afd_engine_api.h"
 #include "../proto/afd_protocol.h"
 
+#ifndef HYBRIDAFD_VERSION
+#define HYBRIDAFD_VERSION "0.0.0-dev"
+#endif
+
 #if defined(__aarch64__)
 #define HYBRIDAFD_TARGET_ARCH "linux-aarch64"
 #elif defined(__x86_64__)
@@ -30,7 +34,8 @@ static uint64_t env_u64(const char* name, uint64_t def) {
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-            printf("hybridafd-dsv41-rank1 0.1.0 (proto=v%u, target=%s)\n",
+            printf("hybridafd-dsv41-rank1 %s (proto=v%u, target=%s)\n",
+                   HYBRIDAFD_VERSION,
                    (unsigned)AFD_PROTO_VERSION, HYBRIDAFD_TARGET_ARCH);
             return 0;
         }

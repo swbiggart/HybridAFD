@@ -14,6 +14,7 @@ pub const LANE_PREFILL: u32 = 2;
 pub const EP_WIRE_MAGIC: u32 = 0x45503252; // "EP2R"
 pub const EP_OP_MOE_DECODE: u16 = 1;
 pub const EP_OP_MOE_PREFILL: u16 = 2;
+pub const EP_OP_ECHO_PROBE: u16 = 3;
 
 pub const EP_REQ_FLAG_NONE: u16 = 0x0000;
 pub const EP_REQ_FLAG_WTS_PRESCALED: u16 = 0x0001;

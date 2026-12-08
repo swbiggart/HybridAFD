@@ -232,6 +232,9 @@ struct AfdDualNicConfig {
 class AfdMacClient {
 public:
     static constexpr uint32_t NUM_SOCKS = 2;
+    static constexpr uint32_t AFD_CAP_PROBE_ONLY = 0x00000100u;
+    static_assert(AFD_CAP_PROBE_ONLY == static_cast<uint32_t>(::AFD_CAP_PROBE_ONLY),
+                  "AfdMacClient::AFD_CAP_PROBE_ONLY must match proto/afd_protocol.h");
 
     std::string host;
     uint16_t port = AFD_DEFAULT_PORT;
@@ -720,6 +723,10 @@ public:
                                      ", coordinator requires v" + std::to_string(AFD_PROTO_VERSION) +
                                      " — upgrade both hosts to matching HybridAFD release");
         }
+        if ((mi.cap_flags & AFD_CAP_PROBE_ONLY) != 0u) {
+            throw std::runtime_error("AFD Rank 0 Mac worker is running in weightless --probe-only mode "
+                                     "(AFD_CAP_PROBE_ONLY=0x100 set) — restart worker with model weights before serving");
+        }
         cached_model_info = mi;
         if (hidden_dim == 0) hidden_dim = mi.hidden_dim;
         if (topk == 0) topk = mi.topk;
@@ -753,6 +760,10 @@ public:
                 throw std::runtime_error("Mac worker speaks AFD protocol v" + std::to_string(mi1.wire_version) +
                                          ", coordinator requires v" + std::to_string(AFD_PROTO_VERSION) +
                                          " — upgrade both hosts to matching HybridAFD release");
+            }
+            if ((mi1.cap_flags & AFD_CAP_PROBE_ONLY) != 0u) {
+                throw std::runtime_error("AFD Rank 1 Mac worker is running in weightless --probe-only mode "
+                                         "(AFD_CAP_PROBE_ONLY=0x100 set) — restart worker with model weights before serving");
             }
             cached_model_info_peer1 = mi1;
             peer1_cap_flags = mi1.cap_flags;

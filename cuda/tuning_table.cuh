@@ -93,6 +93,9 @@ inline CudaTemplateCfg default_cfg_for(const std::string& op, int M, int N, int 
   } else if (op == "bf16_decode_tc") {
     c.nw = (K >= 4096) ? 8 : 4;
     c.sk = 1;
+  } else if (op == "q4_gemv_bf16_rows") {
+    c.nw = (K >= 4096) ? 8 : 4;
+    c.sk = 1;
   } else if (op == "bf16_decode_splitk_tc") {
     c.nw = 2;
     c.sk = 8;
@@ -264,7 +267,7 @@ class TuningTable {
     out.mt = sanitize_mt(chosen->mt > 0 ? chosen->mt : def.mt, M);
     if (op == "fp8_decode_tc" || op == "fp8_decode_dual_tc" || op == "fp4_decode") {
       out.nw = sanitize_fp8_nw(chosen->nw, def.nw);
-    } else if (op == "bf16_decode_tc") {
+    } else if (op == "bf16_decode_tc" || op == "q4_gemv_bf16_rows") {
       out.nw = sanitize_bf16_nw(chosen->nw, def.nw);
     } else if (op == "bf16_decode_splitk_tc") {
       out.sk = sanitize_sk(chosen->sk, def.sk);
