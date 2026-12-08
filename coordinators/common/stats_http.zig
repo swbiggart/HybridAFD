@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Canonical HTTP/1.1 telemetry sidecar security, lock-free `/afd_stats` counters,
+//! portable host-RSS / GPU-VRAM probes, and backward-compatible JSON serializers.
+//!
+//! Strictly backend-agnostic: zero `@import("cuda")`, zero `@import("metal")`,
+//! zero model-family tokens, and zero hardcoded model dimensions.
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const HeaderBlockError = error{
+    HeadersTooLarge,
+    BadRequest,
+};
+
+pub const RequestLine = struct {
+    method: []const u8,
+    path: []const u8,
+    query: []const u8,
+};
+
+/// Return true ONLY when both a non-empty API key and explicit `AFD_STATS_BIND_LAN` opt-in
+/// (`"1"` or `"true"`) are present. Always fails closed to loopback (`false`) without a key.
+pub fn shouldBindLan(api_key: ?[]const u8, bind_lan_env: ?[]const u8) bool {
+    const key = api_key orelse return false;
+    if (key.len == 0) return false;
+    const raw = bind_lan_env orelse return false;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
+}
+
+/// Validate that the buffered HTTP/1.x request contains a complete `\r\n\r\n` header block
+/// with no bare CR/LF bytes inside any line, returning the slice up to (excluding) `\r\n\r\n`.
+/// Rejects truncated requests (`HeadersTooLarge` when buffer filled) and LF-only/incomplete
+/// requests (`BadRequest`) so header-based Host, Origin, and Authorization guards never fail open.
+pub fn extractHeaderBlock(req: []const u8, buf_cap: usize) HeaderBlockError![]const u8 {
+    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse {
+        if (req.len >= buf_cap) return error.HeadersTooLarge;
+        return error.BadRequest;
+    };
+    const block = req[0..hdr_end];
+    if (block.len == 0) return error.BadRequest;
+    // Reject bare '\r' or '\n' not part of a '\r\n' delimiter.
+    var it = std.mem.splitSequence(u8, block, "\r\n");
+    while (it.next()) |line| {
+        if (std.mem.indexOfAny(u8, line, "\r\n") != null) return error.BadRequest;
+    }
+    return block;
+}
+
+/// Constant-time Bearer token check over a validated CRLF header block.
+pub fn hasValidApiKey(header_block: []const u8, expected_key: []const u8) bool {
+    if (expected_key.len == 0) return false;
+    var it = std.mem.splitSequence(u8, header_block, "\r\n");
+    _ = it.next() orelse return false; // skip request line
+    while (it.next()) |line| {
+        if (line.len == 0) break;
+        if (line[0] == ' ' or line[0] == '\t') return false; // reject obs-fold
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        // RFC 9112: no whitespace permitted between field-name and colon.
+        if (!std.ascii.eqlIgnoreCase(line[0..colon], "authorization")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (val.len < 7 or !std.ascii.eqlIgnoreCase(val[0..6], "bearer")) continue;
+        if (val[6] != ' ' and val[6] != '\t') continue;
+        const got = std.mem.trim(u8, val[6..], " \t");
+        if (got.len != expected_key.len) continue;
+        var diff: u8 = 0;
+        for (got, expected_key) |a, k| diff |= a ^ k;
+        if (diff == 0) return true;
+    }
+    return false;
+}
+
+/// Return true (forbidden) if any `Origin` header is present or any header line is malformed/obs-fold.
+pub fn hasOriginHeader(header_block: []const u8) bool {
+    var it = std.mem.splitSequence(u8, header_block, "\r\n");
+    _ = it.next() orelse return true;
+    while (it.next()) |line| {
+        if (line.len == 0) break;
+        if (line[0] == ' ' or line[0] == '\t') return true;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return true;
+        const trimmed_name = std.mem.trim(u8, line[0..colon], " \t");
+        if (std.ascii.eqlIgnoreCase(trimmed_name, "origin")) return true;
+    }
+    return false;
+}
+
+/// Fail-closed IPv4 loopback Host check for unauthenticated local sidecar requests.
+/// Returns `true` (reject with 403) unless there is exactly one well-formed `Host:` header
+/// whose host (after stripping optional `:port` and at most one trailing dot) is
+/// `localhost` or `127.0.0.1`, with no obs-fold, whitespace-before-colon, or duplicate `Host`.
+pub fn hasNonLoopbackHostHeader(header_block: []const u8) bool {
+    var it = std.mem.splitSequence(u8, header_block, "\r\n");
+    _ = it.next() orelse return true;
+    var host_count: usize = 0;
+    while (it.next()) |line| {
+        if (line.len == 0) break;
+        if (line[0] == ' ' or line[0] == '\t') return true; // obs-fold
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return true;
+        const raw_name = line[0..colon];
+        const trimmed_name = std.mem.trim(u8, raw_name, " \t");
+        if (!std.ascii.eqlIgnoreCase(trimmed_name, "host")) continue;
+        // Reject whitespace before colon (e.g. "Host : evil.example").
+        if (raw_name.len != 4) return true;
+        host_count += 1;
+        if (host_count > 1) return true; // reject duplicate Host headers
+
+        const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (raw_val.len == 0) return true;
+
+        var hdr_host = raw_val;
+        if (std.mem.indexOfScalar(u8, raw_val, ':')) |pcolon| {
+            hdr_host = raw_val[0..pcolon];
+            const port_s = raw_val[pcolon + 1 ..];
+            if (port_s.len == 0 or port_s.len > 5) return true;
+            for (port_s) |ch| {
+                if (!std.ascii.isDigit(ch)) return true;
+            }
+            const port_val = std.fmt.parseInt(u32, port_s, 10) catch return true;
+            if (port_val == 0 or port_val > 65535) return true;
+        }
+        // Strip at most one trailing dot (FQDN form: `localhost.`, `127.0.0.1.`).
+        if (hdr_host.len > 0 and hdr_host[hdr_host.len - 1] == '.') {
+            hdr_host = hdr_host[0 .. hdr_host.len - 1];
+        }
+        if (!(std.ascii.eqlIgnoreCase(hdr_host, "localhost") or
+            std.mem.eql(u8, hdr_host, "127.0.0.1")))
+        {
+            return true;
+        }
+    }
+    return host_count != 1;
+}
+
+pub fn parseRequestLine(header_block: []const u8) RequestLine {
+    const line_end = std.mem.indexOf(u8, header_block, "\r\n") orelse header_block.len;
+    const line = header_block[0..line_end];
+    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return .{ .method = "", .path = "", .query = "" };
+    const method = line[0..sp1];
+    const rest = std.mem.trimStart(u8, line[sp1 + 1 ..], " ");
+    const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    const target = rest[0..sp2];
+    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+        return .{ .method = method, .path = target[0..q], .query = target[q + 1 ..] };
+    }
+    return .{ .method = method, .path = target, .query = "" };
+}
+
+pub fn parseQueryInt(query: []const u8, key: []const u8) c_int {
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (std.mem.startsWith(u8, pair, key)) {
+            const rest = pair[key.len..];
+            if (rest.len == 0) return -1;
+            return std.fmt.parseInt(c_int, rest, 10) catch -1;
+        }
+    }
+    return -1;
+}
+
+/// Write a complete HTTP/1.1 JSON response to `fd`, retrying short writes and EINTR.
+/// `extra_headers` is either empty or ends with `\r\n` (e.g. `"Allow: POST\r\n"`).
+pub fn writeJsonResponse(fd: c_int, status_line: []const u8, extra_headers: []const u8, body: []const u8) void {
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {s}\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status_line, extra_headers, body.len },
+    ) catch return;
+    writeAllFd(fd, hdr);
+    writeAllFd(fd, body);
+}
+
+fn writeAllFd(fd: c_int, data: []const u8) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = std.c.write(fd, data[off..].ptr, data.len - off);
+        if (w < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return;
+        }
+        if (w == 0) return;
+        off += @intCast(w);
+    }
+}
+
+// ============================================================================
+// Portable Host RSS & GPU VRAM Telemetry Probes
+// ============================================================================
+
+const CuMemGetInfoFn = *const fn (*usize, *usize) callconv(.c) c_int;
+var cached_cu_mem_info_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=ready, 2=unavailable
+var cached_cu_mem_info_fn: ?CuMemGetInfoFn = null;
+
+/// Query current GPU VRAM used bytes via `libcuda.so.1` on Linux; returns 0 on macOS or without CUDA.
+pub fn queryGpuVramUsedBytes() u64 {
+    if (comptime builtin.os.tag != .linux) return 0;
+    const st = cached_cu_mem_info_state.load(.acquire);
+    if (st == 2) return 0;
+    if (st == 0) {
+        if (std.DynLib.open("libcuda.so.1")) |lib_val| {
+            var lib = lib_val;
+            if (lib.lookup(CuMemGetInfoFn, "cuMemGetInfo_v2")) |f| {
+                cached_cu_mem_info_fn = f;
+                cached_cu_mem_info_state.store(1, .release);
+            } else {
+                lib.close();
+                cached_cu_mem_info_state.store(2, .release);
+                return 0;
+            }
+        } else |_| {
+            cached_cu_mem_info_state.store(2, .release);
+            return 0;
+        }
+    }
+    const f = cached_cu_mem_info_fn orelse return 0;
+    var free_b: usize = 0;
+    var total_b: usize = 0;
+    if (f(&free_b, &total_b) != 0 or total_b < free_b) return 0;
+    return @intCast(total_b - free_b);
+}
+
+/// Read current process resident set size (bytes) from `/proc/self/status` on Linux; returns 0 elsewhere.
+pub fn readProcVmRssBytes() u64 {
+    if (comptime builtin.os.tag != .linux) return 0;
+    const fp = std.c.fopen("/proc/self/status", "rb") orelse return 0;
+    defer _ = std.c.fclose(fp);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.fread(&buf, 1, buf.len, fp);
+    const txt = buf[0..n];
+    const idx = std.mem.indexOf(u8, txt, "VmRSS:") orelse return 0;
+    var i = idx + 6;
+    while (i < txt.len and (txt[i] == ' ' or txt[i] == '\t')) : (i += 1) {}
+    const start = i;
+    while (i < txt.len and txt[i] >= '0' and txt[i] <= '9') : (i += 1) {}
+    if (i == start) return 0;
+    const kb = std.fmt.parseInt(u64, txt[start..i], 10) catch return 0;
+    return kb * 1024;
+}
+
+// ============================================================================
+// Unified Lock-Free `/afd_stats` Telemetry Store & Declarative Serializer
+// ============================================================================
+
+pub const RowBucketStats = struct {
+    calls: std.atomic.Value(u64) = .init(0),
+    rows: std.atomic.Value(u64) = .init(0),
+    net_us: std.atomic.Value(u64) = .init(0),
+    mac_gpu_us: std.atomic.Value(u64) = .init(0),
+    mac_wall_us: std.atomic.Value(u64) = .init(0),
+};
+
+pub fn rowBucketIndex(n_rows: usize) usize {
+    if (n_rows <= 1) return 0;
+    if (n_rows <= 4) return 1;
+    if (n_rows <= 16) return 2;
+    return 3;
+}
+
+pub const MacHealthSnapshot = struct {
+    status: u32 = 0,
+    num_remote_layers: u32 = 0,
+    metal_active_bytes: u64 = 0,
+    metal_peak_bytes: u64 = 0,
+    phys_cur_bytes: u64 = 0,
+    phys_peak_bytes: u64 = 0,
+    reserve_overflows: u64 = 0,
+    max_mid_pass_growth: u64 = 0,
+    moe_calls: u64 = 0,
+};
+
+pub const GlobalStatsDefaults = struct {
+    local_layers: u32 = 0,
+    port: u16 = 29950,
+    quant_mode: u32 = 0,
+    prefill_compress_enabled: bool = false,
+};
+
+pub const GlobalStats = struct {
+    active: std.atomic.Value(bool) = .init(false),
+    local_mask: std.atomic.Value(u64) = .init(0),
+    local_layers: std.atomic.Value(u32) = .init(0),
+    remote_layers: std.atomic.Value(u32) = .init(0),
+    start_layer: std.atomic.Value(u32) = .init(0),
+    quant_mode: std.atomic.Value(u32) = .init(0),
+    execution_topology: std.atomic.Value(u32) = .init(0), // 0=split, 1=standalone_gpu, 2=standalone_mac
+    active_drafter: std.atomic.Value(u32) = .init(0), // 0=none, 1=mtp1, 2=dflash2
+    ple_mode: std.atomic.Value(u32) = .init(0), // 0=rtx_ram, 1=nvme
+    ple_bytes: std.atomic.Value(u64) = .init(0),
+
+    rpc_calls: std.atomic.Value(u64) = .init(0),
+    rpc_rows: std.atomic.Value(u64) = .init(0),
+    decode_rpc_calls: std.atomic.Value(u64) = .init(0),
+    prefill_rpc_calls: std.atomic.Value(u64) = .init(0),
+    pingpong_calls: std.atomic.Value(u64) = .init(0),
+    fp8_wire_calls: std.atomic.Value(u64) = .init(0),
+
+    total_net_us: std.atomic.Value(u64) = .init(0),
+    total_wire_rtt_us: std.atomic.Value(u64) = .init(0),
+    total_mac_gpu_us: std.atomic.Value(u64) = .init(0),
+    total_mac_wall_us: std.atomic.Value(u64) = .init(0),
+    total_overlap_saved_us: std.atomic.Value(u64) = .init(0),
+    total_prefill_rtt_us: std.atomic.Value(u64) = .init(0),
+    total_prefill_mac_gpu_us: std.atomic.Value(u64) = .init(0),
+    total_prefill_mac_wall_us: std.atomic.Value(u64) = .init(0),
+    total_tx_bytes: std.atomic.Value(u64) = .init(0),
+    total_rx_bytes: std.atomic.Value(u64) = .init(0),
+    buckets: [4]RowBucketStats = .{ .{}, .{}, .{}, .{} },
+
+    mac_metal_active_bytes: std.atomic.Value(u64) = .init(0),
+    mac_metal_peak_bytes: std.atomic.Value(u64) = .init(0),
+    mac_phys_cur_bytes: std.atomic.Value(u64) = .init(0),
+    mac_phys_peak_bytes: std.atomic.Value(u64) = .init(0),
+    mac_reserve_overflows: std.atomic.Value(u64) = .init(0),
+    mac_max_mid_pass_growth: std.atomic.Value(u64) = .init(0),
+
+    host_buf: [64]u8 = @splat(0),
+    host_len: std.atomic.Value(usize) = .init(0),
+    port: std.atomic.Value(u16) = .init(29950),
+    pingpong_enabled: std.atomic.Value(bool) = .init(true),
+    overlap_shared_enabled: std.atomic.Value(bool) = .init(true),
+    prefill_compress_enabled: std.atomic.Value(bool) = .init(false),
+    fp8_wire_enabled: std.atomic.Value(bool) = .init(false),
+    simulate_32gb: std.atomic.Value(bool) = .init(false),
+
+    gpu_vram_peak_bytes: std.atomic.Value(u64) = .init(0),
+    drafter_enabled: std.atomic.Value(bool) = .init(false),
+    drafter_accept_x10000: std.atomic.Value(u32) = .init(0),
+    drafter_proposals: std.atomic.Value(u64) = .init(0),
+    drafter_accepted: std.atomic.Value(u64) = .init(0),
+    draft_tokens_proposed: std.atomic.Value(u64) = .init(0),
+    draft_tokens_accepted: std.atomic.Value(u64) = .init(0),
+    dflash_policy: std.atomic.Value(u32) = .init(0), // 0=adaptive, 1=fixed
+    dflash_proposals: std.atomic.Value(u64) = .init(0),
+    dflash_sum_k: std.atomic.Value(u64) = .init(0),
+    dflash_last_k: std.atomic.Value(u32) = .init(0),
+    dflash_rounds: std.atomic.Value(u64) = .init(0),
+
+    cuda_tuning_loaded: std.atomic.Value(bool) = .init(false),
+    cuda_gemv_bf16_nw: std.atomic.Value(u32) = .init(4),
+
+    worker_swap_used_mb_x100: std.atomic.Value(i64) = .init(-1),
+    worker_mac_wired_gib_x1000: std.atomic.Value(i64) = .init(-1),
+    worker_wired_limit_mb: std.atomic.Value(i64) = .init(-1),
+    worker_low_power_mode: std.atomic.Value(i32) = .init(-1),
+    worker_tuning_sha_buf: [64]u8 = @splat(0),
+    worker_tuning_sha_len: std.atomic.Value(usize) = .init(0),
+
+    pub fn initWithDefaults(defaults: GlobalStatsDefaults) GlobalStats {
+        return .{
+            .local_layers = .init(defaults.local_layers),
+            .port = .init(defaults.port),
+            .quant_mode = .init(defaults.quant_mode),
+            .prefill_compress_enabled = .init(defaults.prefill_compress_enabled),
+        };
+    }
+
+    pub fn setHost(self: *GlobalStats, host: []const u8, port: u16) void {
+        const copy_len = @min(host.len, self.host_buf.len);
+        @memcpy(self.host_buf[0..copy_len], host[0..copy_len]);
+        self.host_len.store(copy_len, .release);
+        self.port.store(port, .monotonic);
+    }
+
+    pub fn sampleGpuVramPeak(self: *GlobalStats) u64 {
+        const used = queryGpuVramUsedBytes();
+        if (used > 0) {
+            var cur = self.gpu_vram_peak_bytes.load(.monotonic);
+            while (used > cur) {
+                if (self.gpu_vram_peak_bytes.cmpxchgWeak(cur, used, .release, .monotonic)) |prev| {
+                    cur = prev;
+                } else {
+                    return used;
+                }
+            }
+            return cur;
+        }
+        return self.gpu_vram_peak_bytes.load(.acquire);
+    }
+
+    pub fn setDrafterEnabled(self: *GlobalStats, enabled: bool) void {
+        self.drafter_enabled.store(enabled, .release);
+    }
+
+    pub fn recordDraftRound(self: *GlobalStats, proposed: usize, accepted: usize) void {
+        if (proposed == 0) return;
+        _ = self.draft_tokens_proposed.fetchAdd(proposed, .monotonic);
+        _ = self.draft_tokens_accepted.fetchAdd(@min(accepted, proposed), .monotonic);
+    }
+
+    pub fn recordDrafterStep(self: *GlobalStats, accepted: bool) void {
+        const p = self.drafter_proposals.fetchAdd(1, .monotonic) + 1;
+        const a = if (accepted) self.drafter_accepted.fetchAdd(1, .monotonic) + 1 else self.drafter_accepted.load(.monotonic);
+        const rate_x10000: u32 = @intCast(@min(@as(u64, 10000), (a * 10000) / @max(@as(u64, 1), p)));
+        self.drafter_accept_x10000.store(rate_x10000, .release);
+    }
+
+    pub fn setCudaTuningState(self: *GlobalStats, loaded: bool, gemv_bf16_nw: u32) void {
+        self.cuda_tuning_loaded.store(loaded, .release);
+        self.cuda_gemv_bf16_nw.store(gemv_bf16_nw, .release);
+    }
+
+    pub fn recordRpc(
+        self: *GlobalStats,
+        n_rows: usize,
+        is_prefill: bool,
+        rtt_us: u64,
+        net_us: u64,
+        mac_gpu_us: u32,
+        mac_wall_us: u32,
+    ) void {
+        _ = self.rpc_calls.fetchAdd(1, .acq_rel);
+        _ = self.rpc_rows.fetchAdd(n_rows, .acq_rel);
+        _ = self.total_net_us.fetchAdd(net_us, .acq_rel);
+        if (is_prefill) {
+            _ = self.prefill_rpc_calls.fetchAdd(1, .monotonic);
+            _ = self.total_prefill_rtt_us.fetchAdd(rtt_us, .monotonic);
+            _ = self.total_prefill_mac_gpu_us.fetchAdd(mac_gpu_us, .monotonic);
+            _ = self.total_prefill_mac_wall_us.fetchAdd(mac_wall_us, .monotonic);
+        } else {
+            _ = self.decode_rpc_calls.fetchAdd(1, .monotonic);
+            _ = self.total_wire_rtt_us.fetchAdd(rtt_us, .monotonic);
+            _ = self.total_mac_gpu_us.fetchAdd(mac_gpu_us, .acq_rel);
+            _ = self.total_mac_wall_us.fetchAdd(mac_wall_us, .acq_rel);
+        }
+        const bi = rowBucketIndex(n_rows);
+        _ = self.buckets[bi].calls.fetchAdd(1, .acq_rel);
+        _ = self.buckets[bi].rows.fetchAdd(n_rows, .acq_rel);
+        _ = self.buckets[bi].net_us.fetchAdd(net_us, .acq_rel);
+        _ = self.buckets[bi].mac_gpu_us.fetchAdd(mac_gpu_us, .acq_rel);
+        _ = self.buckets[bi].mac_wall_us.fetchAdd(mac_wall_us, .acq_rel);
+    }
+
+    pub fn resetCounters(self: *GlobalStats) void {
+        self.rpc_calls.store(0, .release);
+        self.rpc_rows.store(0, .release);
+        self.decode_rpc_calls.store(0, .release);
+        self.prefill_rpc_calls.store(0, .release);
+        self.pingpong_calls.store(0, .release);
+        self.fp8_wire_calls.store(0, .release);
+        self.total_net_us.store(0, .release);
+        self.total_wire_rtt_us.store(0, .release);
+        self.total_mac_gpu_us.store(0, .release);
+        self.total_mac_wall_us.store(0, .release);
+        self.total_overlap_saved_us.store(0, .release);
+        self.total_prefill_rtt_us.store(0, .release);
+        self.total_prefill_mac_gpu_us.store(0, .release);
+        self.total_prefill_mac_wall_us.store(0, .release);
+        self.total_tx_bytes.store(0, .release);
+        self.total_rx_bytes.store(0, .release);
+        self.draft_tokens_proposed.store(0, .release);
+        self.draft_tokens_accepted.store(0, .release);
+        self.dflash_proposals.store(0, .release);
+        self.dflash_sum_k.store(0, .release);
+        self.dflash_last_k.store(0, .release);
+        self.dflash_rounds.store(0, .release);
+        for (&self.buckets) |*bk| {
+            bk.calls.store(0, .release);
+            bk.rows.store(0, .release);
+            bk.net_us.store(0, .release);
+            bk.mac_gpu_us.store(0, .release);
+            bk.mac_wall_us.store(0, .release);
+        }
+    }
+};
+
+pub const StatsStyle = enum {
+    standard,
+    bucketed,
+};
+
+pub const StatsFormatSpec = struct {
+    style: StatsStyle = .standard,
+    model_name: []const u8 = "",
+    family_name: []const u8 = "",
+    drafter_label: []const u8 = "none",
+    include_local_mask: bool = false,
+    include_start_layer: bool = false,
+    include_prefill_compress: bool = false,
+    include_simulate_32gb: bool = false,
+    include_host_vram_drafter_worker: bool = true,
+};
+
+fn bucketAvg(sum: u64, cnt: u64) f64 {
+    return if (cnt > 0) @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(cnt)) else 0.0;
+}
+
+/// Format the canonical `worker_info` JSON object used across all `/afd_stats` serializers.
+pub fn formatWorkerInfoJson(
+    buf: []u8,
+    mac_wired_gib: f64,
+    swap_used_mb_x100: i64,
+    low_power_mode: i32,
+    wired_limit_mb: i64,
+    tuning_sha: []const u8,
+) []const u8 {
+    var swap_buf: [32]u8 = undefined;
+    const swap_json: []const u8 = if (swap_used_mb_x100 >= 0)
+        (std.fmt.bufPrint(&swap_buf, "{d:.2}", .{@as(f64, @floatFromInt(swap_used_mb_x100)) / 100.0}) catch "null")
+    else
+        "null";
+    var wl_buf: [32]u8 = undefined;
+    const wl_json: []const u8 = if (wired_limit_mb >= 0)
+        (std.fmt.bufPrint(&wl_buf, "{d}", .{wired_limit_mb}) catch "null")
+    else
+        "null";
+    const lpm_json: []const u8 = if (low_power_mode < 0) "null" else (if (low_power_mode != 0) "true" else "false");
+    return std.fmt.bufPrint(
+        buf,
+        "{{\"mac_wired_gib\":{d:.3},\"swap_used_mb\":{s},\"low_power_mode\":{s},\"wired_limit_mb\":{s},\"tuning_sha256\":\"{s}\"}}",
+        .{ mac_wired_gib, swap_json, lpm_json, wl_json, tuning_sha },
+    ) catch "{}";
+}
+
+/// Canonical `/afd_stats` JSON serializer preserving 100% backward-compatible schemas.
+pub fn formatStatsJson(
+    a: std.mem.Allocator,
+    s: *GlobalStats,
+    spec: StatsFormatSpec,
+    mac_health: ?MacHealthSnapshot,
+) ![]u8 {
+    const host_rss = readProcVmRssBytes();
+    const vram_peak = s.sampleGpuVramPeak();
+    const sha_len = @min(s.worker_tuning_sha_len.load(.acquire), s.worker_tuning_sha_buf.len);
+    const tuning_sha = s.worker_tuning_sha_buf[0..sha_len];
+    const swap_raw = s.worker_swap_used_mb_x100.load(.acquire);
+    const wl_raw = s.worker_wired_limit_mb.load(.acquire);
+    const lpm_raw = s.worker_low_power_mode.load(.acquire);
+
+    if (spec.style == .bucketed) {
+        const calls = s.rpc_calls.load(.acquire);
+        const rows = s.rpc_rows.load(.acquire);
+        const net_us = s.total_net_us.load(.acquire);
+        const gpu_us = s.total_mac_gpu_us.load(.acquire) + s.total_prefill_mac_gpu_us.load(.acquire);
+        const wall_us = s.total_mac_wall_us.load(.acquire) + s.total_prefill_mac_wall_us.load(.acquire);
+        const health = mac_health orelse MacHealthSnapshot{};
+        const qstr: []const u8 = if (s.quant_mode.load(.acquire) == 3) "bf16" else "fp8";
+        const ple_str: []const u8 = if (s.ple_mode.load(.acquire) == 1) "nvme" else "rtx_ram";
+        const topo_str: []const u8 = switch (s.execution_topology.load(.acquire)) {
+            1 => "standalone_gpu",
+            2 => "standalone_mac",
+            else => "split",
+        };
+        const active_drafter_id = s.active_drafter.load(.acquire);
+        const drafter_str: []const u8 = switch (active_drafter_id) {
+            1 => "mtp1",
+            2 => "dflash2",
+            else => "none",
+        };
+        const drafter_mode: []const u8 = switch (active_drafter_id) {
+            1 => "mtp1",
+            2 => "dflash2",
+            else => if (s.drafter_enabled.load(.acquire)) "mtp1" else "none",
+        };
+        const draft_proposed = s.draft_tokens_proposed.load(.acquire);
+        const draft_accepted = s.draft_tokens_accepted.load(.acquire);
+        const dflash_policy_str: []const u8 = if (s.dflash_policy.load(.acquire) == 1) "fixed" else "adaptive";
+        const dflash_props = s.dflash_proposals.load(.acquire);
+        const dflash_sum_k = s.dflash_sum_k.load(.acquire);
+        const dflash_last_k = s.dflash_last_k.load(.acquire);
+        const dflash_rounds = s.dflash_rounds.load(.acquire);
+        const dflash_avg_k: f64 = if (dflash_props > 0)
+            @as(f64, @floatFromInt(dflash_sum_k)) / @as(f64, @floatFromInt(dflash_props))
+        else
+            @as(f64, @floatFromInt(dflash_last_k));
+        const acc_x = s.drafter_accept_x10000.load(.acquire);
+        var acc_buf: [32]u8 = undefined;
+        const acc_json: []const u8 = if (acc_x > 0)
+            (std.fmt.bufPrint(&acc_buf, "{d:.4}", .{@as(f64, @floatFromInt(acc_x)) / 10000.0}) catch "null")
+        else if (draft_proposed > 0)
+            (std.fmt.bufPrint(&acc_buf, "{d:.4}", .{@as(f64, @floatFromInt(draft_accepted)) / @as(f64, @floatFromInt(draft_proposed))}) catch "null")
+        else
+            "null";
+
+        var b_calls: [4]u64 = undefined;
+        var b_net: [4]f64 = undefined;
+        var b_gpu: [4]f64 = undefined;
+        var b_wall: [4]f64 = undefined;
+        for (&s.buckets, 0..) |*bk, i| {
+            const bc = bk.calls.load(.acquire);
+            b_calls[i] = bc;
+            b_net[i] = bucketAvg(bk.net_us.load(.acquire), bc);
+            b_gpu[i] = bucketAvg(bk.mac_gpu_us.load(.acquire), bc);
+            b_wall[i] = bucketAvg(bk.mac_wall_us.load(.acquire), bc);
+        }
+        const buckets_json = try std.fmt.allocPrint(
+            a,
+            "{{\"b1\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b2_4\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b5_16\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b17p\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}}}}",
+            .{
+                b_calls[0], b_net[0], b_gpu[0], b_wall[0],
+                b_calls[1], b_net[1], b_gpu[1], b_wall[1],
+                b_calls[2], b_net[2], b_gpu[2], b_wall[2],
+                b_calls[3], b_net[3], b_gpu[3], b_wall[3],
+            },
+        );
+        defer a.free(buckets_json);
+
+        const mac_wired_raw = s.worker_mac_wired_gib_x1000.load(.acquire);
+        const phys_peak_b = if (health.phys_peak_bytes > 0) health.phys_peak_bytes else s.mac_phys_peak_bytes.load(.acquire);
+        const mac_wired_gib: f64 = if (mac_wired_raw >= 0)
+            @as(f64, @floatFromInt(mac_wired_raw)) / 1000.0
+        else
+            @as(f64, @floatFromInt(phys_peak_b)) / (1024.0 * 1024.0 * 1024.0);
+        var worker_info_buf: [256]u8 = undefined;
+        const worker_info_json = formatWorkerInfoJson(&worker_info_buf, mac_wired_gib, swap_raw, lpm_raw, wl_raw, tuning_sha);
+
+        const health_json = try std.fmt.allocPrint(
+            a,
+            "{{\"status\":{d},\"num_remote_layers\":{d},\"metal_active_bytes\":{d},\"metal_peak_bytes\":{d},\"phys_cur_bytes\":{d},\"phys_peak_bytes\":{d},\"reserve_overflows\":{d},\"max_mid_pass_growth\":{d},\"moe_calls\":{d}}}",
+            .{
+                health.status,
+                health.num_remote_layers,
+                health.metal_active_bytes,
+                health.metal_peak_bytes,
+                health.phys_cur_bytes,
+                health.phys_peak_bytes,
+                health.reserve_overflows,
+                health.max_mid_pass_growth,
+                health.moe_calls,
+            },
+        );
+        defer a.free(health_json);
+
+        return std.fmt.allocPrint(
+            a,
+            "{{\"stats_schema\":1,\"active\":{},\"family\":\"{s}\",\"execution_topology\":\"{s}\",\"active_drafter\":\"{s}\",\"draft_tokens_proposed\":{d},\"draft_tokens_accepted\":{d},\"dflash_policy\":\"{s}\",\"dflash_avg_k\":{d:.2},\"dflash_last_k\":{d},\"dflash_rounds\":{d},\"quant\":\"{s}\",\"local_layers\":{d},\"remote_layers\":{d},\"local_layer_mask\":\"0x{x}\",\"ple_offload\":\"{s}\",\"ple_bytes\":{d},\"gpu_vram_peak_bytes\":{d},\"host_rss_bytes\":{d},\"gpu_power_w\":null,\"gpu_throttle_reasons\":null,\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"cuda_tuning_loaded\":{},\"cuda_gemv_bf16_nw\":{d},\"calls\":{d},\"rows\":{d},\"avg_net_us\":{d:.2},\"avg_mac_gpu_us\":{d:.2},\"avg_mac_wall_us\":{d:.2},\"row_buckets\":{s},\"worker_info\":{s},\"mac_health\":{s}}}",
+            .{
+                s.active.load(.acquire),
+                spec.family_name,
+                topo_str,
+                drafter_str,
+                draft_proposed,
+                draft_accepted,
+                dflash_policy_str,
+                dflash_avg_k,
+                dflash_last_k,
+                dflash_rounds,
+                qstr,
+                s.local_layers.load(.acquire),
+                s.remote_layers.load(.acquire),
+                s.local_mask.load(.acquire),
+                ple_str,
+                s.ple_bytes.load(.acquire),
+                vram_peak,
+                host_rss,
+                drafter_mode,
+                acc_json,
+                s.cuda_tuning_loaded.load(.acquire),
+                s.cuda_gemv_bf16_nw.load(.acquire),
+                calls,
+                rows,
+                bucketAvg(net_us, calls),
+                bucketAvg(gpu_us, calls),
+                bucketAvg(wall_us, calls),
+                buckets_json,
+                worker_info_json,
+                health_json,
+            },
+        );
+    }
+
+    // Standard schema (used by mask-split, prefix-split, and compact-prefix coordinators).
+    const calls = s.rpc_calls.load(.monotonic);
+    const dec_calls = s.decode_rpc_calls.load(.monotonic);
+    const rtt_us = s.total_wire_rtt_us.load(.monotonic);
+    const gpu_us = s.total_mac_gpu_us.load(.monotonic);
+    const wall_us = s.total_mac_wall_us.load(.monotonic);
+    const hlen = @min(s.host_len.load(.acquire), s.host_buf.len);
+    const host = s.host_buf[0..hlen];
+    const div: f64 = if (dec_calls > 0) @floatFromInt(dec_calls) else 1.0;
+
+    var split_buf: [64]u8 = undefined;
+    const split_prefix: []const u8 = if (spec.include_local_mask)
+        (std.fmt.bufPrint(&split_buf, "\"local_mask\":\"0x{x}\",", .{s.local_mask.load(.monotonic)}) catch "")
+    else if (spec.include_start_layer)
+        (std.fmt.bufPrint(&split_buf, "\"start_layer\":{d},", .{s.start_layer.load(.monotonic)}) catch "")
+    else
+        "";
+
+    var host_vram_drafter_buf: [320]u8 = undefined;
+    const host_vram_drafter_part: []const u8 = if (spec.include_host_vram_drafter_worker) blk: {
+        const drafter_on = s.drafter_enabled.load(.acquire);
+        const drafter_mode_str: []const u8 = if (drafter_on) spec.drafter_label else "none";
+        const draft_proposed = s.draft_tokens_proposed.load(.monotonic);
+        const draft_accepted = s.draft_tokens_accepted.load(.monotonic);
+        var acc_buf: [32]u8 = undefined;
+        const acc_json: []const u8 = if (drafter_on and draft_proposed > 0)
+            (std.fmt.bufPrint(&acc_buf, "{d:.4}", .{@as(f64, @floatFromInt(draft_accepted)) / @as(f64, @floatFromInt(draft_proposed))}) catch "null")
+        else
+            "null";
+        break :blk std.fmt.bufPrint(
+            &host_vram_drafter_buf,
+            "\"gpu_vram_peak_bytes\":{d},\"host_rss_bytes\":{d},\"gpu_power_w\":null,\"gpu_throttle_reasons\":null,\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"draft_tokens_proposed\":{d},\"draft_tokens_accepted\":{d},",
+            .{ vram_peak, host_rss, drafter_mode_str, acc_json, draft_proposed, draft_accepted },
+        ) catch "";
+    } else "";
+
+    var comp_buf: [48]u8 = undefined;
+    const comp_part: []const u8 = if (spec.include_prefill_compress)
+        (std.fmt.bufPrint(&comp_buf, "\"prefill_compress_enabled\":{},", .{s.prefill_compress_enabled.load(.monotonic)}) catch "")
+    else
+        "";
+
+    var sim32_buf: [48]u8 = undefined;
+    const sim32_part: []const u8 = if (spec.include_simulate_32gb)
+        (std.fmt.bufPrint(&sim32_buf, "\"simulate_32gb\":{},", .{s.simulate_32gb.load(.monotonic)}) catch "")
+    else
+        "";
+
+    var worker_suffix_buf: [288]u8 = undefined;
+    const worker_suffix: []const u8 = if (spec.include_host_vram_drafter_worker) blk: {
+        const mac_wired_raw = s.worker_mac_wired_gib_x1000.load(.acquire);
+        const mac_wired_gib: f64 = if (mac_wired_raw >= 0)
+            @as(f64, @floatFromInt(mac_wired_raw)) / 1000.0
+        else
+            @as(f64, @floatFromInt(s.mac_phys_cur_bytes.load(.monotonic))) / (1024.0 * 1024.0 * 1024.0);
+        var wi_buf: [256]u8 = undefined;
+        const wi = formatWorkerInfoJson(&wi_buf, mac_wired_gib, swap_raw, lpm_raw, wl_raw, tuning_sha);
+        break :blk std.fmt.bufPrint(&worker_suffix_buf, ",\"worker_info\":{s}", .{wi}) catch "";
+    } else "";
+
+    return std.fmt.allocPrint(
+        a,
+        "{{\"stats_schema\":1,\"active\":{},\"model\":\"{s}\",{s}\"local_layers\":{d},\"remote_layers\":{d},\"remote_host\":\"{s}\",\"remote_port\":{d},{s}\"pingpong_enabled\":{},\"overlap_shared_enabled\":{},{s}\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},{s}\"rpc_calls\":{d},\"decode_rpc_calls\":{d},\"prefill_rpc_calls\":{d},\"pingpong_calls\":{d},\"rpc_rows\":{d},\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1},\"avg_decode_mac_wall_us\":{d:.1},\"tx_bytes\":{d},\"rx_bytes\":{d},\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_phys_cur_bytes\":{d},\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d}{s}}}",
+        .{
+            s.active.load(.acquire),
+            spec.model_name,
+            split_prefix,
+            s.local_layers.load(.monotonic),
+            s.remote_layers.load(.monotonic),
+            host,
+            s.port.load(.monotonic),
+            host_vram_drafter_part,
+            s.pingpong_enabled.load(.monotonic),
+            s.overlap_shared_enabled.load(.monotonic),
+            comp_part,
+            s.fp8_wire_enabled.load(.monotonic),
+            s.fp8_wire_calls.load(.monotonic),
+            sim32_part,
+            calls,
+            dec_calls,
+            s.prefill_rpc_calls.load(.monotonic),
+            s.pingpong_calls.load(.monotonic),
+            s.rpc_rows.load(.monotonic),
+            @as(f64, @floatFromInt(rtt_us)) / div,
+            @as(f64, @floatFromInt(gpu_us)) / div,
+            @as(f64, @floatFromInt(wall_us)) / div,
+            s.total_tx_bytes.load(.monotonic),
+            s.total_rx_bytes.load(.monotonic),
+            s.mac_metal_active_bytes.load(.monotonic),
+            s.mac_metal_peak_bytes.load(.monotonic),
+            s.mac_phys_cur_bytes.load(.monotonic),
+            s.mac_reserve_overflows.load(.monotonic),
+            s.mac_max_mid_pass_growth.load(.monotonic),
+            worker_suffix,
+        },
+    );
+}
+
+// ============================================================================
+// Unit Tests (`zig test -lc coordinators/common/stats_http.zig`)
+// ============================================================================
+
+test "shouldBindLan requires both non-empty API key and explicit LAN opt-in" {
+    try std.testing.expect(!shouldBindLan(null, null));
+    try std.testing.expect(!shouldBindLan("", "1"));
+    try std.testing.expect(!shouldBindLan("secret", null));
+    try std.testing.expect(!shouldBindLan("secret", ""));
+    try std.testing.expect(!shouldBindLan("secret", "0"));
+    try std.testing.expect(!shouldBindLan("secret", "false"));
+    try std.testing.expect(shouldBindLan("secret", "1"));
+    try std.testing.expect(shouldBindLan("secret", "true"));
+    try std.testing.expect(shouldBindLan("secret", "TRUE"));
+}
+
+test "extractHeaderBlock rejects truncated, LF-only, and bare-CR requests" {
+    const ok = try extractHeaderBlock("GET /afd_stats HTTP/1.1\r\nHost: 127.0.0.1:28131\r\n\r\n", 4096);
+    try std.testing.expectEqualStrings("GET /afd_stats HTTP/1.1\r\nHost: 127.0.0.1:28131", ok);
+
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'A');
+    @memcpy(big[0..16], "GET /afd_stats?x");
+    try std.testing.expectError(error.HeadersTooLarge, extractHeaderBlock(&big, big.len));
+
+    try std.testing.expectError(
+        error.BadRequest,
+        extractHeaderBlock("GET /afd_stats HTTP/1.1\nHost: evil.example\n\n", 4096),
+    );
+    try std.testing.expectError(
+        error.BadRequest,
+        extractHeaderBlock("GET /afd_stats HTTP/1.1\r\nHost: localhost\nHost: evil.example\r\n\r\n", 4096),
+    );
+    try std.testing.expectError(
+        error.BadRequest,
+        extractHeaderBlock("GET /afd_stats HTTP/1.1\r\nHost: localhost\rHost: evil.example\r\n\r\n", 4096),
+    );
+    try std.testing.expectError(
+        error.BadRequest,
+        extractHeaderBlock("GET /afd_stats HTTP/1.1\r\nHost: localhost\r\n", 4096),
+    );
+}
+
+test "hasNonLoopbackHostHeader enforces strict single IPv4 loopback Host" {
+    const allowed = [_][]const u8{
+        "GET /afd_stats HTTP/1.1\r\nHost: 127.0.0.1",
+        "GET /afd_stats HTTP/1.1\r\nHost: 127.0.0.1:28131",
+        "GET /afd_stats HTTP/1.1\r\nHost: 127.0.0.1.:28131",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost",
+        "GET /afd_stats HTTP/1.1\r\nHost: LOCALHOST:28131",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost.:28131",
+    };
+    for (allowed) |req| {
+        try std.testing.expect(!hasNonLoopbackHostHeader(req));
+    }
+
+    const rejected = [_][]const u8{
+        "GET /afd_stats HTTP/1.1\r\nHost: evil.example",
+        "GET /afd_stats HTTP/1.1\r\nHost: evil.example:28131",
+        "GET /afd_stats HTTP/1.1\r\nAccept: */*",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost\r\nHost: evil.example",
+        "GET /afd_stats HTTP/1.1\r\nHost : localhost",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost\r\n evil.example",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost..",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost:0",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost:99999",
+        "GET /afd_stats HTTP/1.1\r\nHost: localhost:abc",
+        "GET /afd_stats HTTP/1.1\r\nHost: [::1]:28131",
+    };
+    for (rejected) |req| {
+        try std.testing.expect(hasNonLoopbackHostHeader(req));
+    }
+}
+
+test "hasOriginHeader catches Origin, whitespace-before-colon, and obs-fold" {
+    try std.testing.expect(!hasOriginHeader("POST /afd_reset_stats HTTP/1.1\r\nHost: 127.0.0.1:28131"));
+    try std.testing.expect(hasOriginHeader("POST /afd_reset_stats HTTP/1.1\r\nHost: 127.0.0.1:28131\r\nOrigin: http://evil.example"));
+    try std.testing.expect(hasOriginHeader("POST /afd_reset_stats HTTP/1.1\r\nHost: 127.0.0.1:28131\r\nOrigin : http://evil.example"));
+    try std.testing.expect(hasOriginHeader("POST /afd_reset_stats HTTP/1.1\r\nHost: 127.0.0.1:28131\r\n obs-fold"));
+}
+
+test "hasValidApiKey verifies exact constant-time Bearer token" {
+    const req_ok = "GET /afd_stats HTTP/1.1\r\nHost: 192.0.2.10:28131\r\nAuthorization: Bearer top-secret-key";
+    try std.testing.expect(hasValidApiKey(req_ok, "top-secret-key"));
+    try std.testing.expect(!hasValidApiKey(req_ok, "top-secret-keY"));
+    try std.testing.expect(!hasValidApiKey(req_ok, ""));
+    try std.testing.expect(!hasValidApiKey(
+        "GET /afd_stats HTTP/1.1\r\nHost: 192.0.2.10:28131\r\nAuthorization : Bearer top-secret-key",
+        "top-secret-key",
+    ));
+}
+
+test "formatStatsJson emits valid JSON across standard and bucketed specs" {
+    const a = std.testing.allocator;
+    var st: GlobalStats = .{};
+    st.active.store(true, .release);
+    st.local_layers.store(3, .release);
+    st.remote_layers.store(2, .release);
+    st.local_mask.store(0x7, .release);
+    st.start_layer.store(3, .release);
+    st.setHost("127.0.0.1", 29950);
+    st.setDrafterEnabled(true);
+    st.recordDraftRound(10, 7);
+    st.recordRpc(1, false, 420, 120, 210, 300);
+
+    const s_mask = try formatStatsJson(a, &st, .{
+        .style = .standard,
+        .model_name = "Synthetic-Mask",
+        .drafter_label = "draft",
+        .include_local_mask = true,
+        .include_prefill_compress = true,
+    }, null);
+    defer a.free(s_mask);
+    const p1 = try std.json.parseFromSlice(std.json.Value, a, s_mask, .{});
+    defer p1.deinit();
+    try std.testing.expectEqual(@as(i64, 1), p1.value.object.get("stats_schema").?.integer);
+    try std.testing.expectEqualStrings("0x7", p1.value.object.get("local_mask").?.string);
+
+    const s_bucket = try formatStatsJson(a, &st, .{
+        .style = .bucketed,
+        .family_name = "synthetic_moe",
+    }, .{ .status = 0, .num_remote_layers = 2, .moe_calls = 1 });
+    defer a.free(s_bucket);
+    const p2 = try std.json.parseFromSlice(std.json.Value, a, s_bucket, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("synthetic_moe", p2.value.object.get("family").?.string);
+    try std.testing.expect(p2.value.object.get("row_buckets") != null);
+    try std.testing.expect(p2.value.object.get("mac_health") != null);
+}
+
+test "GlobalStats.initWithDefaults preserves never-initialized /afd_stats fields" {
+    const a = std.testing.allocator;
+    var st = GlobalStats.initWithDefaults(.{
+        .local_layers = 17,
+        .port = 29951,
+        .quant_mode = 2,
+        .prefill_compress_enabled = true,
+    });
+    const out = try formatStatsJson(a, &st, .{
+        .style = .standard,
+        .model_name = "Synthetic-Uninit",
+        .include_prefill_compress = true,
+        .include_simulate_32gb = true,
+        .include_host_vram_drafter_worker = false,
+    }, null);
+    defer a.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(false, parsed.value.object.get("active").?.bool);
+    try std.testing.expectEqual(@as(i64, 17), parsed.value.object.get("local_layers").?.integer);
+    try std.testing.expectEqual(@as(i64, 29951), parsed.value.object.get("remote_port").?.integer);
+    try std.testing.expectEqual(true, parsed.value.object.get("prefill_compress_enabled").?.bool);
+    try std.testing.expect(parsed.value.object.get("worker_info") == null);
+}

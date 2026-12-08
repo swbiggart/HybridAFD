@@ -32,6 +32,12 @@ fn envU32(name: [*:0]const u8, fallback: u32) u32 {
     return std.fmt.parseInt(u32, s, 10) catch fallback;
 }
 
+fn envTruthy(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
+}
+
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
     if (!std.mem.eql(u8, o.model_type, "deepseek_v41")) {
         problem.* = try std.fmt.allocPrint(a, "this HybridAFD build serves deepseek_v41 checkpoints only, not {s}", .{o.model_type});
@@ -80,6 +86,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     else
         @as(u64, envU32("AFD_PREFIX_CACHE_GIB", 32)) << 30;
 
+    const drafts_enabled = o.drafts and !envTruthy("AFD_NO_MTP") and !envTruthy("TF_AFD_NO_MTP");
+
     std.log.info("dsv41 hybrid-afd opening: peer={s}:{d} topo={s} peer1={s}:{d} transport=tcp mtu={d} K={d} slots={d} ctx={d} pp={d} intra_pp={d} drafts={} dspark={d}/{s}", .{
         peer_host,
         peer_port,
@@ -92,7 +100,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         max_context,
         pingpong,
         intra_pingpong,
-        o.drafts,
+        drafts_enabled,
         dspark_block,
         dspark_policy.name(),
     });
@@ -109,7 +117,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .max_context = max_context,
         .pingpong = pingpong,
         .intra_pingpong = intra_pingpong,
-        .drafts = o.drafts,
+        .drafts = drafts_enabled,
         .prefill_compress = prefill_compress,
         .dspark_block = dspark_block,
         .dspark_policy = dspark_policy,

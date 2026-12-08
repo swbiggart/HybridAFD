@@ -4,7 +4,9 @@ const std = @import("std");
 const host = @import("dsv41");
 const c = @import("c_abi.zig");
 const dspark_adaptive = @import("dspark_adaptive.zig");
-const stats_http = @import("stats_http.zig");
+const afd_common = @import("afd_common");
+const wire = afd_common.afd_client;
+const stats_http = afd_common.stats_http;
 
 const serve_lanes = host.serve_lanes;
 const iface = host.iface;
@@ -15,6 +17,12 @@ const Allocator = std.mem.Allocator;
 const MAX_ROWS: usize = c.AFD_API_MAX_ROWS;
 const MAX_SLOTS: usize = c.AFD_API_MAX_SLOTS;
 const CAND_K: usize = c.AFD_API_DSPARK_CAND;
+
+const WorkerTelemetry = wire.WorkerTelemetry;
+
+fn envTruthy(name: [*:0]const u8) bool {
+    return wire.envBool(name, false);
+}
 
 const SlotState = struct {
     len: u64 = 0,
@@ -100,6 +108,7 @@ pub const Backend = struct {
         const nic1_ip_z: ?[:0]u8 = if (opt.nic1_src_ip.len > 0) try gpa.dupeSentinel(u8, opt.nic1_src_ip, 0) else null;
         defer if (nic1_ip_z) |s| gpa.free(s);
 
+        const drafts_enabled = opt.drafts and !envTruthy("AFD_NO_MTP") and !envTruthy("TF_AFD_NO_MTP");
         const dspark_block = std.math.clamp(opt.dspark_block, 1, dspark_adaptive.MAX_BLOCK);
         var cfg: c.AfdConfig = .{
             .ckpt_dir = ckpt_z.ptr,
@@ -112,7 +121,7 @@ pub const Backend = struct {
             .max_context = opt.max_context,
             .pingpong = opt.pingpong,
             .intra_pingpong = opt.intra_pingpong,
-            .use_dspark = if (opt.drafts) 1 else 0,
+            .use_dspark = if (drafts_enabled) 1 else 0,
             .prefill_compress = opt.prefill_compress,
             .dspark_block = dspark_block,
             .prefix_cache_bytes = opt.prefix_cache_bytes,
@@ -151,6 +160,7 @@ pub const Backend = struct {
         for (pick_ids, 0..) |*id, i| id.* = i;
 
         var opt_clean = opt;
+        opt_clean.drafts = drafts_enabled;
         opt_clean.dspark_block = dspark_block;
         const ctrl = dspark_adaptive.Controller.init(.{
             .policy = opt.dspark_policy,
@@ -844,19 +854,10 @@ pub const Backend = struct {
     fn statsLoop(b: *Backend) void {
         var req_buf: [4096]u8 = undefined;
         var body_buf: [4096]u8 = undefined;
-        var resp_buf: [4608]u8 = undefined;
+        var wt: WorkerTelemetry = .{};
+        defer wt.closeFd();
         const require_key = if (std.c.getenv("HYBRIDAFD_API_KEY")) |p| std.mem.span(p).len > 0 else false;
-        const fp8_env_on = blk: {
-            if (std.c.getenv("AFD_FP8_WIRE")) |p| {
-                const s = std.mem.span(p);
-                if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) break :blk true;
-            }
-            if (std.c.getenv("HYBRIDAFD_WIRE_FP8")) |p| {
-                const s = std.mem.span(p);
-                if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) break :blk true;
-            }
-            break :blk false;
-        };
+        const fp8_env_on = wire.envBool("AFD_FP8_WIRE", false) or wire.envBool("HYBRIDAFD_WIRE_FP8", false);
         while (!b.stats_stop.load(.acquire)) {
             var peer: std.c.sockaddr.in = undefined;
             var peer_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
@@ -879,69 +880,29 @@ pub const Backend = struct {
             const req = req_buf[0..used];
             const hdr_block = stats_http.extractHeaderBlock(req, req_buf.len) catch |err| {
                 switch (err) {
-                    error.HeadersTooLarge => {
-                        const body_431 = "{\"error\":\"headers_too_large\"}\n";
-                        const r431 = std.fmt.bufPrint(
-                            &resp_buf,
-                            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                            .{ body_431.len, body_431 },
-                        ) catch continue;
-                        _ = std.c.write(cfd, r431.ptr, r431.len);
-                    },
-                    error.BadRequest => {
-                        const body_400 = "{\"error\":\"bad_request\"}\n";
-                        const r400 = std.fmt.bufPrint(
-                            &resp_buf,
-                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                            .{ body_400.len, body_400 },
-                        ) catch continue;
-                        _ = std.c.write(cfd, r400.ptr, r400.len);
-                    },
+                    error.HeadersTooLarge => stats_http.writeJsonResponse(cfd, "431 Request Header Fields Too Large", "", "{\"error\":\"headers_too_large\"}\n"),
+                    error.BadRequest => stats_http.writeJsonResponse(cfd, "400 Bad Request", "", "{\"error\":\"bad_request\"}\n"),
                 }
                 continue;
             };
             const parsed = stats_http.parseRequestLine(hdr_block);
             const path = parsed.path;
-            const unauth_body = "{\"error\":\"unauthorized\"}\n";
             if ((!peer_is_loopback or require_key) and !hasValidApiKey(hdr_block)) {
-                const unauth = std.fmt.bufPrint(
-                    &resp_buf,
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                    .{ unauth_body.len, unauth_body },
-                ) catch continue;
-                _ = std.c.write(cfd, unauth.ptr, unauth.len);
+                stats_http.writeJsonResponse(cfd, "401 Unauthorized", "", "{\"error\":\"unauthorized\"}\n");
                 continue;
             }
             if (!require_key and stats_http.hasNonLoopbackHostHeader(hdr_block)) {
-                const forb_host = "{\"error\":\"forbidden_host\"}\n";
-                const forb_h = std.fmt.bufPrint(
-                    &resp_buf,
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                    .{ forb_host.len, forb_host },
-                ) catch continue;
-                _ = std.c.write(cfd, forb_h.ptr, forb_h.len);
+                stats_http.writeJsonResponse(cfd, "403 Forbidden", "", "{\"error\":\"forbidden_host\"}\n");
                 continue;
             }
             const is_post = std.mem.eql(u8, parsed.method, "POST");
             if (is_post and stats_http.hasOriginHeader(hdr_block)) {
-                const forb_body = "{\"error\":\"forbidden_origin\"}\n";
-                const forb = std.fmt.bufPrint(
-                    &resp_buf,
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                    .{ forb_body.len, forb_body },
-                ) catch continue;
-                _ = std.c.write(cfd, forb.ptr, forb.len);
+                stats_http.writeJsonResponse(cfd, "403 Forbidden", "", "{\"error\":\"forbidden_origin\"}\n");
                 continue;
             }
             const body: []const u8 = if (std.mem.eql(u8, path, "/afd_reset_stats")) blk: {
-                if (!std.mem.eql(u8, parsed.method, "POST")) {
-                    const mna_body = "{\"error\":\"method_not_allowed\"}\n";
-                    const mna = std.fmt.bufPrint(
-                        &resp_buf,
-                        "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                        .{ mna_body.len, mna_body },
-                    ) catch continue;
-                    _ = std.c.write(cfd, mna.ptr, mna.len);
+                if (!is_post) {
+                    stats_http.writeJsonResponse(cfd, "405 Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method_not_allowed\"}\n");
                     continue;
                 }
                 c.afd_reset_stats(b.eng);
@@ -951,14 +912,8 @@ pub const Backend = struct {
                 b.dspark_sum_acc_ctr.store(0, .monotonic);
                 break :blk "{\"ok\":true}\n";
             } else if (std.mem.eql(u8, path, "/afd_config")) blk: {
-                if (!std.mem.eql(u8, parsed.method, "POST")) {
-                    const mna_body = "{\"error\":\"method_not_allowed\"}\n";
-                    const mna = std.fmt.bufPrint(
-                        &resp_buf,
-                        "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                        .{ mna_body.len, mna_body },
-                    ) catch continue;
-                    _ = std.c.write(cfd, mna.ptr, mna.len);
+                if (!is_post) {
+                    stats_http.writeJsonResponse(cfd, "405 Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method_not_allowed\"}\n");
                     continue;
                 }
                 const pp = stats_http.parseQueryInt(parsed.query, "pingpong=");
@@ -1025,34 +980,47 @@ pub const Backend = struct {
                         hi.us_overlap_saved,        hi.overlap_hidden_ratio,
                     },
                 ) catch break :blk "{\"ok\":0}\n";
+                wt.poll(b.opt.peer_host, b.opt.peer_port);
+                const drafter_active = b.opt.drafts and b.opt.dspark_block > 0;
+                const drafter_mode_str: []const u8 = if (drafter_active) "dspark" else "none";
+                var acc_rate_buf: [32]u8 = undefined;
+                const acc_rate_json: []const u8 = if (drafter_active and dp_rounds > 0 and dp_sum_k > 0)
+                    (std.fmt.bufPrint(&acc_rate_buf, "{d:.4}", .{std.math.clamp(@as(f64, @floatFromInt(dp_sum_acc)) / @as(f64, @floatFromInt(dp_sum_k)), 0.0, 1.0)}) catch "null")
+                else
+                    "null";
+                const mac_wired_gib: f64 = if (wt.mac_wired_gib_x1000 >= 0)
+                    @as(f64, @floatFromInt(wt.mac_wired_gib_x1000)) / 1000.0
+                else
+                    @as(f64, @floatFromInt(hi.mac_phys_peak_bytes)) / (1024.0 * 1024.0 * 1024.0);
+                var wi_buf: [256]u8 = undefined;
+                const worker_info_json = stats_http.formatWorkerInfoJson(
+                    &wi_buf,
+                    mac_wired_gib,
+                    wt.swap_used_mb_x100,
+                    wt.low_power_mode,
+                    wt.wired_limit_mb,
+                    wt.tuning_sha_buf[0..wt.tuning_sha_len],
+                );
                 const p3 = std.fmt.bufPrint(
                     body_buf[p1.len + p2.len ..],
                     "\"link_topology\":\"{s}\",\"dspark_block\":{d},\"dspark_policy\":\"{s}\"," ++
-                        "\"dspark_avg_target_k\":{d:.2},\"dspark_last_target_k\":{d},\"dspark_avg_accepted\":{d:.2}" ++
+                        "\"dspark_avg_target_k\":{d:.2},\"dspark_last_target_k\":{d},\"dspark_avg_accepted\":{d:.2}," ++
+                        "\"gpu_power_w\":null,\"gpu_throttle_reasons\":null," ++
+                        "\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s}," ++
+                        "\"worker_info\":{s}" ++
                         "}}\n",
                     .{
-                        topo_str, b.opt.dspark_block, b.opt.dspark_policy.name(),
-                        dp_avg_k, dp_last_k,          dp_avg_acc,
+                        topo_str,         if (drafter_active) b.opt.dspark_block else 0, b.opt.dspark_policy.name(),
+                        dp_avg_k,         dp_last_k,                                     dp_avg_acc,
+                        drafter_mode_str, acc_rate_json,                                 worker_info_json,
                     },
                 ) catch break :blk "{\"ok\":0}\n";
                 break :blk body_buf[0 .. p1.len + p2.len + p3.len];
             } else {
-                const nf_body = "{\"error\":\"not_found\"}\n";
-                const not_found = std.fmt.bufPrint(
-                    &resp_buf,
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-                    .{ nf_body.len, nf_body },
-                ) catch continue;
-                _ = std.c.write(cfd, not_found.ptr, not_found.len);
+                stats_http.writeJsonResponse(cfd, "404 Not Found", "", "{\"error\":\"not_found\"}\n");
                 continue;
             };
-            const resp = std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch continue;
-            var off: usize = 0;
-            while (off < resp.len) {
-                const w = std.c.write(cfd, resp[off..].ptr, resp.len - off);
-                if (w <= 0) break;
-                off += @intCast(w);
-            }
+            stats_http.writeJsonResponse(cfd, "200 OK", "", body);
         }
     }
 };
