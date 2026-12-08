@@ -6,7 +6,7 @@ services:
       dockerfile: docker/Dockerfile
       args:
         TENSORFOLD_SHA: ${TENSORFOLD_SHA:-}
-    image: ghcr.io/swbiggart/hybridafd:${HYBRIDAFD_IMAGE_TAG:-0.1.0}
+    image: ghcr.io/swbiggart/hybridafd:${HYBRIDAFD_IMAGE_TAG:-0.2.0}
     network_mode: host
     # Required for NCCL shared-memory (SHM) transport across multi-GPU TP=2 ranks
     ipc: host
@@ -36,6 +36,7 @@ services:
       - AFD_NIC1_SRC_IP=${AFD_NIC1_SRC_IP:-}
       - AFD_LOCAL_LAYERS=${AFD_LOCAL_LAYERS:-20}
       - AFD_ENGRAM_OFFLOAD=${AFD_ENGRAM_OFFLOAD:-auto}
+      - AFD_PLE_OFFLOAD=${AFD_PLE_OFFLOAD:-auto}
       - AFD_FP8_WIRE=0
       - HYBRIDAFD_TUNING_JSON=${HYBRIDAFD_TUNING_JSON:-}
       # Multi-host TP=2 (2x DGX Spark): set AFD_TP_RANK=0|1, AFD_TP_MASTER=<rank0-ip>, AFD_TP_PORT=29970

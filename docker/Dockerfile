@@ -35,6 +35,9 @@ ENV PATH="/opt/zig:${PATH}"
 
 WORKDIR /src/hybridafd
 # Explicit source-only COPY (never COPY . . so local weights/config/secrets are never baked into build context)
+COPY VERSION ./VERSION
+COPY build.zig ./build.zig
+COPY build.zig.zon ./build.zig.zon
 COPY proto/ ./proto/
 COPY cuda/ ./cuda/
 COPY coordinators/ ./coordinators/
@@ -75,10 +78,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends --allow-change-
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/hybridafd /opt/hybridafd
-COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md /opt/hybridafd/
+COPY VERSION LICENSE NOTICE THIRD_PARTY_NOTICES.md /opt/hybridafd/
 COPY third_party/tensorfold/THIRD_PARTY_NOTICES.md /opt/hybridafd/licenses/tensorfold/THIRD_PARTY_NOTICES.md
 COPY third_party/tensorfold/LICENSES/ /opt/hybridafd/licenses/tensorfold/LICENSES/
 COPY cli/ /opt/hybridafd/cli/
+COPY packages/ /opt/hybridafd/packages/
 COPY models/ /opt/hybridafd/models/
 COPY tuning/ /opt/hybridafd/tuning/
 COPY benchmarks/ /opt/hybridafd/benchmarks/

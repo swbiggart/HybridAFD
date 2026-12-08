@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [project]
 name = "hybridafd"
-version = "0.1.0"
+version = "0.2.0"
 description = "Attention-FFN Disaggregation across NVIDIA Blackwell GPUs and Apple Silicon over 10GbE TCP"
 requires-python = ">=3.9"
 

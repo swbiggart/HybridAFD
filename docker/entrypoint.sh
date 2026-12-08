@@ -7,13 +7,27 @@
 #   - hybridafd CLI           (explicit first arg `hybridafd`)
 set -euo pipefail
 
-# Default HYBRIDAFD_TUNING_JSON to the shipped Blackwell tuning table for this container arch
-# unless explicitly overridden by the user.
+# Default HYBRIDAFD_TUNING_JSON to the shipped CUDA tuning table for the live GPU compute_cap
+# (falling back to container architecture when nvidia-smi is unavailable) unless overridden.
 if [[ -z "${HYBRIDAFD_TUNING_JSON:-}" ]]; then
-  case "$(uname -m)" in
-    aarch64|arm64) _default_tuning="/opt/hybridafd/tuning/sm_121_mxfp4.json" ;;
-    *)             _default_tuning="/opt/hybridafd/tuning/sm_120_mxfp4.json" ;;
-  esac
+  _sm_arch=""
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    _cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    if [[ "${_cap}" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+      _sm_arch="sm_${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+  fi
+  if [[ -z "${_sm_arch}" ]]; then
+    case "$(uname -m)" in
+      aarch64|arm64) _sm_arch="sm_121" ;;
+      *)             _sm_arch="sm_120" ;;
+    esac
+  fi
+  _quant_slug="${HYBRIDAFD_TUNING_QUANT:-mxfp4}"
+  _default_tuning="/opt/hybridafd/tuning/${_sm_arch}_${_quant_slug}.json"
+  if [[ ! -f "${_default_tuning}" ]]; then
+    _default_tuning="/opt/hybridafd/tuning/${_sm_arch}_mxfp4.json"
+  fi
   if [[ -f "${_default_tuning}" ]]; then
     export HYBRIDAFD_TUNING_JSON="${_default_tuning}"
   fi

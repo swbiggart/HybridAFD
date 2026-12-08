@@ -1,0 +1,21 @@
+.{
+    .name = .hybridafd,
+    .version = "0.2.0",
+    .fingerprint = 0xf865f1b055b44c47,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .tensorfold = .{
+            .path = ".build/tf-patched",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "coordinators",
+        "cuda",
+        "metal",
+        "proto",
+        "patches",
+    },
+}

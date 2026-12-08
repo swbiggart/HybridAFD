@@ -16,8 +16,11 @@
 #define AFD_DEFAULT_PORT        29950
 #define AFD_MAX_DECODE_ROWS     128
 #define AFD_MAX_PREFILL_ROWS    2688
-#define AFD_HELLO_MAX_TOKEN_LEN 256u
-#define AFD_MAX_CTRL_PAYLOAD    65536u
+#define AFD_HELLO_MAX_TOKEN_LEN       256u
+#define AFD_MAX_CTRL_PAYLOAD          65536u
+#define AFD_MAX_BENCH_PROBE_BYTES     (4u * 1024u * 1024u) // 4 MiB hard cap per probe frame
+#define AFD_PROBE_IDLE_WINDOW_NS      5000000000ULL        // 5s idle window after last_rpc_ns
+#define AFD_TUNING_DIGEST_MAX_REQ_LEN 256u                 // Selector JSON {"quant":..,"shape":..}
 // Prefill-only FP8 E4M3FN wire compression threshold (STRICTLY OPT-IN via --wire-fp8;
 // default wire format is lossless raw BF16; FP8 wire is lossy / not bit-exact).
 // Strictly n_rows > 32 (all decode n_rows <= 32 stays 100% raw BF16 bit-exact).
@@ -29,19 +32,22 @@ enum AfdStatus : uint32_t {
     AFD_STATUS_UNAUTHORIZED  = 1,
     AFD_STATUS_INVALID_REQ   = 2,
     AFD_STATUS_INTERNAL_ERR  = 3,
+    AFD_STATUS_BUSY          = 4, // Active/recent inference or concurrent probe in flight
 };
 
 // Operations
 enum AfdOp : uint16_t {
-    AFD_OP_HEALTH      = 1,
-    AFD_OP_MOE_REQ     = 2,
-    AFD_OP_MOE_RESP    = 3,
-    AFD_OP_PING        = 4,
-    AFD_OP_RESET_STATS = 5,
-    AFD_OP_MODEL_INFO  = 6, // Runtime model dimension & capability handshake
-    AFD_OP_WORKER_INFO = 7, // JSON worker metadata (chip_slug, tuning_table, active kernels, remote_mask)
-    AFD_OP_HELLO       = 8, // Shared-secret token handshake (payload: UTF-8 token bytes <= AFD_HELLO_MAX_TOKEN_LEN)
-    AFD_OP_ERR         = 0xFFFF,
+    AFD_OP_HEALTH        = 1,
+    AFD_OP_MOE_REQ       = 2,
+    AFD_OP_MOE_RESP      = 3,
+    AFD_OP_PING          = 4,
+    AFD_OP_RESET_STATS   = 5,
+    AFD_OP_MODEL_INFO    = 6, // Runtime model dimension & capability handshake
+    AFD_OP_WORKER_INFO   = 7, // JSON worker metadata (chip_slug, tuning_table, active kernels, remote_mask, NIC/host telemetry)
+    AFD_OP_HELLO         = 8, // Shared-secret token handshake (payload: UTF-8 token bytes <= AFD_HELLO_MAX_TOKEN_LEN)
+    AFD_OP_BENCH_PROBE   = 9, // Authenticated RTT + decode/prefill throughput probe
+    AFD_OP_TUNING_DIGEST = 10, // Request: <=256B JSON {"quant":..,"shape":..}; Reply: <=64 KiB JSON (sha256 + per-(op,batch,n_uniq,pairs) tuned_us)
+    AFD_OP_ERR           = 0xFFFF,
 };
 
 // Request/response flags
@@ -66,7 +72,17 @@ enum AfdCapFlags : uint32_t {
     AFD_CAP_WORKER_INFO     = 0x00000008u,
     AFD_CAP_AUTH_REQUIRED   = 0x00000010u,
     AFD_CAP_DUAL_STRIPED    = 0x00000020u,
+    AFD_CAP_BENCH_PROBE     = 0x00000040u, // Worker supports AFD_OP_BENCH_PROBE (ONLY set when auth token active!)
+    AFD_CAP_TUNING_DIGEST   = 0x00000080u, // Worker supports AFD_OP_TUNING_DIGEST
+    AFD_CAP_PROBE_ONLY      = 0x00000100u, // Weightless --probe-only daemon (serve MUST refuse launch!)
 };
+
+// Bench probe kinds & flags (AfdBenchProbeReq)
+#define AFD_BENCH_PROBE_ECHO_RTT     0u
+#define AFD_BENCH_PROBE_UPLINK_SINK  1u
+#define AFD_BENCH_PROBE_DOWNLINK_SRC 2u
+#define AFD_BENCH_PROBE_BIDIR_ECHO   3u
+#define AFD_BENCH_PROBE_FLAG_TOUCH   0x00000001u
 
 #pragma pack(push, 1)
 
@@ -158,6 +174,7 @@ struct AfdHealthResp {
 #define AFD_QUANT_MXFP4   0u
 #define AFD_QUANT_NVFP4   1u
 #define AFD_QUANT_FP8B128 2u
+#define AFD_QUANT_BF16    3u
 
 // Runtime model geometry & capability negotiation response (AFD_OP_MODEL_INFO, 32 bytes)
 struct AfdModelInfoResp {
@@ -171,7 +188,30 @@ struct AfdModelInfoResp {
     uint32_t wire_version;   // AFD_PROTO_VERSION (1 = dynamic model dims + BF16 default + AFD_OP_HELLO auth)
 };
 
+// Request payload for AFD_OP_BENCH_PROBE (16 bytes meta + tx_bytes)
+struct AfdBenchProbeReq {
+    uint32_t probe_kind;     // 0 = echo_rtt, 1 = uplink_sink (GPU->Mac), 2 = downlink_src (Mac->GPU), 3 = bidir_echo
+    uint32_t tx_bytes;       // Payload bytes sent by client (<= AFD_MAX_BENCH_PROBE_BYTES)
+    uint32_t rx_bytes;       // Payload bytes requested back from worker (<= AFD_MAX_BENCH_PROBE_BYTES)
+    uint32_t flags;          // Bit 0: touch_payload (non-zero verify), reserved=0
+};
+
+// Response payload for AFD_OP_BENCH_PROBE (16 bytes meta + rx_bytes)
+struct AfdBenchProbeResp {
+    uint32_t status;         // AfdStatus (0 = OK, 1 = UNAUTHORIZED, 2 = INVALID_REQ, 4 = BUSY)
+    uint32_t rx_bytes;       // Actual bytes echoed/generated following this header (0 on error/BUSY)
+    uint64_t worker_recv_ns; // Monotonic worker timestamp delta (ns) spent reading request + preparing reply
+};
+
 #pragma pack(pop)
+
+#if defined(__cplusplus)
+static_assert(sizeof(AfdBenchProbeReq) == 16, "AfdBenchProbeReq must be 16 bytes");
+static_assert(sizeof(AfdBenchProbeResp) == 16, "AfdBenchProbeResp must be 16 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct AfdBenchProbeReq) == 16, "AfdBenchProbeReq must be 16 bytes");
+_Static_assert(sizeof(struct AfdBenchProbeResp) == 16, "AfdBenchProbeResp must be 16 bytes");
+#endif
 
 static inline size_t afd_wire_bf16_bytes(uint32_t n_rows, uint32_t hidden_dim) {
     return (size_t)n_rows * (size_t)hidden_dim * sizeof(uint16_t);

@@ -1,57 +1,182 @@
-diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
-index a3f55af35e..fb38a425fb 100644
---- a/zig/build/dsv41_draft.zig
-+++ b/zig/build/dsv41_draft.zig
-@@ -21,6 +21,28 @@ pub fn steps(b: *std.Build) void {
-     b.step("test-draft-dsv41-host", "DeepSeek draft source metadata without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source, .filters = &.{"draft sources:"} })).step);
-     const verdicts = @import("dsv41_cuda.zig").module(b, b.graph.host, "sched_verdict_test.zig", false);
-     b.step("test-dsv41-wait-reasons-host", "DeepSeek planner verdicts reach the load ledger as their wait reasons, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verdicts })).step);
-+    if (b.graph.host.result.os.tag == .linux) {
-+        const lib_dir = b.option([]const u8, "afd-lib-dir", "Directory holding libdsv41_hybrid_afd.so") orelse "/opt/hybridafd/lib";
-+        const host = @import("dsv41_shared.zig").moduleAt(b, b.graph.host, .ReleaseFast, "neutral.zig");
-+        addImportsAt(b, host, b.graph.host, .ReleaseFast);
-+        const afd_mod = b.createModule(.{
-+            .root_source_file = b.path("zig/src/families/deepseek_v41/hybrid_afd/cuda_afd.zig"),
-+            .target = b.graph.host,
-+            .optimize = .ReleaseFast,
-+            .link_libc = true,
-+            .imports = &.{.{ .name = "dsv41", .module = host }},
-+        });
-+        for ([_][]const u8{ "engine_api", "core", "tokenizer", "dsv41_serve", "lanes", "json" }) |nm| {
-+            afd_mod.addImport(nm, host.import_table.get(nm).?);
-+        }
-+        afd_mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-+        afd_mod.addRPathSpecial("$ORIGIN/../lib");
-+        afd_mod.linkSystemLibrary("dsv41_hybrid_afd", .{});
-+        const afd_exe = serverOn(b, b.graph.host, .ReleaseFast, afd_mod);
-+        afd_exe.name = "tensorfold-dsv41-hybrid-afd";
-+        afd_exe.each_lib_rpath = false;
-+        b.step("dsv41-hybrid-afd-serve", "Build and install Linux HybridAFD DeepSeek-V4.1 OpenAI server").dependOn(&b.addInstallArtifact(afd_exe, .{}).step);
+diff --git a/build.zig b/build.zig
+index b77000a..96f47d1 100644
+--- a/build.zig
++++ b/build.zig
+@@ -61,6 +61,10 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
+ 
+ pub fn build(b: *std.Build) void {
+     @import("zig/build/fixed_cpu.zig").apply(b); // first: everything below compiles for the host it sets
++    if (b.option([]const u8, "hybridafd-mode", "HybridAFD module export mode")) |mode| {
++        @import("zig/build/hybridafd_exports.zig").build(b, mode);
++        return;
 +    }
-     inline for (.{ false, true }) |cross| {
-         const target = if (cross) b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }) else b.graph.host;
-         const root = @import("dsv41_cuda.zig").module(b, target, "device_host_test.zig", cross);
-diff --git a/zig/build/dsv41_metal.zig b/zig/build/dsv41_metal.zig
-index 5b6f7721d5..082012c55d 100644
---- a/zig/build/dsv41_metal.zig
-+++ b/zig/build/dsv41_metal.zig
-@@ -201,4 +201,14 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
-     // tensorfold-dsv41 over Metal: the native server with this family's lane engine (the CUDA pair's macOS twin)
-     const exe = @import("dsv41_draft.zig").serverOn(b, b.graph.host, .ReleaseSafe, engine(b, metal, sources, .ReleaseFast));
-     b.step("dsv41-metal-serve", "Install tensorfold-dsv41 over Metal (DeepSeek-V4.1 release checkpoints on this Mac)").dependOn(&b.addInstallArtifact(exe, .{}).step);
+     @import("zig/build/test_allocator.zig").checks(b);
+     // -Dgpu: one server for one GPU, nothing else (zig/build/product.zig)
+     if (@import("zig/build/product.zig").requested(b)) |gpu| {
+diff --git a/zig/build/hybridafd_exports.zig b/zig/build/hybridafd_exports.zig
+new file mode 100644
+index 0000000..828bf74
+--- /dev/null
++++ b/zig/build/hybridafd_exports.zig
+@@ -0,0 +1,156 @@
++//! Thin Zig module-export entrypoint for HybridAFD builds consuming TensorFold as a package.
++const std = @import("std");
++const metal_build = @import("metal_targets.zig");
++const server_build = @import("server.zig");
++const cuda_build = @import("cuda.zig");
++const cuda_engines = @import("cuda_engines.zig");
++const catalog = @import("cuda_kernels.zig");
 +
-+    const afd_mod = b.createModule(.{
-+        .root_source_file = b.path("zig/src/families/deepseek_v41/metal/afd_moe_worker.zig"),
-+        .target = b.graph.host, .optimize = .ReleaseFast, .strip = true, .link_libc = true,
-+        .imports = &.{ .{ .name = "dsv41_metal", .module = fast.pkg }, .{ .name = "dsv41", .module = fast.host }, .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources } },
-+    });
-+    afd_mod.addIncludePath(b.path("zig/src/families/deepseek_v41/metal"));
-+    afd_mod.addCSourceFile(.{ .file = b.path("zig/src/families/deepseek_v41/metal/tb5_rdma.c"), .flags = &.{"-O3"} });
-+    b.step("dsv41-mac-moe-worker", "Build Apple Silicon Metal 4 FP4 Routed-MoE worker").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "dsv41-mac-moe-worker", .root_module = afd_mod }), .{}).step);
++fn put(b: *std.Build, name: []const u8, mod: *std.Build.Module) void {
++    b.modules.put(b.allocator, b.dupe(name), mod) catch @panic("OOM");
++}
 +
- }
++fn wireAll(b: *std.Build, target: std.Build.ResolvedTarget, mods: []const *std.Build.Module) void {
++    const wf = b.addWriteFiles();
++    const root = b.createModule(.{ .root_source_file = wf.add("hybridafd_wire.zig", ""), .target = target });
++    for (mods, 0..) |m, i| root.addImport(b.fmt("m{d}", .{i}), m);
++    const obj = b.addObject(.{ .name = "hybridafd-wire", .root_module = root });
++    b.step("_hybridafd-wire", "Internal module-wiring anchor").dependOn(&obj.step);
++    @import("sys.zig").wire(b);
++    @import("checkpoint_config.zig").wire(b);
++    @import("save_guard.zig").wire(b);
++    @import("bf16_round.zig").wire(b, null);
++    @import("tfq3_format.zig").wire(b, null);
++    @import("qwen35_layers.zig").wire(b, null);
++    @import("profile.zig").walk(b);
++}
++
++fn addMacSdk(b: *std.Build, m: *std.Build.Module, sdk: ?[]const u8) void {
++    const dir = sdk orelse return;
++    if (dir.len == 0) return;
++    m.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "System/Library/Frameworks" }) });
++    m.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/lib" }) });
++    m.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/include" }) });
++}
++
++fn draftIds(b: *std.Build) *std.Build.Module {
++    const wf = b.addWriteFiles();
++    _ = wf.addCopyFile(b.path("zig/src/families/nemotron/draft_ids.txt"), "draft_ids.txt");
++    return b.createModule(.{ .root_source_file = wf.add("draft_ids.zig", "pub const text = @embedFile(\"draft_ids.txt\");\n") });
++}
++
++fn buildOptions(b: *std.Build, version: ?[]const u8) *std.Build.Step.Options {
++    const opts = b.addOptions();
++    opts.addOption([]const u8, "version", version orelse @import("../../build.zig.zon").version);
++    opts.addOption(bool, "is_release", version != null);
++    opts.addOption(bool, "slide_test_hooks", false);
++    return opts;
++}
++
++pub fn build(b: *std.Build, mode: []const u8) void {
++    const target = b.standardTargetOptions(.{});
++    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimize mode") orelse .fast;
++    const macos_sdk = b.option([]const u8, "macos-sdk", "macOS SDK path");
++    const gpu_opt = b.option([]const u8, "gpu", "CUDA SM target (e.g. sm_120)");
++    const nvcc_opt = b.option([]const u8, "nvcc", "nvcc path");
++    const version = b.option([]const u8, "version", "Release version");
++    if (target.result.os.tag == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch) {
++        b.graph.host = target;
++    }
++    if (std.mem.eql(u8, mode, "mac_worker")) {
++        const m = metal_build.metalEngineModules(b, target, optimize, draftIds(b));
++        m.sources.addImport("nemotron_packed_metallib", metal_build.embedded(b, b.addWriteFiles().add("empty.metallib", ""), "nemotron_packed.metallib"));
++        addMacSdk(b, m.metal, macos_sdk);
++        const fast = @import("dsv41_metal.zig").package(b, m.metal, m.sources, optimize);
++        const st = b.createModule(.{ .root_source_file = b.path("zig/src/core/safetensors.zig"), .target = target, .optimize = optimize, .link_libc = true });
++        const rp = b.createModule(.{ .root_source_file = b.path("zig/src/core/row_projection.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = m.metal }, .{ .name = "kernel_sources", .module = m.sources } } });
++        const am = b.createModule(.{ .root_source_file = b.path("zig/src/core/affine_mm.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = m.metal }, .{ .name = "kernel_sources", .module = m.sources } } });
++        const ac = b.createModule(.{ .root_source_file = b.addWriteFiles().add("affine_core.zig", "pub const safetensors = @import(\"st\"); pub const row_projection = @import(\"rp\"); pub const affine_mm = @import(\"am\");\n"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "st", .module = st }, .{ .name = "rp", .module = rp }, .{ .name = "am", .module = am } } });
++        wireAll(b, target, &.{ m.metal, m.sources, fast.pkg, fast.host, st, rp, am });
++        put(b, "metal", m.metal);
++        put(b, "kernel_sources", m.sources);
++        put(b, "dsv41", fast.host);
++        put(b, "dsv41_metal", fast.pkg);
++        put(b, "affine_worker_core", ac);
++    } else if (std.mem.eql(u8, mode, "mac_server")) {
++        const m = metal_build.metalEngineModules(b, target, optimize, draftIds(b));
++        const std_ver = metal_build.mlxMetalStd(b);
++        const flags = [_][]const u8{ b.fmt("-std={s}", .{std_ver}), "-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=fast" };
++        const ml = @import("metal_source_lists.zig");
++        m.sources.addImport("nemotron_packed_metallib", metal_build.embedded(b, metal_build.metallib(b, "nemotron_packed", &ml.nemotron_packed, &flags), "nemotron_packed.metallib"));
++        addMacSdk(b, m.metal, macos_sdk);
++        const api = m.engine.import_table.get("engine_api").?;
++        const engines = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = m.metal }, .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = m.engine }, .{ .name = "living", .module = m.living }, .{ .name = "kernel_sources", .module = m.sources } } });
++        inline for ([_][]const u8{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |nm|
++            engines.addImport(nm, m.engine.import_table.get(nm).?);
++        @import("drama3_metal.zig").addNative(b, target, optimize, m.metal, engines, @import("drama3_metal.zig").metallib(b, std_ver));
++        engines.addImport("kimi_k3", metal_build.kimiModule(b, target, optimize, m.metal, m.engine, m.lanes));
++        engines.addImport("kimi_metallib", metal_build.embedded(b, metal_build.kimiMetallib(b, &flags), "kimi.metallib"));
++        const tok = engines.import_table.get("tokenizer") orelse b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
++        const tmpl = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
++        const cli = cuda_build.checkpointCli(b, target, .ReleaseSafe, null, engines, m.engine);
++        const srv = b.createModule(.{ .root_source_file = b.path("zig/src/server/main.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = m.engine }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tok }, .{ .name = "template", .module = tmpl }, .{ .name = "native_engines", .module = engines }, .{ .name = "living", .module = m.living }, .{ .name = "checkpoint_cli", .module = cli } } });
++        srv.addOptions("build_options", buildOptions(b, version));
++        _ = server_build.addTo(b, srv, target, .ReleaseSafe);
++        wireAll(b, target, &.{ srv, engines, m.engine, cli });
++        put(b, "metal", m.metal);
++        put(b, "engine_api", api);
++        put(b, "core", m.engine);
++        put(b, "lanes", m.lanes);
++        put(b, "native_metal", engines);
++        put(b, "qwen4", engines.import_table.get("qwen4").?);
++        put(b, "checkpoint_cli", cli);
++        put(b, "server_main", srv);
++    } else if (std.mem.eql(u8, mode, "dsv41_server")) {
++        const host = @import("dsv41_shared.zig").moduleAt(b, target, optimize, "neutral.zig");
++        @import("dsv41_draft.zig").addImportsAt(b, host, target, optimize);
++        const api = host.import_table.get("engine_api").?;
++        const core = host.import_table.get("core").?;
++        const tok = host.import_table.get("tokenizer").?;
++        const dsv_srv = host.import_table.get("dsv41_serve").?;
++        const tmpl = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = optimize, .link_libc = true });
++        const cli = cuda_build.checkpointCli(b, target, optimize, null, host, core);
++        const srv = b.createModule(.{ .root_source_file = b.path("zig/src/server/main.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tok }, .{ .name = "template", .module = tmpl }, .{ .name = "checkpoint_cli", .module = cli }, .{ .name = "lanes", .module = host.import_table.get("lanes").? }, .{ .name = "living", .module = b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = target, .optimize = optimize, .link_libc = true }) }, .{ .name = "json", .module = dsv_srv.import_table.get("json").? }, .{ .name = "dsv41_serve", .module = dsv_srv }, .{ .name = "dsv41_chat", .module = dsv_srv }, .{ .name = "uocr_chat", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/uocr/chat.zig"), .target = target, .optimize = optimize }) }, .{ .name = "drama_prompt", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/drama3/prompt.zig"), .target = target, .optimize = optimize }) }, .{ .name = "zonos_request", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/zonos3/request.zig"), .target = target, .optimize = optimize }) } } });
++        srv.addOptions("build_options", buildOptions(b, version));
++        wireAll(b, target, &.{ srv, host, cli });
++        put(b, "dsv41", host);
++        put(b, "engine_api", api);
++        put(b, "core", core);
++        put(b, "tokenizer", tok);
++        put(b, "dsv41_serve", dsv_srv);
++        put(b, "lanes", host.import_table.get("lanes").?);
++        put(b, "json", host.import_table.get("json").?);
++        put(b, "checkpoint_cli", cli);
++        put(b, "server_main", srv);
++    } else if (std.mem.eql(u8, mode, "cuda_server")) {
++        const gpu = gpu_opt orelse "sm_120";
++        const sm = if (std.mem.startsWith(u8, gpu, "sm_")) gpu[3..] else if (std.mem.eql(u8, gpu, "spark")) "121" else gpu;
++        const nvcc = nvcc_opt orelse "nvcc";
++        const ver_run = b.addSystemCommand(&.{ nvcc, "--version" });
++        ver_run.has_side_effects = true;
++        const ver = ver_run.captureStdOut(.{});
++        var images: [catalog.kernels.len]?std.Build.LazyPath = @splat(null);
++        for (catalog.kernels, &images) |k, *img| img.* = @import("cuda_fatbin.zig").fatbin(b, nvcc, ver, k, sm);
++        const rt = @import("cuda_runtime.zig").runtimeFor(b, target, optimize, &images, std.fmt.parseInt(u32, sm, 10) catch unreachable);
++        const mods = cuda_build.family(b, target, optimize, rt, draftIds(b));
++        const eng = cuda_engines.engines(b, target, optimize, rt, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.qwen35, mods.qwen_vision);
++        const tmpl = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
++        const cli = cuda_build.checkpointCli(b, target, .ReleaseSafe, null, eng.engines, mods.core);
++        const srv = b.createModule(.{ .root_source_file = b.path("zig/src/server/main.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = mods.core }, .{ .name = "engine_api", .module = eng.api }, .{ .name = "tokenizer", .module = mods.tokenizer }, .{ .name = "template", .module = tmpl }, .{ .name = "native_engines", .module = eng.engines }, .{ .name = "living", .module = mods.living }, .{ .name = "checkpoint_cli", .module = cli } } });
++        srv.addOptions("build_options", buildOptions(b, version));
++        _ = server_build.addTo(b, srv, target, .ReleaseSafe);
++        wireAll(b, target, &.{ srv, eng.engines, cli });
++        put(b, "cuda", rt);
++        put(b, "core", mods.core);
++        put(b, "engine_api", eng.api);
++        put(b, "lanes", mods.lanes);
++        put(b, "native_cuda", eng.engines);
++        put(b, "qwen4", eng.engines.import_table.get("qwen4").?);
++        put(b, "minimax_m3_cuda", eng.engines.import_table.get("minimax_m3_cuda").?);
++        put(b, "nemotron", mods.nemotron);
++        put(b, "qwen35", mods.qwen35);
++        put(b, "sys", eng.engines.import_table.get("sys").?);
++        put(b, "checkpoint_cli", cli);
++        put(b, "server_main", srv);
++    } else @panic("unknown -Dhybridafd-mode");
++}
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
-index 9eb9d39ded..f95636d4b2 100644
+index 9eb9d39..f95636d 100644
 --- a/zig/src/core/engine_api.zig
 +++ b/zig/src/core/engine_api.zig
 @@ -32,6 +32,8 @@ pub const seedFor = lanes.sampling.seedFor;
@@ -63,8 +188,21 @@ index 9eb9d39ded..f95636d4b2 100644
  pub const Structure = @import("engine_request_controls.zig").Structure;
  
  pub const grammar = lanes.grammar;
+diff --git a/zig/src/native/metal.zig b/zig/src/native/metal.zig
+index adeb6cf..c327096 100644
+--- a/zig/src/native/metal.zig
++++ b/zig/src/native/metal.zig
+@@ -205,7 +205,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+     h.gpa = gpa;
+     h.m = m;
+     h.resident = null;
+-    const step = prefillStep(h.m.device);
++    const step = if (@hasDecl(nemotron, "prefillStepFor")) nemotron.prefillStepFor(m.config, h.m.device) else prefillStep(h.m.device);
+     const positions = nemotron.backend.limits.positions(@intCast(@max(window, 0)));
+     const mamba = nemotron.state.Pool;
+     const per_stream = nemotron.state.Cache.bytes(m.config, positions, o.drafts and m.weights.mtp != null);
 diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
-index b67783a6ba..0a7f642832 100644
+index b67783a..99aad4a 100644
 --- a/zig/src/server/routes.zig
 +++ b/zig/src/server/routes.zig
 @@ -114,6 +114,14 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
@@ -96,7 +234,7 @@ index b67783a6ba..0a7f642832 100644
          discardBody(conn, a);
          return cancel_ids.post(srv, conn, a, rid);
 diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
-index 7d0de7fb0f..1ecf218d7d 100644
+index 7d0de7f..92056c2 100644
 --- a/zig/src/server/serve.zig
 +++ b/zig/src/server/serve.zig
 @@ -153,11 +153,12 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {

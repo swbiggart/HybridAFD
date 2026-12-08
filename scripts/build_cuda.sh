@@ -3,10 +3,11 @@
 # Build HybridAFD CUDA coordinators on Linux (x86_64 RTX sm_120a or aarch64 DGX Spark sm_121a):
 #   - libdsv41_hybrid_afd.so       (Blackwell CUDA master engine for DeepSeek-V4.1-Flash)
 #   - hybridafd-dsv41-server       (DeepSeek-V4.1-Flash HybridAFD OpenAI coordinator)
+#   - hybridafd-server             (Multi-family CUDA OpenAI coordinator, when additional families are present)
 #   - p2p_probe                    (CUDA P2P / NVLink capability probe)
 #
 # Usage:
-#   scripts/build_cuda.sh [--arch sm_120a|sm_121a] [--target all|dsv41|lib] [--cpu baseline|native|<zig-cpu>] [--out <dir>]
+#   scripts/build_cuda.sh [--arch sm_120a|sm_121a] [--target all|dsv41|native|lib] [--cpu baseline|native|<zig-cpu>] [--out <dir>]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,7 +23,7 @@ while [[ $# -gt 0 ]]; do
     --target) TARGET="$2"; shift 2 ;;
     --cpu) CPU_MODEL="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
-    *) echo "Unknown arg: $1 (expected --arch sm_120a|sm_121a --target all|dsv41|lib --cpu <cpu> --out <dir>)" >&2; exit 2 ;;
+    *) echo "Unknown arg: $1 (expected --arch sm_120a|sm_121a --target all|dsv41|native|lib --cpu <cpu> --out <dir>)" >&2; exit 2 ;;
   esac
 done
 
@@ -117,9 +118,15 @@ build_lib() {
     echo "ERROR: Missing required TP rank-1 daemon source: ${REPO_ROOT}/cuda/tp_rank1_main.cpp" >&2
     exit 1
   fi
+  local hybridafd_ver="0.0.0-dev"
+  if [[ -f "${REPO_ROOT}/VERSION" ]]; then
+    hybridafd_ver="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
+  fi
   (
     cd "${REPO_ROOT}"
-    g++ -O3 -std=c++17 ${CXX_CPU_FLAGS[@]+"${CXX_CPU_FLAGS[@]}"} "-ffile-prefix-map=${REPO_ROOT}=." \
+    g++ -O3 -std=c++17 ${CXX_CPU_FLAGS[@]+"${CXX_CPU_FLAGS[@]}"} \
+      "-DHYBRIDAFD_VERSION=\"${hybridafd_ver}\"" \
+      "-ffile-prefix-map=${REPO_ROOT}=." \
       -Icuda cuda/tp_rank1_main.cpp \
       -L"${LIB_DIR}" -Wl,-rpath,'$ORIGIN/../lib' -ldsv41_hybrid_afd -lpthread \
       -o "${BIN_DIR}/hybridafd-dsv41-rank1"
@@ -144,10 +151,14 @@ bootstrap_tree() {
 
 build_dsv41() {
   echo "[build_cuda] Building hybridafd-dsv41-server + Engram pack tools (${HOST_ARCH}, ReleaseFast, cpu=${CPU_MODEL:-native})..."
-  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=ReleaseFast -Dafd-lib-dir="${LIB_DIR}" dsv41-hybrid-afd-serve dsv41-engram-pack dsv41-assets)
-  cp "${BUILD_TREE}/zig-out/bin/tensorfold-dsv41-hybrid-afd" "${BIN_DIR}/hybridafd-dsv41-server"
-  cp "${BUILD_TREE}/zig-out/bin/tf-dsv41-engram-pack" "${BIN_DIR}/tf-dsv41-engram-pack"
-  cp "${BUILD_TREE}/zig-out/bin/tf-dsv41-token-map" "${BIN_DIR}/tf-dsv41-token-map"
+  (
+    cd "${REPO_ROOT}"
+    zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" -Dmode=dsv41_server \
+      ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=fast -Dafd-lib-dir="${LIB_DIR}" dsv41-server
+  )
+  cp "${REPO_ROOT}/zig-out/bin/hybridafd-dsv41-server" "${BIN_DIR}/hybridafd-dsv41-server"
+  cp "${REPO_ROOT}/zig-out/bin/tf-dsv41-engram-pack" "${BIN_DIR}/tf-dsv41-engram-pack"
+  cp "${REPO_ROOT}/zig-out/bin/tf-dsv41-token-map" "${BIN_DIR}/tf-dsv41-token-map"
   strip -s "${BIN_DIR}/hybridafd-dsv41-server" "${BIN_DIR}/tf-dsv41-engram-pack" "${BIN_DIR}/tf-dsv41-token-map"
   echo "[build_cuda] Built: ${BIN_DIR}/hybridafd-dsv41-server, ${BIN_DIR}/tf-dsv41-engram-pack, ${BIN_DIR}/tf-dsv41-token-map"
 }
@@ -157,28 +168,18 @@ build_native() {
   local tf_arch="${CUDA_SM_ARCH%a}"
   local nvcc_bin
   nvcc_bin="$(command -v nvcc)"
-  (cd "${BUILD_TREE}" && zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=ReleaseFast -Dgpu="${tf_arch}" -Dnvcc="${nvcc_bin}" install)
-  if [[ -f "${BUILD_TREE}/zig-out/native/bin/tensorfold-native" ]]; then
-    cp "${BUILD_TREE}/zig-out/native/bin/tensorfold-native" "${BIN_DIR}/hybridafd-server"
-  elif [[ -f "${BUILD_TREE}/zig-out/bin/tensorfold-native" ]]; then
-    cp "${BUILD_TREE}/zig-out/bin/tensorfold-native" "${BIN_DIR}/hybridafd-server"
-  elif [[ -f "${BUILD_TREE}/zig-out/bin/tensorfold" ]]; then
-    cp "${BUILD_TREE}/zig-out/bin/tensorfold" "${BIN_DIR}/hybridafd-server"
-  else
-    echo "ERROR: tensorfold-native binary not found under ${BUILD_TREE}/zig-out" >&2
-    exit 1
-  fi
+  (
+    cd "${REPO_ROOT}"
+    zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" -Dmode=cuda_server \
+      ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=fast -Dgpu="${tf_arch}" -Dnvcc="${nvcc_bin}" cuda-server
+  )
+  cp "${REPO_ROOT}/zig-out/bin/hybridafd-server" "${BIN_DIR}/hybridafd-server"
+  strip -s "${BIN_DIR}/hybridafd-server"
   echo "[build_cuda] Built: ${BIN_DIR}/hybridafd-server"
 }
 
 has_extra_coordinators() {
-  local d
-  for d in "${REPO_ROOT}/coordinators/"*; do
-    if [[ -d "${d}" && "$(basename "${d}")" != "deepseek_v41" ]]; then
-      return 0
-    fi
-  done
-  return 1
+  [[ -f "${REPO_ROOT}/coordinators/native_cuda_dispatch.zig" ]]
 }
 
 case "${TARGET}" in
@@ -207,7 +208,7 @@ case "${TARGET}" in
     fi
     ;;
   *)
-    echo "ERROR: unknown --target '${TARGET}' (expected all|dsv41|lib)" >&2
+    echo "ERROR: unknown --target '${TARGET}' (expected all|dsv41|native|lib)" >&2
     exit 2
     ;;
 esac

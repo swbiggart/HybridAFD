@@ -119,10 +119,21 @@ jobs:
           zig test metal/common/auth.zig
           zig test -lc metal/common/tuning.zig
           zig test -lc -OReleaseFast metal/common/tuning.zig
+          zig test -lc metal/tuning_loader.zig
+          zig test -lc -OReleaseFast metal/tuning_loader.zig
           zig test metal/common/pso_spec.zig
           zig test -OReleaseFast metal/common/pso_spec.zig
-          zig test coordinators/deepseek_v41/stats_http.zig
-          zig test -OReleaseFast coordinators/deepseek_v41/stats_http.zig
+          zig test -lc metal/common/hf_direct_loader.zig
+          zig test -lc -OReleaseFast metal/common/hf_direct_loader.zig
+          python3 -m unittest tests.test_hf_direct_loader_parity -v
+          zig test -lc coordinators/common/stats_http.zig
+          zig test -lc -OReleaseFast coordinators/common/stats_http.zig
+          zig test -lc coordinators/common/afd_client.zig
+          zig test -lc -OReleaseFast coordinators/common/afd_client.zig
+          if [[ -f metal/qwen4_hf_loader.zig ]]; then
+            zig test -lc metal/qwen4_hf_loader.zig
+            zig test -lc -OReleaseFast metal/qwen4_hf_loader.zig
+          fi
 
       - name: Zig syntax check on all coordinators & Metal workers
         run: |
@@ -153,18 +164,40 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Compile & run C++17 FP8 wire and tuning table host tests
+      - name: Compile & run C++17 FP8 wire, tuning table, and Linux tcp_probe host tests
         run: |
           set -euo pipefail
           make -C cuda test-fp8-wire
           g++ -O2 -std=c++17 -Iproto -Icuda cuda/test_tuning_table.cpp -o /tmp/test_tuning_table
           /tmp/test_tuning_table
+          gcc -O2 -std=c11 -Wall -Wextra -Werror packages/fabrictune/src/fabrictune/probers/tcp_probe.c -lm -o /tmp/fabrictune_tcp_probe_c11
+          gcc -O2 -std=gnu11 -Wall -Wextra -Werror packages/fabrictune/src/fabrictune/probers/tcp_probe.c -lm -o /tmp/fabrictune_tcp_probe_gnu11
+          /tmp/fabrictune_tcp_probe_c11 --mode server --bind 127.0.0.1 --port 0 --max-clients 1 --sock-buf 212992 > /tmp/ci_tcp_srv.out &
+          SRV_PID=$!
+          for _ in $(seq 1 50); do
+            if grep -q '^READY ' /tmp/ci_tcp_srv.out 2>/dev/null; then break; fi
+            sleep 0.05
+          done
+          TCP_PORT="$(awk '/^READY /{print $2; exit}' /tmp/ci_tcp_srv.out)"
+          test -n "${TCP_PORT}"
+          /tmp/fabrictune_tcp_probe_c11 --mode client --host 127.0.0.1 --port "${TCP_PORT}" --rtt-iters 6 --bulk-rounds 2 --sock-buf 212992 | grep -q '"ok": true'
+          wait "${SRV_PID}"
 
-      - name: Run CLI contract, receipt validator & Python unit test suite
+      - name: Run CLI contract, receipt validator, isolated fabrictune & Python unit test suite
         run: |
           set -euo pipefail
           ./hybridafd --help-json > /dev/null
-          python3 bench/validate_receipts.py benchmarks/receipts
+          set +e
+          python3 bench/validate_receipts.py benchmarks/receipts --include-baselines
+          VR_RC=$?
+          set -e
+          if [[ "${VR_RC}" -ne 0 && "${VR_RC}" -ne 2 ]]; then
+            echo "ERROR: bench/validate_receipts.py failed with hard exit code ${VR_RC}" >&2
+            exit "${VR_RC}"
+          fi
+          REPO_ABS="$(pwd)"
+          (cd /tmp && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPO_ABS}/packages/fabrictune/src" python3 -m unittest discover -s "${REPO_ABS}/packages/fabrictune/tests" -p "test_*.py" -v)
+          python3 -m unittest tests.test_package_isolation -v
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
   preflight-hygiene:
@@ -234,8 +267,14 @@ jobs:
         run: |
           set -euo pipefail
           zig version
+          zig test -lc metal/common/hf_direct_loader.zig
+          zig test -lc -OReleaseFast metal/common/hf_direct_loader.zig
           bash scripts/build_mac.sh --cpu apple_m1
-          for b in .build/bin/hybridafd-mac-worker .build/bin/hybridafd-tune-metal; do
+          mac_bins=(.build/bin/hybridafd-mac-worker .build/bin/hybridafd-tune-metal)
+          if [[ -d coordinators/qwen4 ]]; then
+            mac_bins+=(.build/bin/hybridafd-mac-server)
+          fi
+          for b in "${mac_bins[@]}"; do
             test -x "$b"
             minos="$(otool -l "$b" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
             echo "$b: minos=${minos:-unknown}"

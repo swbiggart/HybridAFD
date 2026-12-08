@@ -30,9 +30,64 @@ from urllib.request import Request, urlopen
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPO = "swbiggart/HybridAFD"
+
+
+def _repo_version() -> str:
+    try:
+        v = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip().lstrip("v")
+        if v:
+            return v
+    except OSError:
+        pass
+    return "0.2.0"
+
+
+USER_AGENT = f"hybridafd-fetch-binaries/{_repo_version()}"
 ERR_INVALID_ARGS_EXIT = 2
 ERR_BINARY_CHECKSUM_EXIT = 17
 ERR_NETWORK_EXIT = 18
+
+# Optional checksum-verified fabrictune native prober binaries bundled per platform target.
+PROBER_BINARIES_BY_TARGET: dict[str, tuple[str, ...]] = {
+    "darwin-arm64": ("fabrictune-tcp-probe", "fabrictune-metal-probe"),
+    "linux-x86_64-sm120": ("fabrictune-tcp-probe", "fabrictune-cuda-probe"),
+    "linux-aarch64-sm121": ("fabrictune-tcp-probe", "fabrictune-cuda-probe"),
+}
+
+
+def expected_prober_binaries(target: str | None = None) -> tuple[str, ...]:
+    """Return the checksummed fabrictune prober binary names expected for `target`."""
+    tgt = target or detect_platform_target()
+    return PROBER_BINARIES_BY_TARGET.get(tgt, ("fabrictune-tcp-probe",))
+
+
+def verify_prober_binary(
+    binary_name: str,
+    *,
+    checksums: dict[str, str],
+    build_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Verify an installed checksummed fabrictune prober binary inside `.build/bin/`."""
+    if binary_name not in ("fabrictune-tcp-probe", "fabrictune-metal-probe", "fabrictune-cuda-probe"):
+        raise ValueError(f"Unknown prober binary: {binary_name!r}")
+    dest = (build_dir or (REPO_ROOT / ".build")).resolve()
+    bin_path = dest / "bin" / binary_name
+    if not bin_path.is_file():
+        return {"ok": False, "binary": binary_name, "reason": "missing", "path": str(bin_path)}
+    expected = checksums.get(binary_name) or checksums.get(f"bin/{binary_name}")
+    if not expected:
+        return {"ok": False, "binary": binary_name, "reason": "missing_checksum", "path": str(bin_path)}
+    actual = sha256_file(bin_path)
+    if not hmac.compare_digest(actual, expected.lower()):
+        return {
+            "ok": False,
+            "binary": binary_name,
+            "reason": "checksum_mismatch",
+            "expected": expected.lower(),
+            "actual": actual,
+            "path": str(bin_path),
+        }
+    return {"ok": True, "binary": binary_name, "sha256": actual, "path": str(bin_path)}
 
 
 class NetworkDownloadError(RuntimeError):
@@ -75,7 +130,7 @@ def parse_sha256sums(text: str) -> dict[str, str]:
 
 
 def _download_bytes(url: str, timeout: float = 60.0) -> bytes:
-    req = Request(url, headers={"User-Agent": "hybridafd-fetch-binaries/0.1.0"})
+    req = Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urlopen(req, timeout=timeout) as resp:
             return resp.read()
@@ -84,7 +139,7 @@ def _download_bytes(url: str, timeout: float = 60.0) -> bytes:
 
 
 def _download_to_file(url: str, dst: Path, timeout: float = 300.0) -> None:
-    req = Request(url, headers={"User-Agent": "hybridafd-fetch-binaries/0.1.0"})
+    req = Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urlopen(req, timeout=timeout) as resp, dst.open("wb") as out:
             shutil.copyfileobj(resp, out, length=1 << 20)
@@ -157,7 +212,7 @@ def _safe_extract_tar(tar_path: Path, build_dir: Path) -> list[str]:
 
 def fetch_binaries(
     *,
-    version: str = "v0.1.0",
+    version: str = "v0.2.0",
     repo: str = DEFAULT_REPO,
     url_base: str = "",
     allow_http: bool = False,
@@ -257,7 +312,7 @@ def fetch_binaries(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Download and SHA-256 verify prebuilt HybridAFD release binaries.")
-    ap.add_argument("--version", default="v0.1.0", help="Release tag (default: v0.1.0).")
+    ap.add_argument("--version", default="v0.2.0", help="Release tag (default: v0.2.0).")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repository slug (default: {DEFAULT_REPO}).")
     ap.add_argument("--url-base", default="", help="Explicit HTTPS base URL hosting tarballs and SHA256SUMS.txt.")
     ap.add_argument("--allow-http", action="store_true", help="Explicitly allow insecure http:// in --url-base (unsafe; default HTTPS-only).")
