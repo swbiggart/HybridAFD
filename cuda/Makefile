@@ -9,15 +9,24 @@ BUILD_DIR ?= ../.build/cuda
 CXXFLAGS := -O3 -std=c++17 -gencode=arch=$(CUDA_COMPUTE_ARCH),code=$(CUDA_ARCH) -I../proto -I.
 LIBS := -lcudart -lcublas -lnccl -lpthread
 
-.PHONY: all lib test-tuning test-fp8-wire clean
+.PHONY: all lib tune tune-bin test-tuning test-fp8-wire clean
 
 all: lib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+../.build/bin:
+	mkdir -p ../.build/bin
+
 lib: $(BUILD_DIR)
 	$(NVCC) $(CXXFLAGS) -Xcompiler -fPIC -shared hybrid_afd_engine.cu -o $(BUILD_DIR)/libdsv41_hybrid_afd.so $(LIBS)
+
+tune-bin: ../.build/bin
+	$(NVCC) $(CXXFLAGS) tune_kernels.cu -o ../.build/bin/hybridafd-tune-cuda -lcudart -lpthread
+
+tune: tune-bin
+	(cd .. && ./.build/bin/hybridafd-tune-cuda $(TUNE_ARGS))
 
 test-tuning: $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I. test_tuning_table.cpp -o $(BUILD_DIR)/test_tuning_table

@@ -20,6 +20,7 @@ pub const Codec = enum(u32) {
     affine4 = 2,
     affine8 = 3,
     fp8b128 = 4, // Block-128 FP8 (2D 128x128 scale blocks)
+    bf16 = 5, // Native unquantized BF16
 
     pub fn slug(self: Codec) []const u8 {
         return switch (self) {
@@ -28,6 +29,7 @@ pub const Codec = enum(u32) {
             .affine4 => "affine4",
             .affine8 => "affine8",
             .fp8b128 => "fp8b128",
+            .bf16 => "bf16",
         };
     }
 };
@@ -61,6 +63,7 @@ pub const ScaleDtype = enum {
     fp8_e4m3,
     bf16_scale_bias,
     f32_block,
+    none,
 };
 
 pub const CodecTraits = struct {
@@ -134,6 +137,16 @@ pub fn traitsFor(codec: Codec) CodecTraits {
             .stage_x_bytes = 1024,
             .down_max_topk = null,
         },
+        .bf16 => .{
+            .bytes_per_weight_x2 = 4,
+            .lane_width = 8,
+            .group_size = 8,
+            .k_step = 256,
+            .scale_addressing = .row_group,
+            .scale_dtype = .none,
+            .stage_x_bytes = 512,
+            .down_max_topk = null,
+        },
     };
 }
 
@@ -141,9 +154,8 @@ pub fn traitsFor(codec: Codec) CodecTraits {
 pub fn supportsCombo(codec: Codec, variant: KernelVariant, op: OpKind, act_mode: ActMode) bool {
     if (op == .down_combine) {
         return switch (codec) {
-            .mxfp4, .nvfp4 => variant == .fused or variant == .ptrs_dec,
+            .mxfp4, .nvfp4, .fp8b128, .bf16 => variant == .fused or variant == .ptrs_dec,
             .affine4, .affine8 => variant == .fused,
-            .fp8b128 => variant == .ptrs_dec,
         };
     }
     return switch (codec) {
@@ -161,9 +173,10 @@ pub fn supportsCombo(codec: Codec, variant: KernelVariant, op: OpKind, act_mode:
             .fused => act_mode == .swiglu,
             .ptrs_dec, .narrow => false,
         },
-        .fp8b128 => switch (variant) {
+        .fp8b128, .bf16 => switch (variant) {
+            .fused => act_mode == .swiglu,
             .ptrs_dec => act_mode == .swiglu or act_mode == .clamped_swiglu,
-            .fused, .narrow => false,
+            .narrow => false,
         },
     };
 }
@@ -284,8 +297,10 @@ pub fn functionConstantsFor(
             }
         },
         .affine4, .affine8 => {},
-        .fp8b128 => {
-            out.fc5_act_mode = @backingInt(act_mode);
+        .fp8b128, .bf16 => {
+            if (variant == .ptrs_dec) {
+                out.fc5_act_mode = @backingInt(act_mode);
+            }
         },
     }
     return out;
@@ -358,6 +373,260 @@ pub fn expandMslIncludes(
     return out.toOwnedSlice(a);
 }
 
+// ============================================================================
+// Shared MoE Metal Kernel ABI Structs & Dispatch Geometry Helpers
+// (Matching `metal/kernels/fp4_common.metal` byte-for-byte; std-only, zero Metal imports)
+// ============================================================================
+
+/// Per-expert GPU pointer table entry matching `struct Fp4ExpertPtrs` in `fp4_common.metal`.
+pub const Fp4ExpertPtrs = extern struct {
+    wg: u64,
+    sg: u64,
+    wu: u64,
+    su: u64,
+    wd: u64,
+    sd: u64,
+    s2_g: f32,
+    s2_u: f32,
+    s2_d: f32,
+    pad: f32 = 0.0,
+};
+
+/// Grouped-by-expert prefill/decode tile descriptor matching `struct GroupedTile` in `fp4_common.metal`.
+pub const GroupedTile = extern struct {
+    expert: u32,
+    offset: u32,
+    count: u32,
+    pad: u32 = 0,
+};
+
+/// Grouped & pointer-table kernel arguments matching `struct GroupedArgs` in `fp4_common.metal`.
+pub const GroupedArgs = extern struct {
+    hidden: u32,
+    inter: u32,
+    e_start: u32,
+    e_count: u32,
+    topk: u32,
+    n_rows: u32,
+    n_tiles: u32,
+    act_mode: u32,
+    scale_g: f32,
+    scale_u: f32,
+    scale_d: f32,
+    act_limit: f32,
+    act_alpha: f32 = 1.702,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+    pad2: u32 = 0,
+};
+
+/// Contiguous fused decode & weighted-combine arguments matching `struct FusedArgs` in `fp4_common.metal`.
+pub const FusedArgs = extern struct {
+    hidden: u32,
+    inter: u32,
+    e_start: u32,
+    e_count: u32,
+    topk: u32,
+    n_rows: u32,
+    scale_g: f32,
+    scale_u: f32,
+    scale_d: f32,
+};
+
+comptime {
+    if (@sizeOf(Fp4ExpertPtrs) != 64) @compileError("Fp4ExpertPtrs ABI size mismatch (expected 64 B)");
+    if (@sizeOf(GroupedTile) != 16) @compileError("GroupedTile ABI size mismatch (expected 16 B)");
+    if (@sizeOf(GroupedArgs) != 64) @compileError("GroupedArgs ABI size mismatch (expected 64 B)");
+    if (@sizeOf(FusedArgs) != 36) @compileError("FusedArgs ABI size mismatch (expected 36 B)");
+}
+
+/// Grid & threadgroup launch geometry for a Metal compute dispatch.
+pub const DecodeLaunch = struct {
+    grid_x: u32,
+    grid_y: u32,
+    tg_threads: u32,
+    tg_mem_bytes: usize = 0,
+};
+
+/// Compute `gate_up_glu` (fused, `ptrs_dec`, or `narrow`) grid, threadgroup, and staging-memory launch geometry.
+pub fn gateUpDecodeLaunch(
+    codec: Codec,
+    sg_per_tg: u32,
+    rps: u32,
+    stage_x: u32,
+    inter: u32,
+    slots: u32,
+) DecodeLaunch {
+    const rows_per_tg = sg_per_tg * rps;
+    return .{
+        .grid_x = (inter + rows_per_tg - 1) / rows_per_tg,
+        .grid_y = slots,
+        .tg_threads = sg_per_tg * 32,
+        .tg_mem_bytes = if (stage_x != 0) traitsFor(codec).stage_x_bytes else 0,
+    };
+}
+
+/// Compute `down_combine` (fused or `ptrs_dec`) grid, threadgroup, and 16-byte-aligned partial-sum memory geometry.
+pub fn downCombineDecodeLaunch(
+    sg_per_tg: u32,
+    rps: u32,
+    hidden: u32,
+    topk: u32,
+    n_rows: u32,
+) DecodeLaunch {
+    const raw_tg: usize = if (sg_per_tg > 1)
+        @as(usize, topk) * (@as(usize, rps) + 1) * @sizeOf(f32)
+    else
+        0;
+    return .{
+        .grid_x = (hidden + rps - 1) / rps,
+        .grid_y = n_rows,
+        .tg_threads = sg_per_tg * 32,
+        .tg_mem_bytes = if (raw_tg > 0) (raw_tg + 15) & ~@as(usize, 15) else 0,
+    };
+}
+
+/// Compute `fp4_weighted_combine` / MoE combine grid geometry (256 threads per TG along `hidden`).
+pub fn weightedCombineLaunch(hidden: u32, n_rows: u32) DecodeLaunch {
+    return .{
+        .grid_x = (hidden + 255) / 256,
+        .grid_y = n_rows,
+        .tg_threads = 256,
+    };
+}
+
+/// Compute grouped/MMA tile-dispatched MoE grid geometry (128 threads = 4 SIMDgroups per TG).
+pub fn groupedLaunch(out_dim: u32, n_tiles: u32, cols_per_tg: u32) DecodeLaunch {
+    return .{
+        .grid_x = (out_dim + cols_per_tg - 1) / cols_per_tg,
+        .grid_y = n_tiles,
+        .tg_threads = 128,
+    };
+}
+
+/// Upper-bound tile count for grouped-by-expert MoE tiling with block height `bm`.
+pub fn groupedTileBudget(num_experts: usize, pairs: usize, bm: usize) usize {
+    return @min(num_experts, pairs) + pairs / bm + 2;
+}
+
+/// Verify weight/scale byte-offset alignment for pointer-table Metal loads (`uint2` weights + codec scale vector).
+pub fn checkExpertPtrAlignment(codec: Codec, weight_off: usize, scale_off: usize) bool {
+    if ((weight_off & 7) != 0) return false;
+    const scale_mask: usize = switch (codec) {
+        .mxfp4, .bf16 => 0,
+        .nvfp4, .affine4, .affine8 => 1,
+        .fp8b128 => 3,
+    };
+    return (scale_off & scale_mask) == 0;
+}
+
+/// Validate every loaded (or fallback default) `gate_up_glu` and `down_combine` tuning bucket
+/// against `RecipeLayout.validate()`. Duck-typed on `tuning` to keep `pso_spec.zig` libc-free.
+pub fn validateTuningBuckets(
+    codec: Codec,
+    gu_variant: KernelVariant,
+    dc_variant: KernelVariant,
+    act_mode: ActMode,
+    has_gate: bool,
+    hidden: u32,
+    inter: u32,
+    topk: u32,
+    tuning: anytype,
+) ValidationError!void {
+    const gu_bkts = if (tuning.gu_len > 0)
+        tuning.gu_buckets[0..tuning.gu_len]
+    else
+        &.{tuning.bucketForOrDefault(false, 1)};
+    for (gu_bkts) |bkt| {
+        try (RecipeLayout{
+            .codec = codec,
+            .variant = gu_variant,
+            .op = .gate_up_glu,
+            .act_mode = act_mode,
+            .has_gate = has_gate,
+            .hidden = hidden,
+            .inter = inter,
+            .topk = topk,
+            .sg_per_tg = bkt.sg_per_tg,
+            .rps = bkt.rps,
+            .k_unroll = bkt.k_unroll,
+            .stage_x = bkt.stage_x,
+        }).validate();
+    }
+    const dc_bkts = if (tuning.dc_len > 0)
+        tuning.dc_buckets[0..tuning.dc_len]
+    else
+        &.{tuning.bucketForOrDefault(true, 1)};
+    for (dc_bkts) |bkt| {
+        try (RecipeLayout{
+            .codec = codec,
+            .variant = dc_variant,
+            .op = .down_combine,
+            .act_mode = act_mode,
+            .has_gate = has_gate,
+            .hidden = hidden,
+            .inter = inter,
+            .topk = topk,
+            .sg_per_tg = bkt.sg_per_tg,
+            .rps = bkt.rps,
+            .k_unroll = bkt.k_unroll,
+            .stage_x = bkt.stage_x,
+        }).validate();
+    }
+}
+
+/// Build grouped-by-expert `GroupedTile` descriptors and compacted slot permutation from precomputed per-expert `counts`.
+pub fn buildGroupedTilesFromCounts(
+    ids: []const u32,
+    counts: []const u32,
+    offsets: []u32,
+    cursor: []u32,
+    tiles: [*]GroupedTile,
+    slots: [*]u32,
+    bm: u32,
+) u32 {
+    const num_e = counts.len;
+    var cur: u32 = 0;
+    var n_tiles: u32 = 0;
+    for (0..num_e) |e| {
+        offsets[e] = cur;
+        const c = counts[e];
+        var off_e: u32 = 0;
+        while (off_e < c) : (off_e += bm) {
+            const take = @min(bm, c - off_e);
+            tiles[n_tiles] = .{ .expert = @intCast(e), .offset = cur + off_e, .count = take };
+            n_tiles += 1;
+        }
+        cur += c;
+    }
+    @memcpy(cursor[0..num_e], offsets[0..num_e]);
+    for (ids, 0..) |eid, s| {
+        if (eid < num_e) {
+            const pos = cursor[eid];
+            slots[pos] = @intCast(s);
+            cursor[eid] = pos + 1;
+        }
+    }
+    return n_tiles;
+}
+
+/// Count expert assignments in `ids` and build grouped-by-expert tiles + slot permutation in one pass.
+pub fn buildGroupedTiles(
+    ids: []const u32,
+    counts: []u32,
+    offsets: []u32,
+    cursor: []u32,
+    tiles: [*]GroupedTile,
+    slots: [*]u32,
+    bm: u32,
+) u32 {
+    @memset(counts, 0);
+    for (ids) |eid| {
+        if (eid < counts.len) counts[eid] += 1;
+    }
+    return buildGroupedTilesFromCounts(ids, counts, offsets, cursor, tiles, slots, bm);
+}
+
 test "RecipeLayout.validate accepts production K-tail shapes and rejects hazards" {
     // DeepSeek-V4.1 K-tail (inter=2304 is not multiple of 1024, must PASS!)
     const dsv41_dc: RecipeLayout = .{
@@ -409,14 +678,14 @@ test "RecipeLayout.validate accepts production K-tail shapes and rejects hazards
     bad_sx.stage_x = 1;
     try std.testing.expectError(error.StageXForbidden, bad_sx.validate());
 
-    // Pre-landed fp8b128 ptrs_dec support row validates cleanly (group=128, lane=16, block2d)
+    // Qwen4-35B-A3B fp8b128 & bf16 fused + ptrs_dec recipes validate cleanly
     const fp8_ok: RecipeLayout = .{
         .codec = .fp8b128,
-        .variant = .ptrs_dec,
+        .variant = .fused,
         .op = .gate_up_glu,
         .act_mode = .swiglu,
-        .hidden = 4096,
-        .inter = 1536,
+        .hidden = 2048,
+        .inter = 512,
         .topk = 8,
         .sg_per_tg = 4,
         .rps = 2,
@@ -424,6 +693,21 @@ test "RecipeLayout.validate accepts production K-tail shapes and rejects hazards
     try fp8_ok.validate();
     try std.testing.expectEqual(ScaleAddressing.block2d, traitsFor(.fp8b128).scale_addressing);
     try std.testing.expectEqual(ScaleDtype.f32_block, traitsFor(.fp8b128).scale_dtype);
+
+    const bf16_ok: RecipeLayout = .{
+        .codec = .bf16,
+        .variant = .fused,
+        .op = .down_combine,
+        .act_mode = .swiglu,
+        .hidden = 2048,
+        .inter = 512,
+        .topk = 8,
+        .sg_per_tg = 4,
+        .rps = 4,
+    };
+    try bf16_ok.validate();
+    try std.testing.expectEqual(ScaleDtype.none, traitsFor(.bf16).scale_dtype);
+    try std.testing.expectEqual(@as(u32, 256), traitsFor(.bf16).k_step);
 }
 
 test "functionConstantsFor separates MXFP4 FC6 act_limit from NVFP4 FC6 gate_softcap" {
@@ -454,4 +738,52 @@ test "expandMslIncludes resolves nested includes up to depth 4 and rejects depth
         .{ .name = "b.metal", .content = "#include \"a.metal\"" },
     };
     try std.testing.expectError(error.IncludeDepthExceeded, expandMslIncludes(a, "#include \"a.metal\"", &cyclic));
+}
+
+test "MoE dispatch launch geometry, pointer alignment, and grouped tile builder" {
+    const gu = gateUpDecodeLaunch(.nvfp4, 4, 2, 1, 2688, 22);
+    try std.testing.expectEqual(@as(u32, 336), gu.grid_x);
+    try std.testing.expectEqual(@as(u32, 22), gu.grid_y);
+    try std.testing.expectEqual(@as(u32, 128), gu.tg_threads);
+    try std.testing.expectEqual(@as(usize, 2048), gu.tg_mem_bytes);
+
+    const dc = downCombineDecodeLaunch(4, 4, 1024, 22, 3);
+    try std.testing.expectEqual(@as(u32, 256), dc.grid_x);
+    try std.testing.expectEqual(@as(u32, 3), dc.grid_y);
+    try std.testing.expectEqual(@as(u32, 128), dc.tg_threads);
+    // 22 * (4 + 1) * 4 = 440 -> aligned up to 16 B = 448
+    try std.testing.expectEqual(@as(usize, 448), dc.tg_mem_bytes);
+
+    const dc_single = downCombineDecodeLaunch(1, 4, 1024, 22, 1);
+    try std.testing.expectEqual(@as(usize, 0), dc_single.tg_mem_bytes);
+
+    const comb = weightedCombineLaunch(1024, 4);
+    try std.testing.expectEqual(@as(u32, 4), comb.grid_x);
+    try std.testing.expectEqual(@as(u32, 4), comb.grid_y);
+    try std.testing.expectEqual(@as(u32, 256), comb.tg_threads);
+
+    try std.testing.expect(checkExpertPtrAlignment(.nvfp4, 16, 2));
+    try std.testing.expect(!checkExpertPtrAlignment(.nvfp4, 4, 2));
+    try std.testing.expect(!checkExpertPtrAlignment(.nvfp4, 8, 1));
+    try std.testing.expect(checkExpertPtrAlignment(.fp8b128, 8, 4));
+    try std.testing.expect(!checkExpertPtrAlignment(.fp8b128, 8, 2));
+
+    // Grouped tile builder compacts slots per expert into BM-sized chunks
+    const ids = [_]u32{ 2, 0, 2, 2, 1 };
+    var counts: [4]u32 = undefined;
+    var offsets: [4]u32 = undefined;
+    var cursor: [4]u32 = undefined;
+    var tiles: [8]GroupedTile = undefined;
+    var slots: [5]u32 = undefined;
+    const nt = buildGroupedTiles(&ids, &counts, &offsets, &cursor, &tiles, &slots, 2);
+    try std.testing.expectEqual(@as(u32, 4), nt);
+    try std.testing.expectEqual(@as(u32, 0), tiles[0].expert);
+    try std.testing.expectEqual(@as(u32, 1), tiles[0].count);
+    try std.testing.expectEqual(@as(u32, 1), tiles[1].expert);
+    try std.testing.expectEqual(@as(u32, 1), tiles[1].count);
+    try std.testing.expectEqual(@as(u32, 2), tiles[2].expert);
+    try std.testing.expectEqual(@as(u32, 2), tiles[2].count);
+    try std.testing.expectEqual(@as(u32, 2), tiles[3].expert);
+    try std.testing.expectEqual(@as(u32, 1), tiles[3].count);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 4, 0, 2, 3 }, &slots);
 }

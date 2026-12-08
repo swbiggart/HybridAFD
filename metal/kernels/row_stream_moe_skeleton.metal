@@ -6,6 +6,18 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Compile-time codec trait macros (overridden by codec headers before including this skeleton;
+// zero new [[function_constant]] indices so PSO constants 0..5 stay strictly unchanged).
+#ifndef RS_CODEC_HAS_SCALE
+#define RS_CODEC_HAS_SCALE true
+#endif
+#ifndef RS_CODEC_GU_FUSED_MLP
+#define RS_CODEC_GU_FUSED_MLP false
+#endif
+#ifndef RS_CODEC_SWIZZLE_TG_X
+#define RS_CODEC_SWIZZLE_TG_X false
+#endif
+
 constant constexpr uint RS_MAX_RPS = 8u;
 constant constexpr uint RS_MAX_TOPK_STATIC = 10u;
 
@@ -18,16 +30,24 @@ inline size_t rs_scale_row_index(size_t row) {
   return (ScaleAddr == RS_SCALE_ADDR_BLOCK2D) ? (row >> 7) : row;
 }
 
-// Pre-landed Block-128 FP8 (2D 128x128 scale blocks) codec trait contract.
-struct Fp8B128CodecTraits {
-  static constant constexpr uint BYTES_PER_WEIGHT_X2 = 2u;
-  static constant constexpr uint LANE_WIDTH = 16u;
-  static constant constexpr uint GROUP_SIZE = 128u;
-  static constant constexpr uint K_STEP = 512u;
-  static constant constexpr uint SCALE_ADDR = RS_SCALE_ADDR_BLOCK2D;
-  static constant constexpr uint SCALE_DTYPE_ID = 3u; // f32_block
-  static constant constexpr bool SUPPORTS_PTRS_DEC = true;
-};
+template <uint ScaleAddr>
+inline size_t rs_scale_expert_row(uint expert, uint dim, uint row) {
+  return (ScaleAddr == RS_SCALE_ADDR_BLOCK2D)
+      ? (size_t(expert) * size_t((dim + 127u) >> 7) + size_t(row >> 7))
+      : (size_t(expert) * size_t(dim) + size_t(row));
+}
+
+template <uint ScaleAddr>
+inline size_t rs_scale_j_offset(uint j, uint KG, uint offg) {
+  return (ScaleAddr == RS_SCALE_ADDR_BLOCK2D) ? size_t(offg) : (size_t(j) * KG + offg);
+}
+
+template <typename Codec>
+inline size_t rs_scale_j_from_j4(size_t j4, uint j, uint KG, uint offg) {
+  if (Codec::SCALE_ADDR == RS_SCALE_ADDR_BLOCK2D) return size_t(offg);
+  if (Codec::W_SHIFT == Codec::S_SHIFT) return j4;
+  return size_t(j) * KG + offg;
+}
 
 // ============================================================================
 // 1. Contiguous Fused Gate + Up + SwiGLU Row-Streaming Decode Skeleton
@@ -67,15 +87,54 @@ inline void rs_fused_gu_k_step(
   if (!row_valid) return;
   const uint off4 = k0 >> Codec::W_SHIFT;
   const uint offg = k0 >> Codec::S_SHIFT;
-  #pragma unroll
-  for (uint j = 0; j < RS_MAX_RPS; ++j) {
-    if (j < CFG_RPS) {
-      const size_t j4 = size_t(j) * K4 + off4;
-      const size_t jg = size_t(j) * KG + offg;
-      const typename Codec::BiasT bgv = Codec::HAS_BIAS ? bg0[jg] : typename Codec::BiasT(0.0f);
-      const typename Codec::BiasT buv = Codec::HAS_BIAS ? bu0[jg] : typename Codec::BiasT(0.0f);
-      acc_g[j] = Codec::dot_fma(xv, wg0[j4], sg0[jg], bgv, acc_g[j]);
-      acc_u[j] = Codec::dot_fma(xv, wu0[j4], su0[jg], buv, acc_u[j]);
+  if (RS_CODEC_GU_FUSED_MLP) {
+    uint4 wgv[RS_MAX_RPS];
+    uint4 wuv[RS_MAX_RPS];
+    typename Codec::ScaleT sgv[RS_MAX_RPS];
+    typename Codec::ScaleT suv[RS_MAX_RPS];
+    typename Codec::BiasT bgv[RS_MAX_RPS];
+    typename Codec::BiasT buv[RS_MAX_RPS];
+    #pragma unroll
+    for (uint j = 0; j < RS_MAX_RPS; ++j) {
+      if (j < CFG_RPS) {
+        const size_t j4 = size_t(j) * K4 + off4;
+        const size_t jg = rs_scale_j_offset<Codec::SCALE_ADDR>(j, KG, offg);
+        wgv[j] = wg0[j4];
+        wuv[j] = wu0[j4];
+        if (RS_CODEC_HAS_SCALE) {
+          sgv[j] = sg0[jg];
+          suv[j] = su0[jg];
+        }
+        if (Codec::HAS_BIAS) {
+          bgv[j] = bg0[jg];
+          buv[j] = bu0[jg];
+        }
+      }
+    }
+    #pragma unroll
+    for (uint j = 0; j < RS_MAX_RPS; ++j) {
+      if (j < CFG_RPS) {
+        const typename Codec::ScaleT s0 = RS_CODEC_HAS_SCALE ? sgv[j] : typename Codec::ScaleT(0);
+        const typename Codec::ScaleT s1 = RS_CODEC_HAS_SCALE ? suv[j] : typename Codec::ScaleT(0);
+        const typename Codec::BiasT b0 = Codec::HAS_BIAS ? bgv[j] : typename Codec::BiasT(0.0f);
+        const typename Codec::BiasT b1 = Codec::HAS_BIAS ? buv[j] : typename Codec::BiasT(0.0f);
+        acc_g[j] = Codec::dot_fma(xv, wgv[j], s0, b0, acc_g[j]);
+        acc_u[j] = Codec::dot_fma(xv, wuv[j], s1, b1, acc_u[j]);
+      }
+    }
+  } else {
+    #pragma unroll
+    for (uint j = 0; j < RS_MAX_RPS; ++j) {
+      if (j < CFG_RPS) {
+        const size_t j4 = size_t(j) * K4 + off4;
+        const size_t jg = rs_scale_j_offset<Codec::SCALE_ADDR>(j, KG, offg);
+        const typename Codec::ScaleT sgv = RS_CODEC_HAS_SCALE ? sg0[jg] : typename Codec::ScaleT(0);
+        const typename Codec::ScaleT suv = RS_CODEC_HAS_SCALE ? su0[jg] : typename Codec::ScaleT(0);
+        const typename Codec::BiasT bgv = Codec::HAS_BIAS ? bg0[jg] : typename Codec::BiasT(0.0f);
+        const typename Codec::BiasT buv = Codec::HAS_BIAS ? bu0[jg] : typename Codec::BiasT(0.0f);
+        acc_g[j] = Codec::dot_fma(xv, wg0[j4], sgv, bgv, acc_g[j]);
+        acc_u[j] = Codec::dot_fma(xv, wu0[j4], suv, buv, acc_u[j]);
+      }
     }
   }
 }
@@ -109,7 +168,10 @@ inline void rs_fused_gate_up(
   const uint raw = IDS[slot];
   if (raw < e_start || raw >= e_start + e_count) return;
   const uint expert = raw - e_start;
-  const uint row0 = (tg.x * CFG_SG_PER_TG + sg) * CFG_RPS;
+  const uint rows_per_tg = CFG_SG_PER_TG * CFG_RPS;
+  const uint n_gx = (inter + rows_per_tg - 1u) / rows_per_tg;
+  const uint eff_tg_x = RS_CODEC_SWIZZLE_TG_X ? ((tg.x + slot * 17u) % n_gx) : tg.x;
+  const uint row0 = (eff_tg_x * CFG_SG_PER_TG + sg) * CFG_RPS;
   const bool row_valid = (row0 < inter);
   if (CFG_STAGE_X == 0u && !row_valid) return;
   device bfloat* out = ACT + size_t(slot) * inter + row0;
@@ -120,12 +182,12 @@ inline void rs_fused_gate_up(
   const device bfloat* x_base = X + size_t(slot / topk) * K;
   const device bfloat* xr = x_base + lane * Codec::LANE_WIDTH;
   const size_t base_r = size_t(expert) * inter + row0;
-  const size_t scale_base_r = rs_scale_row_index<Codec::SCALE_ADDR>(base_r);
+  const size_t scale_base_r = rs_scale_expert_row<Codec::SCALE_ADDR>(expert, inter, row0);
   const device uint4* wg0 = WG + base_r * K4 + lane;
-  const device typename Codec::ScaleT* sg0 = SG + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
+  const device typename Codec::ScaleT* sg0 = RS_CODEC_HAS_SCALE ? (SG + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
   const device typename Codec::BiasT* bg0 = Codec::HAS_BIAS ? (BG + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
   const device uint4* wu0 = WU + base_r * K4 + lane;
-  const device typename Codec::ScaleT* su0 = SU + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
+  const device typename Codec::ScaleT* su0 = RS_CODEC_HAS_SCALE ? (SU + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
   const device typename Codec::BiasT* bu0 = Codec::HAS_BIAS ? (BU + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
 
   float acc_g[RS_MAX_RPS];
@@ -160,11 +222,13 @@ inline void rs_fused_gate_up(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS) {
         const size_t j4 = size_t(j) * K4 + off4;
-        const size_t jg = size_t(j) * KG + offg;
+        const size_t jg = rs_scale_j_offset<Codec::SCALE_ADDR>(j, KG, offg);
+        const typename Codec::ScaleT sgv = RS_CODEC_HAS_SCALE ? sg0[jg] : typename Codec::ScaleT(0);
+        const typename Codec::ScaleT suv = RS_CODEC_HAS_SCALE ? su0[jg] : typename Codec::ScaleT(0);
         const typename Codec::BiasT bgv = Codec::HAS_BIAS ? bg0[jg] : typename Codec::BiasT(0.0f);
         const typename Codec::BiasT buv = Codec::HAS_BIAS ? bu0[jg] : typename Codec::BiasT(0.0f);
-        acc_g[j] = Codec::dot_fma(xv, wg0[j4], sg0[jg], bgv, acc_g[j]);
-        acc_u[j] = Codec::dot_fma(xv, wu0[j4], su0[jg], buv, acc_u[j]);
+        acc_g[j] = Codec::dot_fma(xv, wg0[j4], sgv, bgv, acc_g[j]);
+        acc_u[j] = Codec::dot_fma(xv, wu0[j4], suv, buv, acc_u[j]);
       }
     }
   }
@@ -213,17 +277,18 @@ inline void rs_fused_dc_k_step_mlp(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS) {
         const size_t j4 = size_t(j) * K4 + off4;
-        const size_t jg = size_t(j) * KG + offg;
+        const size_t jg = rs_scale_j_offset<Codec::SCALE_ADDR>(j, KG, offg);
         wv[j] = wd0[j4];
-        sv[j] = sd0[jg];
+        if (RS_CODEC_HAS_SCALE) sv[j] = sd0[jg];
         if (Codec::HAS_BIAS) bv[j] = bd0[jg];
       }
     }
     #pragma unroll
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS) {
+        const typename Codec::ScaleT sval = RS_CODEC_HAS_SCALE ? sv[j] : typename Codec::ScaleT(0);
         const typename Codec::BiasT bval = Codec::HAS_BIAS ? bv[j] : typename Codec::BiasT(0.0f);
-        edot[j] = Codec::dot_fma(av, wv[j], sv[j], bval, edot[j]);
+        edot[j] = Codec::dot_fma(av, wv[j], sval, bval, edot[j]);
       }
     }
   } else {
@@ -231,9 +296,10 @@ inline void rs_fused_dc_k_step_mlp(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS) {
         const size_t j4 = size_t(j) * K4 + off4;
-        const size_t jg = size_t(j) * KG + offg;
+        const size_t jg = rs_scale_j_offset<Codec::SCALE_ADDR>(j, KG, offg);
+        const typename Codec::ScaleT sval = RS_CODEC_HAS_SCALE ? sd0[jg] : typename Codec::ScaleT(0);
         const typename Codec::BiasT bval = Codec::HAS_BIAS ? bd0[jg] : typename Codec::BiasT(0.0f);
-        edot[j] = Codec::dot_fma(av, wd0[j4], sd0[jg], bval, edot[j]);
+        edot[j] = Codec::dot_fma(av, wd0[j4], sval, bval, edot[j]);
       }
     }
   }
@@ -274,7 +340,9 @@ inline void rs_fused_down_combine_dynamic(
     uint sg,
     uint lane,
     uint3 tg) {
-  const uint col0 = tg.x * CFG_RPS;
+  const uint n_gx = (hidden + CFG_RPS - 1u) / CFG_RPS;
+  const uint eff_tg_x = RS_CODEC_SWIZZLE_TG_X ? ((tg.x + tg.y * 17u) % n_gx) : tg.x;
+  const uint col0 = eff_tg_x * CFG_RPS;
   if (col0 >= hidden) return;
   const uint r = tg.y;
   const uint row_base = r * topk;
@@ -297,9 +365,9 @@ inline void rs_fused_down_combine_dynamic(
       const uint expert = raw - e_start;
       const device bfloat* ar = ACT + size_t(slot) * K + lane * Codec::LANE_WIDTH;
       const size_t base_r = size_t(expert) * hidden + col0;
-      const size_t scale_base_r = rs_scale_row_index<Codec::SCALE_ADDR>(base_r);
+      const size_t scale_base_r = rs_scale_expert_row<Codec::SCALE_ADDR>(expert, hidden, col0);
       const device uint4* wd0 = WD + base_r * K4 + lane;
-      const device typename Codec::ScaleT* sd0 = SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
+      const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE ? (SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
       float edot[RS_MAX_RPS];
       #pragma unroll
       for (uint j = 0; j < RS_MAX_RPS; ++j) {
@@ -349,9 +417,9 @@ inline void rs_fused_down_combine_dynamic(
     const uint expert = raw - e_start;
     const device bfloat* ar = ACT + size_t(slot) * K + lane * Codec::LANE_WIDTH;
     const size_t base_r = size_t(expert) * hidden + col0;
-    const size_t scale_base_r = rs_scale_row_index<Codec::SCALE_ADDR>(base_r);
+    const size_t scale_base_r = rs_scale_expert_row<Codec::SCALE_ADDR>(expert, hidden, col0);
     const device uint4* wd0 = WD + base_r * K4 + lane;
-    const device typename Codec::ScaleT* sd0 = SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
+    const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE ? (SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
     float edot[RS_MAX_RPS];
     #pragma unroll
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
@@ -410,7 +478,9 @@ inline void rs_fused_down_combine_static(
     uint sg,
     uint lane,
     uint3 tg) {
-  const uint col0 = tg.x * CFG_RPS;
+  const uint n_gx = (hidden + CFG_RPS - 1u) / CFG_RPS;
+  const uint eff_tg_x = RS_CODEC_SWIZZLE_TG_X ? ((tg.x + tg.y * 17u) % n_gx) : tg.x;
+  const uint col0 = eff_tg_x * CFG_RPS;
   if (col0 >= hidden) return;
   const uint r = tg.y;
   const uint row_base = r * topk;
@@ -447,9 +517,9 @@ inline void rs_fused_down_combine_static(
       const uint expert = IDS[slot] - e_start;
       const device bfloat* ar = ACT + size_t(slot) * K + lane * Codec::LANE_WIDTH;
       const size_t base_r = size_t(expert) * hidden + col0;
-      const size_t scale_base_r = rs_scale_row_index<Codec::SCALE_ADDR>(base_r);
+      const size_t scale_base_r = rs_scale_expert_row<Codec::SCALE_ADDR>(expert, hidden, col0);
       const device uint4* wd0 = WD + base_r * K4 + lane;
-      const device typename Codec::ScaleT* sd0 = SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
+      const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE ? (SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
       const device typename Codec::BiasT* bd0 = BD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
       float edot[RS_MAX_RPS];
       #pragma unroll
@@ -490,9 +560,9 @@ inline void rs_fused_down_combine_static(
     const uint expert = IDS[slot] - e_start;
     const device bfloat* ar = ACT + size_t(slot) * K + lane * Codec::LANE_WIDTH;
     const size_t base_r = size_t(expert) * hidden + col0;
-    const size_t scale_base_r = rs_scale_row_index<Codec::SCALE_ADDR>(base_r);
+    const size_t scale_base_r = rs_scale_expert_row<Codec::SCALE_ADDR>(expert, hidden, col0);
     const device uint4* wd0 = WD + base_r * K4 + lane;
-    const device typename Codec::ScaleT* sd0 = SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
+    const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE ? (SD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
     const device typename Codec::BiasT* bd0 = BD + scale_base_r * KG + (lane >> Codec::LANE_S_SHIFT);
     float edot[RS_MAX_RPS];
     #pragma unroll
@@ -576,6 +646,8 @@ inline void rs_ptrs_gu_k_step(
   }
   if (!row_valid || (k0 + lane * Codec::LANE_WIDTH) >= K) return;
   const uint off4 = k0 >> Codec::W_SHIFT;
+  const uint KG = (Codec::W_SHIFT == Codec::S_SHIFT) ? K4 : (K >> Codec::S_SHIFT);
+  const uint offg = (Codec::W_SHIFT == Codec::S_SHIFT) ? off4 : (k0 >> Codec::S_SHIFT);
   if (CFG_RPS >= Codec::GU_PTRS_MLP_MIN_RPS) {
     uint4 wuv[RS_MAX_RPS];
     typename Codec::ScaleT suv[RS_MAX_RPS];
@@ -583,14 +655,16 @@ inline void rs_ptrs_gu_k_step(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS && (row0 + j) < inter) {
         const size_t j4 = size_t(j) * K4 + off4;
+        const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
         wuv[j] = load_u4_al8(wu0 + j4 * 2u);
-        suv[j] = su0[j4];
+        if (RS_CODEC_HAS_SCALE) suv[j] = su0[jg];
       }
     }
     #pragma unroll
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS && (row0 + j) < inter) {
-        acc_u[j] = Codec::dot_fma(xv, wuv[j], suv[j], typename Codec::BiasT(0.0f), acc_u[j]);
+        const typename Codec::ScaleT sv = RS_CODEC_HAS_SCALE ? suv[j] : typename Codec::ScaleT(0);
+        acc_u[j] = Codec::dot_fma(xv, wuv[j], sv, typename Codec::BiasT(0.0f), acc_u[j]);
       }
     }
     if (has_gate) {
@@ -600,14 +674,16 @@ inline void rs_ptrs_gu_k_step(
       for (uint j = 0; j < RS_MAX_RPS; ++j) {
         if (j < CFG_RPS && (row0 + j) < inter) {
           const size_t j4 = size_t(j) * K4 + off4;
+          const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
           wgv[j] = load_u4_al8(wg0 + j4 * 2u);
-          sgv[j] = sg0[j4];
+          if (RS_CODEC_HAS_SCALE) sgv[j] = sg0[jg];
         }
       }
       #pragma unroll
       for (uint j = 0; j < RS_MAX_RPS; ++j) {
         if (j < CFG_RPS && (row0 + j) < inter) {
-          acc_g[j] = Codec::dot_fma(xv, wgv[j], sgv[j], typename Codec::BiasT(0.0f), acc_g[j]);
+          const typename Codec::ScaleT sv = RS_CODEC_HAS_SCALE ? sgv[j] : typename Codec::ScaleT(0);
+          acc_g[j] = Codec::dot_fma(xv, wgv[j], sv, typename Codec::BiasT(0.0f), acc_g[j]);
         }
       }
     }
@@ -616,10 +692,13 @@ inline void rs_ptrs_gu_k_step(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS && (row0 + j) < inter) {
         const size_t j4 = size_t(j) * K4 + off4;
+        const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
         if (has_gate) {
-          acc_g[j] = Codec::dot_fma(xv, load_u4_al8(wg0 + j4 * 2u), sg0[j4], typename Codec::BiasT(0.0f), acc_g[j]);
+          const typename Codec::ScaleT sgv = RS_CODEC_HAS_SCALE ? sg0[jg] : typename Codec::ScaleT(0);
+          acc_g[j] = Codec::dot_fma(xv, load_u4_al8(wg0 + j4 * 2u), sgv, typename Codec::BiasT(0.0f), acc_g[j]);
         }
-        acc_u[j] = Codec::dot_fma(xv, load_u4_al8(wu0 + j4 * 2u), su0[j4], typename Codec::BiasT(0.0f), acc_u[j]);
+        const typename Codec::ScaleT suv = RS_CODEC_HAS_SCALE ? su0[jg] : typename Codec::ScaleT(0);
+        acc_u[j] = Codec::dot_fma(xv, load_u4_al8(wu0 + j4 * 2u), suv, typename Codec::BiasT(0.0f), acc_u[j]);
       }
     }
   }
@@ -654,14 +733,15 @@ inline void rs_ptrs_gate_up_dec(
 
   const uint K = a.hidden;
   const uint K4 = K >> Codec::W_SHIFT;
+  const uint KG = K >> Codec::S_SHIFT;
   const device bfloat* x_base = X + size_t(slot / a.topk) * K;
   const device bfloat* xr = x_base + lane * Codec::LANE_WIDTH;
   const uint r_safe = min(row0, a.inter - 1u);
   const size_t sr_safe = rs_scale_row_index<Codec::SCALE_ADDR>(size_t(r_safe));
   const device uint2* wg0 = has_gate ? ((const device uint2*)ep.wg + (size_t(r_safe) * K4 + lane) * 2u) : nullptr;
-  const device typename Codec::ScaleT* sg0 = has_gate ? ((const device typename Codec::ScaleT*)ep.sg + sr_safe * K4 + lane) : nullptr;
+  const device typename Codec::ScaleT* sg0 = (has_gate && RS_CODEC_HAS_SCALE) ? ((const device typename Codec::ScaleT*)ep.sg + sr_safe * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
   const device uint2* wu0 = (const device uint2*)ep.wu + (size_t(r_safe) * K4 + lane) * 2u;
-  const device typename Codec::ScaleT* su0 = (const device typename Codec::ScaleT*)ep.su + sr_safe * K4 + lane;
+  const device typename Codec::ScaleT* su0 = RS_CODEC_HAS_SCALE ? ((const device typename Codec::ScaleT*)ep.su + sr_safe * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
 
   float acc_g[RS_MAX_RPS];
   float acc_u[RS_MAX_RPS];
@@ -719,6 +799,7 @@ template <typename Codec>
 inline void rs_ptrs_dc_k_step(
     uint k0,
     uint K4,
+    uint KG,
     uint col0,
     uint hidden,
     const device bfloat* ar,
@@ -728,6 +809,7 @@ inline void rs_ptrs_dc_k_step(
   typename Codec::ActVec av;
   Codec::load_act_dev(ar + k0, av);
   const uint off4 = k0 >> Codec::W_SHIFT;
+  const uint offg = (Codec::W_SHIFT == Codec::S_SHIFT) ? off4 : (k0 >> Codec::S_SHIFT);
   if (CFG_RPS >= Codec::DC_PTRS_MLP_MIN_RPS) {
     uint4 wv[RS_MAX_RPS];
     typename Codec::ScaleT sv[RS_MAX_RPS];
@@ -735,14 +817,16 @@ inline void rs_ptrs_dc_k_step(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS && (col0 + j) < hidden) {
         const size_t j4 = size_t(j) * K4 + off4;
+        const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
         wv[j] = load_u4_al8(wd0 + j4 * 2u);
-        sv[j] = sd0[j4];
+        if (RS_CODEC_HAS_SCALE) sv[j] = sd0[jg];
       }
     }
     #pragma unroll
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS && (col0 + j) < hidden) {
-        edot[j] = Codec::dot_fma(av, wv[j], sv[j], typename Codec::BiasT(0.0f), edot[j]);
+        const typename Codec::ScaleT sval = RS_CODEC_HAS_SCALE ? sv[j] : typename Codec::ScaleT(0);
+        edot[j] = Codec::dot_fma(av, wv[j], sval, typename Codec::BiasT(0.0f), edot[j]);
       }
     }
   } else {
@@ -750,7 +834,9 @@ inline void rs_ptrs_dc_k_step(
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
       if (j < CFG_RPS && (col0 + j) < hidden) {
         const size_t j4 = size_t(j) * K4 + off4;
-        edot[j] = Codec::dot_fma(av, load_u4_al8(wd0 + j4 * 2u), sd0[j4], typename Codec::BiasT(0.0f), edot[j]);
+        const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
+        const typename Codec::ScaleT sval = RS_CODEC_HAS_SCALE ? sd0[jg] : typename Codec::ScaleT(0);
+        edot[j] = Codec::dot_fma(av, load_u4_al8(wd0 + j4 * 2u), sval, typename Codec::BiasT(0.0f), edot[j]);
       }
     }
   }
@@ -776,6 +862,7 @@ inline void rs_ptrs_down_combine_dec(
 
   const uint K = a.inter;
   const uint K4 = K >> Codec::W_SHIFT;
+  const uint KG = K >> Codec::S_SHIFT;
   const size_t sc_col0 = rs_scale_row_index<Codec::SCALE_ADDR>(size_t(col0));
 
   if (CFG_SG_PER_TG == 1u) {
@@ -791,7 +878,7 @@ inline void rs_ptrs_down_combine_dec(
       const Fp4ExpertPtrs ep = EXPS[raw - a.e_start];
       const device bfloat* ar = ACT + size_t(slot) * K + lane * Codec::LANE_WIDTH;
       const device uint2* wd0 = (const device uint2*)ep.wd + (size_t(col0) * K4 + lane) * 2u;
-      const device typename Codec::ScaleT* sd0 = (const device typename Codec::ScaleT*)ep.sd + sc_col0 * K4 + lane;
+      const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE ? ((const device typename Codec::ScaleT*)ep.sd + sc_col0 * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
       float edot[RS_MAX_RPS];
       #pragma unroll
       for (uint j = 0; j < RS_MAX_RPS; ++j) {
@@ -800,15 +887,15 @@ inline void rs_ptrs_down_combine_dec(
       uint k0 = 0;
       if (CFG_K_UNROLL >= 2u) {
         for (; k0 + 2u * Codec::K_STEP <= K; k0 += 2u * Codec::K_STEP) {
-          rs_ptrs_dc_k_step<Codec>(k0, K4, col0, a.hidden, ar, wd0, sd0, edot);
-          rs_ptrs_dc_k_step<Codec>(k0 + Codec::K_STEP, K4, col0, a.hidden, ar, wd0, sd0, edot);
+          rs_ptrs_dc_k_step<Codec>(k0, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
+          rs_ptrs_dc_k_step<Codec>(k0 + Codec::K_STEP, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
         }
       }
       for (; k0 + Codec::K_STEP <= K; k0 += Codec::K_STEP) {
-        rs_ptrs_dc_k_step<Codec>(k0, K4, col0, a.hidden, ar, wd0, sd0, edot);
+        rs_ptrs_dc_k_step<Codec>(k0, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
       }
       if (k0 < K && (k0 + lane * Codec::LANE_WIDTH) < K) {
-        rs_ptrs_dc_k_step<Codec>(k0, K4, col0, a.hidden, ar, wd0, sd0, edot);
+        rs_ptrs_dc_k_step<Codec>(k0, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
       }
       const float wt = WTS[slot];
       #pragma unroll
@@ -853,7 +940,7 @@ inline void rs_ptrs_down_combine_dec(
     const Fp4ExpertPtrs ep = EXPS[raw - a.e_start];
     const device bfloat* ar = ACT + size_t(slot) * K + lane * Codec::LANE_WIDTH;
     const device uint2* wd0 = (const device uint2*)ep.wd + (size_t(col0) * K4 + lane) * 2u;
-    const device typename Codec::ScaleT* sd0 = (const device typename Codec::ScaleT*)ep.sd + sc_col0 * K4 + lane;
+    const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE ? ((const device typename Codec::ScaleT*)ep.sd + sc_col0 * KG + (lane >> Codec::LANE_S_SHIFT)) : nullptr;
     float edot[RS_MAX_RPS];
     #pragma unroll
     for (uint j = 0; j < RS_MAX_RPS; ++j) {
@@ -862,15 +949,15 @@ inline void rs_ptrs_down_combine_dec(
     uint k0 = 0;
     if (CFG_K_UNROLL >= 2u) {
       for (; k0 + 2u * Codec::K_STEP <= K; k0 += 2u * Codec::K_STEP) {
-        rs_ptrs_dc_k_step<Codec>(k0, K4, col0, a.hidden, ar, wd0, sd0, edot);
-        rs_ptrs_dc_k_step<Codec>(k0 + Codec::K_STEP, K4, col0, a.hidden, ar, wd0, sd0, edot);
+        rs_ptrs_dc_k_step<Codec>(k0, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
+        rs_ptrs_dc_k_step<Codec>(k0 + Codec::K_STEP, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
       }
     }
     for (; k0 + Codec::K_STEP <= K; k0 += Codec::K_STEP) {
-      rs_ptrs_dc_k_step<Codec>(k0, K4, col0, a.hidden, ar, wd0, sd0, edot);
+      rs_ptrs_dc_k_step<Codec>(k0, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
     }
     if (k0 < K && (k0 + lane * Codec::LANE_WIDTH) < K) {
-      rs_ptrs_dc_k_step<Codec>(k0, K4, col0, a.hidden, ar, wd0, sd0, edot);
+      rs_ptrs_dc_k_step<Codec>(k0, K4, KG, col0, a.hidden, ar, wd0, sd0, edot);
     }
     #pragma unroll
     for (uint j = 0; j < RS_MAX_RPS; ++j) {

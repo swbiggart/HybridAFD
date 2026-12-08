@@ -46,7 +46,22 @@ enum class QuantKind {
   Affine8,
   Mxfp4,
   Nvfp4,
+  Fp8,
+  Bf16,
 };
+
+static inline bool is_fp4_or_fp8_or_bf16(QuantKind q) {
+  return q == QuantKind::Mxfp4 || q == QuantKind::Nvfp4 || q == QuantKind::Fp8 || q == QuantKind::Bf16;
+}
+
+static inline size_t stage_x_bytes_for(QuantKind q) {
+  switch (q) {
+    case QuantKind::Affine8:
+    case QuantKind::Fp8:  return 128u * 8u;
+    case QuantKind::Bf16: return 64u * 8u;
+    default:              return 256u * 8u;
+  }
+}
 
 struct FusedArgs {
   uint32_t hidden;
@@ -449,7 +464,9 @@ static QuantKind parse_quant(const std::string& q) {
   if (q == "affine8" || q == "affine8_g64") return QuantKind::Affine8;
   if (q == "mxfp4" || q == "mxfp4_g32") return QuantKind::Mxfp4;
   if (q == "nvfp4" || q == "nvfp4_g16") return QuantKind::Nvfp4;
-  std::cerr << "Unknown --quant: " << q << " (expected affine4|affine8|mxfp4|nvfp4)\n";
+  if (q == "fp8" || q == "fp8b128" || q == "fp8_b128") return QuantKind::Fp8;
+  if (q == "bf16") return QuantKind::Bf16;
+  std::cerr << "Unknown --quant: " << q << " (expected affine4|affine8|mxfp4|nvfp4|fp8|bf16)\n";
   std::exit(2);
 }
 
@@ -459,6 +476,8 @@ static std::string quant_short_name(QuantKind q) {
     case QuantKind::Affine8: return "affine8";
     case QuantKind::Mxfp4:   return "mxfp4";
     case QuantKind::Nvfp4:   return "nvfp4";
+    case QuantKind::Fp8:     return "fp8";
+    case QuantKind::Bf16:    return "bf16";
   }
   return "affine4";
 }
@@ -469,6 +488,8 @@ static std::string quant_schema_tag(QuantKind q) {
     case QuantKind::Affine8: return "affine8_g64";
     case QuantKind::Mxfp4:   return "mxfp4_g32";
     case QuantKind::Nvfp4:   return "nvfp4_g16";
+    case QuantKind::Fp8:     return "fp8_b128";
+    case QuantKind::Bf16:    return "bf16";
   }
   return "affine4_g64";
 }
@@ -487,6 +508,8 @@ static std::string default_shape_for_quant(QuantKind q) {
     case QuantKind::Affine8: return "qwen35_122b";
     case QuantKind::Mxfp4:   return "dsv41";
     case QuantKind::Nvfp4:   return "minimax_m3";
+    case QuantKind::Fp8:     return "qwen4_35b";
+    case QuantKind::Bf16:    return "qwen4_35b";
   }
   return "moe_d4096_i1024_g64";
 }
@@ -498,6 +521,8 @@ static Tier1Config default_cfg_for(QuantKind q, const std::string& op) {
     case QuantKind::Affine8: return {8, 4, 1, 0};
     case QuantKind::Mxfp4:   return {4, 4, 1, 0};
     case QuantKind::Nvfp4:   return {4, 4, 1, 0};
+    case QuantKind::Fp8:     return {4, 4, 1, 0};
+    case QuantKind::Bf16:    return {4, 4, 1, 0};
   }
   return {4, 4, 1, 0};
 }
@@ -512,17 +537,27 @@ static std::string kernel_fn_name(QuantKind q, const std::string& op) {
       return (op == "gate_up_glu") ? "mxfp4_gate_up_glu" : "mxfp4_down_combine";
     case QuantKind::Nvfp4:
       return (op == "gate_up_glu") ? "nvfp4_gate_up_glu" : "nvfp4_down_combine";
+    case QuantKind::Fp8:
+      return (op == "gate_up_glu") ? "fp8_gate_up_glu" : "fp8_down_combine";
+    case QuantKind::Bf16:
+      return (op == "gate_up_glu") ? "bf16_gate_up_glu" : "bf16_down_combine";
   }
   return "q35_q4_gate_up_glu";
 }
 
 static std::string kernel_fn_name_for_shape(QuantKind q, const ShapeSpec& sp, const std::string& op) {
-  if ((q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4) && sp.use_ptrs) {
+  if (is_fp4_or_fp8_or_bf16(q) && sp.use_ptrs) {
     if (q == QuantKind::Nvfp4) {
       if (op == "gate_up_glu") {
         return (sp.no_gate && sp.hidden <= 2048u) ? "nvfp4_up_relu2_narrow_dec" : "nvfp4_gate_up_glu_ptrs_dec";
       }
       return "nvfp4_down_combine_ptrs_dec";
+    }
+    if (q == QuantKind::Fp8) {
+      return (op == "gate_up_glu") ? "fp8_gate_up_glu_ptrs_dec" : "fp8_down_combine_ptrs_dec";
+    }
+    if (q == QuantKind::Bf16) {
+      return (op == "gate_up_glu") ? "bf16_gate_up_glu_ptrs_dec" : "bf16_down_combine_ptrs_dec";
     }
     return (op == "gate_up_glu") ? "mxfp4_gate_up_glu_ptrs_dec" : "mxfp4_down_combine_ptrs_dec";
   }
@@ -533,6 +568,12 @@ static std::string baseline_ptrs_fn_name(QuantKind q, const std::string& op) {
   if (q == QuantKind::Mxfp4) {
     return (op == "gate_up_glu") ? "mxfp4_gate_up_glu_ptrs_dec" : "mxfp4_down_combine_ptrs_dec";
   }
+  if (q == QuantKind::Fp8) {
+    return (op == "gate_up_glu") ? "fp8_gate_up_glu_ptrs_dec" : "fp8_down_combine_ptrs_dec";
+  }
+  if (q == QuantKind::Bf16) {
+    return (op == "gate_up_glu") ? "bf16_gate_up_glu_ptrs_dec" : "bf16_down_combine_ptrs_dec";
+  }
   return (op == "gate_up_glu") ? "nvfp4_gate_up_glu_ptrs_dec" : "nvfp4_down_combine_ptrs_dec";
 }
 
@@ -542,8 +583,356 @@ static std::string mem_copy_fn_name(QuantKind q) {
     case QuantKind::Affine8: return "afd_affine_mem_copy";
     case QuantKind::Mxfp4:   return "afd_mxfp4_mem_copy";
     case QuantKind::Nvfp4:   return "afd_mxfp4_mem_copy";
+    case QuantKind::Fp8:     return "afd_mxfp4_mem_copy";
+    case QuantKind::Bf16:    return "afd_mxfp4_mem_copy";
   }
   return "afd_affine_mem_copy";
+}
+
+static std::string act_mode_slug(uint32_t act_mode) {
+  switch (act_mode) {
+    case 0u: return "swiglu";
+    case 1u: return "clamped";
+    case 2u: return "oai";
+    case 3u: return "relu2";
+    case 4u: return "softcap";
+    default: return "swiglu";
+  }
+}
+
+static uint32_t parse_act_mode_token(const std::string& tok) {
+  if (tok == "0" || tok == "swiglu" || tok == "silu") return 0u;
+  if (tok == "1" || tok == "clamped" || tok == "clamped_swiglu") return 1u;
+  if (tok == "2" || tok == "oai" || tok == "swiglu_oai") return 2u;
+  if (tok == "3" || tok == "relu2" || tok == "relu_squared") return 3u;
+  if (tok == "4" || tok == "softcap" || tok == "softcapped_swiglu") return 4u;
+  std::cerr << "Invalid act_mode: " << tok << " (expected 0..4 or swiglu|clamped|oai|relu2|softcap)\n";
+  std::exit(2);
+}
+
+static std::string variant_slug_for(QuantKind q, const ShapeSpec& sp) {
+  if (q == QuantKind::Nvfp4 && sp.no_gate && sp.hidden <= 2048u) return "narrow";
+  if (sp.use_ptrs) return "ptrs_dec";
+  return "fused";
+}
+
+static std::string canonical_geometry_slug(QuantKind q, const ShapeSpec& sp) {
+  std::ostringstream os;
+  os << "geo_h" << sp.hidden
+     << "_i" << sp.inter
+     << "_tk" << sp.topk
+     << "_e" << sp.num_experts
+     << "_" << variant_slug_for(q, sp)
+     << "_" << act_mode_slug(sp.act_mode);
+  return os.str();
+}
+
+static bool validate_recipe_layout(QuantKind q, const ShapeSpec& sp, std::string& err) {
+  if (sp.hidden == 0u || sp.inter == 0u || sp.topk == 0u || sp.num_experts == 0u) {
+    err = "InvalidDimensions: hidden, inter, topk, and num_experts must be > 0";
+    return false;
+  }
+  uint32_t lane_width = 32u;
+  uint32_t group_size = 32u;
+  uint32_t down_max_topk = 0u;
+  switch (q) {
+    case QuantKind::Mxfp4:   lane_width = 32u; group_size = 32u; break;
+    case QuantKind::Nvfp4:   lane_width = 32u; group_size = 16u; break;
+    case QuantKind::Affine4: lane_width = 32u; group_size = 64u; down_max_topk = 10u; break;
+    case QuantKind::Affine8: lane_width = 16u; group_size = 64u; down_max_topk = 10u; break;
+    case QuantKind::Fp8:     lane_width = 16u; group_size = 128u; break;
+    case QuantKind::Bf16:    lane_width = 8u;  group_size = 8u; break;
+  }
+  if ((sp.hidden % lane_width) != 0u || (sp.inter % lane_width) != 0u) {
+    err = "LaneAlignmentViolation: hidden and inter must be divisible by lane_width=" + std::to_string(lane_width);
+    return false;
+  }
+  if ((sp.hidden % group_size) != 0u || (sp.inter % group_size) != 0u) {
+    err = "GroupAlignmentViolation: hidden and inter must be divisible by group_size=" + std::to_string(group_size);
+    return false;
+  }
+  if (down_max_topk > 0u && sp.topk > down_max_topk) {
+    err = "AffineTopkOverflow: topk=" + std::to_string(sp.topk) + " exceeds down_max_topk=" + std::to_string(down_max_topk);
+    return false;
+  }
+  const std::string var = variant_slug_for(q, sp);
+  if (var == "narrow") {
+    if (q != QuantKind::Nvfp4 || sp.act_mode != 3u || !sp.no_gate || sp.hidden > 2048u) {
+      err = "NarrowGateViolation: narrow variant requires nvfp4, relu2 (act_mode=3), no_gate=true, hidden<=2048";
+      return false;
+    }
+  }
+  if (sp.no_gate && !(q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4)) {
+    err = "UnsupportedCombination: no_gate is only supported for mxfp4 and nvfp4";
+    return false;
+  }
+  if ((q == QuantKind::Affine4 || q == QuantKind::Affine8) && (sp.use_ptrs || sp.act_mode != 0u)) {
+    err = "UnsupportedCombination: affine4/affine8 require fused variant and swiglu act_mode=0";
+    return false;
+  }
+  if ((q == QuantKind::Fp8 || q == QuantKind::Bf16) && sp.act_mode > 1u) {
+    err = "UnsupportedCombination: fp8/bf16 support only swiglu/clamped act_mode";
+    return false;
+  }
+  if ((q == QuantKind::Fp8 || q == QuantKind::Bf16) && !sp.use_ptrs && sp.act_mode != 0u) {
+    err = "UnsupportedCombination: fused fp8/bf16 requires swiglu act_mode=0";
+    return false;
+  }
+  return true;
+}
+
+static uint64_t bytes_per_expert_for_shape(QuantKind q, const ShapeSpec& sp) {
+  const uint64_t H = sp.hidden;
+  const uint64_t I = sp.inter;
+  uint64_t b_wg = 0, b_sg = 0, b_wd = 0, b_sd = 0;
+  if (q == QuantKind::Affine4) {
+    b_wg = I * (H / 32ULL) * 16ULL;
+    b_sg = I * (H / 64ULL) * 2ULL;
+    b_wd = H * (I / 32ULL) * 16ULL;
+    b_sd = H * (I / 64ULL) * 2ULL;
+    return 2ULL * (b_wg + 2ULL * b_sg) + (b_wd + 2ULL * b_sd);
+  }
+  if (q == QuantKind::Affine8) {
+    b_wg = I * (H / 16ULL) * 16ULL;
+    b_sg = I * (H / 64ULL) * 2ULL;
+    b_wd = H * (I / 16ULL) * 16ULL;
+    b_sd = H * (I / 64ULL) * 2ULL;
+    return 2ULL * (b_wg + 2ULL * b_sg) + (b_wd + 2ULL * b_sd);
+  }
+  if (q == QuantKind::Mxfp4) {
+    b_wg = I * (H / 32ULL) * 16ULL;
+    b_sg = I * (H / 32ULL);
+    b_wd = H * (I / 32ULL) * 16ULL;
+    b_sd = H * (I / 32ULL);
+    uint64_t gu_mult = sp.no_gate ? 1ULL : 2ULL;
+    return gu_mult * (b_wg + b_sg) + (b_wd + b_sd) + (sp.use_ptrs ? 64ULL : 0ULL);
+  }
+  if (q == QuantKind::Nvfp4) {
+    b_wg = I * (H / 32ULL) * 16ULL;
+    b_sg = I * (H / 16ULL);
+    b_wd = H * (I / 32ULL) * 16ULL;
+    b_sd = H * (I / 16ULL);
+    uint64_t gu_mult = sp.no_gate ? 1ULL : 2ULL;
+    return gu_mult * (b_wg + b_sg) + (b_wd + b_sd) + (sp.use_ptrs ? 64ULL : 0ULL);
+  }
+  if (q == QuantKind::Fp8) {
+    b_wg = I * H;
+    b_sg = ((I + 127ULL) / 128ULL) * ((H + 127ULL) / 128ULL) * 4ULL;
+    b_wd = H * I;
+    b_sd = ((H + 127ULL) / 128ULL) * ((I + 127ULL) / 128ULL) * 4ULL;
+    return 2ULL * (b_wg + b_sg) + (b_wd + b_sd);
+  }
+  // BF16
+  b_wg = I * H * 2ULL;
+  b_wd = H * I * 2ULL;
+  return 2ULL * b_wg + b_wd;
+}
+
+static uint32_t compute_capped_e_pool(
+    QuantKind q,
+    const ShapeSpec& sp,
+    uint32_t max_batch,
+    uint64_t footprint_cap_bytes) {
+  const uint64_t H = sp.hidden;
+  const uint64_t I = sp.inter;
+  const uint64_t max_slots = uint64_t(std::max<uint32_t>(max_batch, 4u)) * uint64_t(sp.topk);
+  const uint64_t fixed_overhead =
+      uint64_t(std::max<uint32_t>(max_batch, 4u)) * H * 6ULL
+      + max_slots * I * 4ULL
+      + max_slots * 40ULL
+      + 4ULL * 1024ULL * 1024ULL;
+  const uint64_t budget = (footprint_cap_bytes > fixed_overhead)
+      ? (footprint_cap_bytes - fixed_overhead)
+      : (16ULL * 1024ULL * 1024ULL);
+  const uint64_t bpe = std::max<uint64_t>(1ULL, bytes_per_expert_for_shape(q, sp));
+  const uint32_t fit = static_cast<uint32_t>(budget / bpe);
+  const uint32_t e_pool = std::min<uint32_t>(sp.num_experts, fit);
+  return e_pool;
+}
+
+static bool try_parse_geo_slug(QuantKind q, const std::string& name, ShapeSpec& out) {
+  // Format: geo_h{H}_i{I}_tk{topk}_e{E}_{variant}_{act}
+  if (name.rfind("geo_h", 0) != 0) return false;
+  size_t p_i = name.find("_i", 5);
+  size_t p_tk = (p_i != std::string::npos) ? name.find("_tk", p_i + 2) : std::string::npos;
+  size_t p_e = (p_tk != std::string::npos) ? name.find("_e", p_tk + 3) : std::string::npos;
+  size_t p_v = (p_e != std::string::npos) ? name.find('_', p_e + 2) : std::string::npos;
+  if (p_i == std::string::npos || p_tk == std::string::npos || p_e == std::string::npos || p_v == std::string::npos) {
+    return false;
+  }
+  try {
+    uint32_t H = static_cast<uint32_t>(std::stoul(name.substr(5, p_i - 5)));
+    uint32_t I = static_cast<uint32_t>(std::stoul(name.substr(p_i + 2, p_tk - (p_i + 2))));
+    uint32_t tk = static_cast<uint32_t>(std::stoul(name.substr(p_tk + 3, p_e - (p_tk + 3))));
+    uint32_t E = static_cast<uint32_t>(std::stoul(name.substr(p_e + 2, p_v - (p_e + 2))));
+    std::string rest = name.substr(p_v + 1);
+    bool use_ptrs = false;
+    bool no_gate = false;
+    std::string act_tok;
+    if (rest.rfind("ptrs_dec_", 0) == 0) {
+      use_ptrs = true;
+      act_tok = rest.substr(9);
+    } else if (rest.rfind("narrow_", 0) == 0) {
+      use_ptrs = true;
+      no_gate = true;
+      act_tok = rest.substr(7);
+    } else if (rest.rfind("fused_", 0) == 0) {
+      use_ptrs = false;
+      act_tok = rest.substr(6);
+    } else {
+      return false;
+    }
+    uint32_t act_mode = parse_act_mode_token(act_tok);
+    if (act_mode == 3u && (q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4)) {
+      no_gate = true;
+    }
+    float act_limit = (act_mode == 1u) ? 10.0f : (act_mode == 2u ? 7.0f : (act_mode == 4u ? 4.0f : 0.0f));
+    float act_alpha = (act_mode == 4u) ? 25.0f : 1.702f;
+    out = {name, H, I, tk, E, 8u, use_ptrs, no_gate, act_mode, act_limit, act_alpha, 1.0f, "custom/geo"};
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+static ShapeSpec parse_dims_shape(QuantKind q, const std::string& dims_str) {
+  std::vector<std::string> parts;
+  std::stringstream ss(dims_str);
+  std::string item;
+  while (std::getline(ss, item, ':')) parts.push_back(item);
+  if (parts.size() < 4 || parts.size() > 7) {
+    std::cerr << "Invalid --dims spec: " << dims_str
+              << " (expected <H>:<I>:<topk>:<E>[:act_mode[:no_gate[:use_ptrs]]])\n";
+    std::exit(2);
+  }
+  ShapeSpec sp{};
+  sp.hidden = static_cast<uint32_t>(std::stoul(parts[0]));
+  sp.inter = static_cast<uint32_t>(std::stoul(parts[1]));
+  sp.topk = static_cast<uint32_t>(std::stoul(parts[2]));
+  sp.num_experts = static_cast<uint32_t>(std::stoul(parts[3]));
+  sp.k2 = 8u;
+  sp.act_mode = (parts.size() >= 5 && !parts[4].empty()) ? parse_act_mode_token(parts[4]) : 0u;
+  auto parse_bool_tok = [](const std::string& s) -> bool {
+    return s == "1" || s == "true" || s == "True" || s == "yes";
+  };
+  sp.no_gate = (parts.size() >= 6 && !parts[5].empty()) ? parse_bool_tok(parts[5]) : (sp.act_mode == 3u);
+  sp.use_ptrs = (parts.size() >= 7 && !parts[6].empty())
+      ? parse_bool_tok(parts[6])
+      : (sp.no_gate || sp.act_mode >= 2u);
+  sp.act_limit = (sp.act_mode == 1u) ? 10.0f : (sp.act_mode == 2u ? 7.0f : (sp.act_mode == 4u ? 4.0f : 0.0f));
+  sp.act_alpha = (sp.act_mode == 4u) ? 25.0f : 1.702f;
+  sp.routed_scale = 1.0f;
+  sp.model_id = "custom/dims";
+  sp.name = canonical_geometry_slug(q, sp);
+  std::string verr;
+  if (!validate_recipe_layout(q, sp, verr)) {
+    std::cerr << "RecipeLayout validation failed for --dims " << dims_str << ": " << verr << "\n";
+    std::exit(2);
+  }
+  return sp;
+}
+
+static bool extract_json_uint_field(const std::string& txt, const std::string& key, uint32_t& out) {
+  std::string pat = "\"" + key + "\"";
+  size_t pos = txt.find(pat);
+  if (pos == std::string::npos) return false;
+  size_t colon = txt.find(':', pos + pat.size());
+  if (colon == std::string::npos) return false;
+  size_t i = colon + 1;
+  while (i < txt.size() && (txt[i] == ' ' || txt[i] == '\t' || txt[i] == '\n' || txt[i] == '\r')) ++i;
+  size_t s = i;
+  while (i < txt.size() && txt[i] >= '0' && txt[i] <= '9') ++i;
+  if (i == s) return false;
+  out = static_cast<uint32_t>(std::stoul(txt.substr(s, i - s)));
+  return true;
+}
+
+static std::string extract_json_str_field(const std::string& txt, const std::string& key) {
+  std::string pat = "\"" + key + "\"";
+  size_t pos = txt.find(pat);
+  if (pos == std::string::npos) return "";
+  size_t colon = txt.find(':', pos + pat.size());
+  if (colon == std::string::npos) return "";
+  size_t q1 = txt.find('"', colon + 1);
+  if (q1 == std::string::npos) return "";
+  size_t q2 = txt.find('"', q1 + 1);
+  if (q2 == std::string::npos) return "";
+  return txt.substr(q1 + 1, q2 - q1 - 1);
+}
+
+static ShapeSpec parse_config_json_shape(QuantKind q, const std::string& config_path) {
+  std::ifstream ifs(config_path, std::ios::in | std::ios::binary);
+  if (!ifs) {
+    std::cerr << "Failed to open --config file: " << config_path << "\n";
+    std::exit(2);
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  std::string raw = oss.str();
+  // Scope to text_config if present
+  std::string scope = raw;
+  size_t tc_pos = raw.find("\"text_config\"");
+  if (tc_pos != std::string::npos) {
+    size_t b1 = raw.find('{', tc_pos);
+    if (b1 != std::string::npos) {
+      int depth = 0;
+      for (size_t i = b1; i < raw.size(); ++i) {
+        if (raw[i] == '{') ++depth;
+        else if (raw[i] == '}') {
+          --depth;
+          if (depth == 0) { scope = raw.substr(b1, i - b1 + 1); break; }
+        }
+      }
+    }
+  }
+  uint32_t H = 0, I = 0, topk = 0, E = 0;
+  extract_json_uint_field(scope, "moe_latent_size", H);
+  if (H == 0) extract_json_uint_field(scope, "hidden_size", H);
+  extract_json_uint_field(scope, "moe_intermediate_size", I);
+  if (I == 0) extract_json_uint_field(scope, "intermediate_size", I);
+  extract_json_uint_field(scope, "num_experts_per_tok", topk);
+  if (topk == 0) extract_json_uint_field(scope, "top_k", topk);
+  if (topk == 0) topk = 2u;
+  extract_json_uint_field(scope, "n_routed_experts", E);
+  if (E == 0) extract_json_uint_field(scope, "num_routed_experts", E);
+  if (E == 0) extract_json_uint_field(scope, "num_local_experts", E);
+  if (E == 0) extract_json_uint_field(scope, "num_experts", E);
+  if (E == 0) E = 16u;
+
+  std::string act_str = extract_json_str_field(scope, "hidden_act");
+  std::string mtype = extract_json_str_field(scope, "model_type");
+  uint32_t act_mode = 0u;
+  bool no_gate = false;
+  bool use_ptrs = false;
+  if (act_str == "relu2" || act_str == "relu_squared" || mtype.find("nemotron") != std::string::npos) {
+    act_mode = 3u;
+    no_gate = true;
+    use_ptrs = true;
+  } else if (mtype.find("minimax") != std::string::npos) {
+    act_mode = 2u;
+    use_ptrs = (q == QuantKind::Nvfp4);
+  }
+
+  ShapeSpec sp{};
+  sp.hidden = H;
+  sp.inter = I;
+  sp.topk = topk;
+  sp.num_experts = E;
+  sp.k2 = 8u;
+  sp.use_ptrs = use_ptrs;
+  sp.no_gate = no_gate;
+  sp.act_mode = act_mode;
+  sp.act_limit = (act_mode == 1u) ? 10.0f : (act_mode == 2u ? 7.0f : 0.0f);
+  sp.act_alpha = 1.702f;
+  sp.routed_scale = 1.0f;
+  sp.model_id = config_path;
+  sp.name = canonical_geometry_slug(q, sp);
+  std::string verr;
+  if (!validate_recipe_layout(q, sp, verr)) {
+    std::cerr << "RecipeLayout validation failed for --config " << config_path << ": " << verr << "\n";
+    std::exit(2);
+  }
+  return sp;
 }
 
 static ShapeSpec get_shape(QuantKind q, const std::string& name_in) {
@@ -574,9 +963,19 @@ static ShapeSpec get_shape(QuantKind q, const std::string& name_in) {
     return {"mxfp4_ptrs_relu2", 2048u, 1024u, 8u, 32u, 8u, true, true, 3u, 0.0f, 1.702f, 1.0f, "generic/mxfp4-ptrs-relu2"};
   }
   if (name == "dsv41")               return {"dsv41",               5120u, 2304u,  6u, 24u, 8u, false, false, 1u, 10.0f, 1.702f, 1.0f, "deepseek-ai/DeepSeek-V4.1"};
+  if (name == "qwen4_35b")           return {"qwen4_35b",           2048u,  512u,  8u, 64u, 8u, false, false, 0u,  0.0f, 1.702f, 1.0f, (q == QuantKind::Bf16) ? "Qwen/Qwen4-35B-A3B" : "Qwen/Qwen4-35B-A3B-FP8"};
   if (name == "moe_d6144_i2560_g16") return {"moe_d6144_i2560_g16", 6144u, 2560u,  8u, 16u, 8u, false, false, 0u, 0.0f, 1.702f, 1.0f, "generic/moe-6144x2560"};
+  ShapeSpec dyn{};
+  if (try_parse_geo_slug(q, name, dyn)) {
+    std::string verr;
+    if (!validate_recipe_layout(q, dyn, verr)) {
+      std::cerr << "RecipeLayout validation failed for " << name << ": " << verr << "\n";
+      std::exit(2);
+    }
+    return dyn;
+  }
   std::cerr << "Unknown shape: " << name
-            << " (expected moe_d4096_i1024_g64|moe_d3072_i1536_g64|qwen35_122b|minimax_m3|nemotron3_super|moe_d2304_i1152_softcap|mxfp4_ptrs_swiglu|mxfp4_ptrs_clamped|mxfp4_ptrs_oai|mxfp4_ptrs_relu2|dsv41|moe_d6144_i2560_g16)\n";
+            << " (pass a named alias, geo_h{H}_i{I}_tk{topk}_e{E}_{variant}_{act}, --dims, or --config)\n";
   std::exit(2);
 }
 
@@ -902,6 +1301,27 @@ struct TuneWorkspace {
     for (uint32_t b : batches) max_batch = std::max(max_batch, b);
     max_batch = std::max<uint32_t>(max_batch, 4u);
 
+    // Enforce strict <= footprint_cap_bytes (512 MiB default) synthetic expert pool cap.
+    const uint32_t e_pool = compute_capped_e_pool(q, shape, max_batch, footprint_cap_bytes);
+    if (e_pool < shape.num_experts) {
+      shape.num_experts = e_pool;
+    }
+    if (shape.num_experts < shape.topk) {
+      const uint64_t bpe = bytes_per_expert_for_shape(q, shape);
+      const double bpe_mib = static_cast<double>(bpe) / (1024.0 * 1024.0);
+      const double cap_mib = static_cast<double>(footprint_cap_bytes) / (1024.0 * 1024.0);
+      std::cerr << "{\"ok\":false,\"code\":\"ERR_FOOTPRINT_CAP_EXCEEDED\","
+                << "\"shape\":\"" << shape.name << "\","
+                << "\"e_pool\":" << shape.num_experts << ","
+                << "\"topk\":" << shape.topk << ","
+                << "\"bytes_per_expert_mib\":" << std::fixed << std::setprecision(2) << bpe_mib << ","
+                << "\"footprint_cap_mib\":" << cap_mib << ","
+                << "\"message\":\"Capped synthetic expert pool e_pool=" << shape.num_experts
+                << " < topk=" << shape.topk
+                << " under " << cap_mib << " MiB budget; cannot sample distinct experts.\"}\n";
+      return false;
+    }
+
     const size_t E = shape.num_experts;
     const size_t H = shape.hidden;
     const size_t I = shape.inter;
@@ -923,6 +1343,16 @@ struct TuneWorkspace {
       bytes_sg = E * I * (H / 32) * 1;
       bytes_wd = E * H * (I / 32) * 16;
       bytes_sd = E * H * (I / 32) * 1;
+    } else if (q == QuantKind::Fp8) {
+      bytes_wg = E * I * H;
+      bytes_sg = E * ((I + 127) / 128) * ((H + 127) / 128) * 4;
+      bytes_wd = E * H * I;
+      bytes_sd = E * ((H + 127) / 128) * ((I + 127) / 128) * 4;
+    } else if (q == QuantKind::Bf16) {
+      bytes_wg = E * I * H * 2;
+      bytes_sg = 256;
+      bytes_wd = E * H * I * 2;
+      bytes_sd = 256;
     } else {
       bytes_wg = E * I * (H / 32) * 16;
       bytes_sg = E * I * (H / 16) * 1;
@@ -930,7 +1360,7 @@ struct TuneWorkspace {
       bytes_sd = E * H * (I / 16) * 1;
     }
 
-    const bool is_fp4 = (q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4);
+    const bool is_fp4 = is_fp4_or_fp8_or_bf16(q);
     const size_t extra = static_cast<size_t>(align_offset);
     wg = (is_fp4 && sp.no_gate) ? alloc_buf(device, 256) : alloc_buf(device, bytes_wg + extra);
     wu = alloc_buf(device, bytes_wg + extra);
@@ -978,11 +1408,43 @@ struct TuneWorkspace {
         if (i + 1 < n_u32) p[i + 1] = static_cast<uint32_t>(r >> 32);
       }
     };
-    if (!(is_fp4 && sp.no_gate)) {
-      fill_u32(wg, bytes_wg / 4, extra);
+    if (q == QuantKind::Fp8) {
+      auto fill_fp8_w = [&](id<MTLBuffer> buf, size_t n_bytes, size_t byte_off) {
+        uint8_t* raw = reinterpret_cast<uint8_t*>([buf contents]);
+        if (byte_off > 0) std::memset(raw, 0, byte_off);
+        uint8_t* p = raw + byte_off;
+        for (size_t i = 0; i < n_bytes; i += 8) {
+          uint64_t r = splitmix64(rng);
+          for (size_t b = 0; b < 8 && (i + b) < n_bytes; ++b) {
+            uint8_t v = static_cast<uint8_t>((r >> (b * 8)) & 0xFFu);
+            if ((v & 0x7Fu) == 0x7Fu) v ^= 0x01u;
+            p[i + b] = v;
+          }
+        }
+      };
+      if (!sp.no_gate) fill_fp8_w(wg, bytes_wg, extra);
+      fill_fp8_w(wu, bytes_wg, extra);
+      fill_fp8_w(wd, bytes_wd, extra);
+    } else if (q == QuantKind::Bf16) {
+      auto fill_bf16_w = [&](id<MTLBuffer> buf, size_t n_bf16, size_t byte_off) {
+        uint8_t* raw = reinterpret_cast<uint8_t*>([buf contents]);
+        if (byte_off > 0) std::memset(raw, 0, byte_off);
+        uint16_t* p = reinterpret_cast<uint16_t*>(raw + byte_off);
+        for (size_t i = 0; i < n_bf16; ++i) {
+          int32_t v = static_cast<int32_t>(((i * 2654435761u) >> 24) % 199u) - 99;
+          p[i] = float_to_bf16_rne(static_cast<float>(v) * 0.0012f);
+        }
+      };
+      if (!sp.no_gate) fill_bf16_w(wg, bytes_wg / 2, extra);
+      fill_bf16_w(wu, bytes_wg / 2, extra);
+      fill_bf16_w(wd, bytes_wd / 2, extra);
+    } else {
+      if (!(is_fp4 && sp.no_gate)) {
+        fill_u32(wg, bytes_wg / 4, extra);
+      }
+      fill_u32(wu, bytes_wg / 4, extra);
+      fill_u32(wd, bytes_wd / 4, extra);
     }
-    fill_u32(wu, bytes_wg / 4, extra);
-    fill_u32(wd, bytes_wd / 4, extra);
 
     if (q == QuantKind::Affine4 || q == QuantKind::Affine8) {
       auto fill_sb = [&](id<MTLBuffer> sbuf, id<MTLBuffer> bbuf, size_t n_bf16) {
@@ -1019,6 +1481,23 @@ struct TuneWorkspace {
       if (!sp.no_gate) fill_ue8m0(sg, bytes_sg, extra);
       fill_ue8m0(su, bytes_sg, extra);
       fill_ue8m0(sd, bytes_sd, extra);
+    } else if (q == QuantKind::Fp8) {
+      auto fill_f32_s = [&](id<MTLBuffer> sbuf, size_t n_floats, size_t byte_off) {
+        uint8_t* raw = reinterpret_cast<uint8_t*>([sbuf contents]);
+        if (byte_off > 0) std::memset(raw, 0, byte_off);
+        float* sp_f = reinterpret_cast<float*>(raw + byte_off);
+        for (size_t i = 0; i < n_floats; ++i) {
+          uint32_t h = static_cast<uint32_t>((i * 2654435761u) >> 26) & 63u;
+          sp_f[i] = 0.002f + 0.0005f * static_cast<float>(h);
+        }
+      };
+      if (!sp.no_gate) fill_f32_s(sg, bytes_sg / 4, extra);
+      fill_f32_s(su, bytes_sg / 4, extra);
+      fill_f32_s(sd, bytes_sd / 4, extra);
+    } else if (q == QuantKind::Bf16) {
+      std::memset([sg contents], 0, bytes_sg);
+      std::memset([su contents], 0, bytes_sg);
+      std::memset([sd contents], 0, bytes_sd);
     } else {
       // Realistic finite FP8 E4M3FN block-16 scales (0x18..0x37: 0.0625 .. 0.9375, zero NaNs).
       auto fill_e4m3 = [&](id<MTLBuffer> sbuf, size_t n_bytes, size_t byte_off) {
@@ -1086,10 +1565,10 @@ struct TuneWorkspace {
       uint32_t* up = reinterpret_cast<uint32_t*>([uniq_all contents]);
       for (uint32_t e = 0; e < E; ++e) up[e] = e;
     }
-    // Partial-ownership parity routing (e_start = E/4, e_count = E/2).
+    // Partial-ownership parity routing (e_start = E/4, e_count = max(1, E/2)).
     {
-      const uint32_t es = static_cast<uint32_t>(E / 4);
-      const uint32_t ec = static_cast<uint32_t>(E / 2);
+      const uint32_t es = (E >= 4) ? static_cast<uint32_t>(E / 4) : 0u;
+      const uint32_t ec = std::max<uint32_t>(1u, static_cast<uint32_t>(E / 2));
       uint32_t* ip = reinterpret_cast<uint32_t*>([ids_partial contents]);
       for (uint32_t r = 0; r < max_batch; ++r) {
         for (uint32_t k = 0; k < shape.topk; ++k) {
@@ -1101,7 +1580,7 @@ struct TuneWorkspace {
           } else if (r == 2) {
             val = es + (k * 3u) % ec;  // all owned
           } else {
-            val = (k == shape.topk - 1) ? (es + 1u) : 0u;
+            val = (k == shape.topk - 1) ? std::min<uint32_t>(static_cast<uint32_t>(E - 1), es + 1u) : 0u;
           }
           ip[r * shape.topk + k] = val;
         }
@@ -1161,18 +1640,199 @@ struct TuneWorkspace {
       case QuantKind::Affine8: return (P * 17ULL) / 16ULL;  // 1.0625 B/param
       case QuantKind::Mxfp4:   return (P * 17ULL) / 32ULL;  // 0.53125 B/param
       case QuantKind::Nvfp4:   return (P * 9ULL) / 16ULL;   // 0.5625 B/param (E2M1 + E4M3 g16)
+      case QuantKind::Fp8:     return P + ((uint64_t(shape.hidden) + 127ULL) / 128ULL) * ((uint64_t(shape.inter) + 127ULL) / 128ULL) * 4ULL;
+      case QuantKind::Bf16:    return P * 2ULL;             // 2.0 B/param
     }
     return (P * 9ULL) / 16ULL;
   }
 
   uint32_t u4_per_expert() const {
     const uint64_t P = uint64_t(shape.hidden) * uint64_t(shape.inter);
-    if (quant == QuantKind::Affine8) return static_cast<uint32_t>(P / 16ULL);
+    if (quant == QuantKind::Bf16) return static_cast<uint32_t>(P / 8ULL);
+    if (quant == QuantKind::Affine8 || quant == QuantKind::Fp8) return static_cast<uint32_t>(P / 16ULL);
     return static_cast<uint32_t>(P / 32ULL);
   }
 };
 
-struct AuxPipes {};
+static const char* TUNE_AUX_MSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+// Apple Silicon DVFS clock-pinning keep-hot kernel (matches metal/common/keep_hot.zig).
+// Prevents IOGPU/PMGR from downclocking pure memory-bound / low-ALU sweeps on M5 Ultra/Max.
+kernel void tf_afd_keep_hot(
+    device float* out [[buffer(0)]],
+    constant uint& iters [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+  float a = float(tid & 63u) * 0.001f + 1.0f;
+  float b = 1.0001f;
+  float c = 0.9999f;
+  for (uint i = 0; i < iters; ++i) {
+    a = fma(a, b, c);
+    b = fma(b, c, 1e-4f);
+  }
+  if (tid < 1024u) out[tid] = a + b;
+}
+
+// Coalesced, 4x-unrolled multi-expert DRAM bandwidth floor streamer.
+// Dispatched as 2D grid (chunks, n_uniq, 1) x (256, 1, 1) with dynamic chunks so
+// total threadgroups stay near ~4096 across both small and large expert counts.
+kernel void afd_dram_floor_stream(
+    const device uint4* W [[buffer(0)]],
+    const device uint* UNIQ_IDS [[buffer(1)]],
+    device uint* SINK [[buffer(2)]],
+    constant uint& u4_per_expert [[buffer(3)]],
+    constant uint& n_uniq [[buffer(4)]],
+    constant uint& chunks [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint uidx = tg.y;
+  if (uidx >= n_uniq) return;
+  const uint eid = UNIQ_IDS[uidx];
+  const size_t chunk = (size_t(u4_per_expert) + size_t(chunks) - 1u) / size_t(chunks);
+  const size_t base = size_t(eid) * size_t(u4_per_expert) + size_t(tg.x) * chunk;
+  const size_t end = min(size_t(eid + 1u) * size_t(u4_per_expert), base + chunk);
+  uint4 acc0 = uint4(0u), acc1 = uint4(0u), acc2 = uint4(0u), acc3 = uint4(0u);
+  size_t i = base + tid;
+  for (; i + 768u < end; i += 1024u) {
+    acc0 ^= W[i];
+    acc1 ^= W[i + 256u];
+    acc2 ^= W[i + 512u];
+    acc3 ^= W[i + 768u];
+  }
+  for (; i < end; i += 256u) {
+    acc0 ^= W[i];
+  }
+  const uint4 acc = (acc0 ^ acc1) ^ (acc2 ^ acc3);
+  const uint v = acc.x ^ acc.y ^ acc.z ^ acc.w;
+  if (v == 0xdeadbeefu) SINK[0] = v;
+}
+)";
+
+struct AuxPipes {
+  id<MTLDevice> dev = nil;
+  id<MTLComputePipelineState> keep_hot = nil;
+  id<MTLComputePipelineState> dram_floor = nil;
+  id<MTLBuffer> kh_buf = nil;
+  mutable id<MTLEvent> sync_event = nil;
+  mutable uint64_t sync_seq = 0;
+  uint32_t kh_groups = 2048u;
+  double kh_iters_per_ms = 0.0;
+
+  bool init(id<MTLDevice> device, std::string& err_out) {
+    dev = device;
+    NSError* err = nil;
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:TUNE_AUX_MSL]
+                                              options:opts
+                                                error:&err];
+    if (!lib) {
+      err_out = err ? std::string([[err localizedDescription] UTF8String]) : "Aux MSL compile failed";
+      return false;
+    }
+    double ms = 0.0;
+    keep_hot = make_pipeline(device, lib, "tf_afd_keep_hot", nullptr, err_out, ms);
+    dram_floor = make_pipeline(device, lib, "afd_dram_floor_stream", nullptr, err_out, ms);
+    if (!keep_hot || !dram_floor) return false;
+    kh_buf = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    if (!kh_buf) {
+      err_out = "Failed to allocate keep_hot scratch buffer";
+      return false;
+    }
+    sync_event = [device newEvent];
+    sync_seq = 0;
+    kh_iters_per_ms = 0.0;
+    return true;
+  }
+
+  void reset_sync_on_error() const {
+    if (dev) {
+      sync_event = [dev newEvent];
+    }
+    sync_seq = 0;
+  }
+
+  void signal_on_gpu(id<MTLCommandBuffer> cb) const {
+    if (sync_event && cb) {
+      [cb encodeSignalEvent:sync_event value:++sync_seq];
+    }
+  }
+
+  void wait_pending_on_gpu(id<MTLCommandBuffer> cb) const {
+    if (sync_event && cb && sync_seq > 0) {
+      [cb encodeWaitForEvent:sync_event value:sync_seq];
+    }
+  }
+
+  uint32_t iters_for_ms(double target_ms) const {
+    if (target_ms <= 0.0) return 0u;
+    const double rate = (kh_iters_per_ms > 10.0) ? kh_iters_per_ms : 4000.0;
+    const double raw = rate * target_ms;
+    return static_cast<uint32_t>(std::clamp(raw, 256.0, 200000.0));
+  }
+
+  double run_keephot_sync_us(id<MTLCommandQueue> queue, uint32_t iters) const {
+    if (!keep_hot || !kh_buf || iters == 0u) return 0.0;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      wait_pending_on_gpu(cb);
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:keep_hot];
+      [enc setBuffer:kh_buf offset:0 atIndex:0];
+      [enc setBytes:&iters length:sizeof(iters) atIndex:1];
+      [enc dispatchThreadgroups:MTLSizeMake(kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        reset_sync_on_error();
+        return -1.0;
+      }
+      return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+    }
+  }
+
+  void enqueue_keephot_async(id<MTLCommandQueue> queue, double target_ms) const {
+    if (!keep_hot || !kh_buf || target_ms <= 0.0) return;
+    const uint32_t iters = iters_for_ms(target_ms);
+    if (iters == 0u) return;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      wait_pending_on_gpu(cb);
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:keep_hot];
+      [enc setBuffer:kh_buf offset:0 atIndex:0];
+      [enc setBytes:&iters length:sizeof(iters) atIndex:1];
+      [enc dispatchThreadgroups:MTLSizeMake(kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc endEncoding];
+      signal_on_gpu(cb);
+      [cb commit];
+    }
+  }
+
+  void ensure_dvfs_warm_and_calibrated(id<MTLCommandQueue> queue, double min_warmup_ms = 650.0) {
+    if (!keep_hot || !kh_buf) return;
+    if (kh_iters_per_ms > 0.0) return;
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr uint32_t cal_iters = 2000u;
+    while (true) {
+      (void)run_keephot_sync_us(queue, cal_iters);
+      double elapsed_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t0).count();
+      if (elapsed_ms >= min_warmup_ms) break;
+    }
+    std::vector<double> cal_us;
+    for (int i = 0; i < 5; ++i) {
+      double dt = run_keephot_sync_us(queue, cal_iters);
+      if (dt > 1.0) cal_us.push_back(dt);
+    }
+    if (!cal_us.empty()) {
+      std::sort(cal_us.begin(), cal_us.end());
+      double med_us = cal_us[cal_us.size() / 2];
+      kh_iters_per_ms = static_cast<double>(cal_iters) * 1000.0 / std::max(med_us, 10.0);
+    }
+  }
+};
 
 static void fp4_ptrs_use_resources(id<MTLComputeCommandEncoder> enc, const TuneWorkspace& ws) {
   if (!ws.shape.no_gate) {
@@ -1197,11 +1857,11 @@ static id<MTLCommandBuffer> enqueue_gate_up_async(
     const FusedArgs& args,
     const Tier1Config& cfg,
     bool has_tg_arg) {
-  (void)aux;
   id<MTLCommandBuffer> cb = [queue commandBuffer];
+  aux.wait_pending_on_gpu(cb);
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-  if ((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.use_ptrs) {
+  if (is_fp4_or_fp8_or_bf16(ws.quant) && ws.shape.use_ptrs) {
     id<MTLBuffer> ids_buf = ids_override ? ids_override : ws.ids_by_batch.at(B)[rot_idx];
     const uint32_t rows_per_tg = cfg.sg_per_tg * cfg.rps;
     const uint32_t gx = (args.inter + rows_per_tg - 1u) / rows_per_tg;
@@ -1216,7 +1876,7 @@ static id<MTLCommandBuffer> enqueue_gate_up_async(
     [enc setBuffer:ids_buf offset:0 atIndex:2];
     [enc setBuffer:act_out offset:0 atIndex:3];
     [enc setBytes:&gargs length:sizeof(gargs) atIndex:4];
-    size_t tg_bytes = (cfg.stage_x != 0u) ? (256u * 8u) : 16u;
+    size_t tg_bytes = (cfg.stage_x != 0u) ? stage_x_bytes_for(ws.quant) : 16u;
     [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
   } else {
@@ -1227,7 +1887,7 @@ static id<MTLCommandBuffer> enqueue_gate_up_async(
     const uint32_t tg_x = cfg.sg_per_tg * 32u;
 
     [enc setComputePipelineState:pipe];
-    if (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) {
+    if (is_fp4_or_fp8_or_bf16(ws.quant)) {
       [enc setBuffer:ws.x offset:0 atIndex:0];
       [enc setBuffer:ws.wg offset:0 atIndex:1];
       [enc setBuffer:ws.sg offset:0 atIndex:2];
@@ -1249,15 +1909,14 @@ static id<MTLCommandBuffer> enqueue_gate_up_async(
       [enc setBytes:&args length:sizeof(args) atIndex:9];
     }
     if (has_tg_arg) {
-      size_t tg_bytes = (cfg.stage_x != 0u)
-          ? ((ws.quant == QuantKind::Affine8) ? (128u * 8u) : (256u * 8u))
-          : 16u;
+      size_t tg_bytes = (cfg.stage_x != 0u) ? stage_x_bytes_for(ws.quant) : 16u;
       [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
     }
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
   }
 
   [enc endEncoding];
+  aux.signal_on_gpu(cb);
   [cb commit];
   return cb;
 }
@@ -1278,7 +1937,10 @@ static double dispatch_gate_up_once(
     id<MTLCommandBuffer> cb = enqueue_gate_up_async(
         queue, pipe, aux, ws, B, rot_idx, ids_override, act_out, args, cfg, has_tg_arg);
     [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) return -1.0;
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      aux.reset_sync_on_error();
+      return -1.0;
+    }
     return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
   }
 }
@@ -1296,11 +1958,11 @@ static id<MTLCommandBuffer> enqueue_down_combine_async(
     const FusedArgs& args,
     const Tier1Config& cfg,
     bool has_tg_arg) {
-  (void)aux;
   id<MTLCommandBuffer> cb = [queue commandBuffer];
+  aux.wait_pending_on_gpu(cb);
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-  if ((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.use_ptrs) {
+  if (is_fp4_or_fp8_or_bf16(ws.quant) && ws.shape.use_ptrs) {
     id<MTLBuffer> ids_buf = ids_override ? ids_override : ws.ids_by_batch.at(B)[rot_idx];
     const uint32_t gx = (args.hidden + cfg.rps - 1u) / cfg.rps;
     const uint32_t gy = args.n_rows;
@@ -1328,7 +1990,7 @@ static id<MTLCommandBuffer> enqueue_down_combine_async(
     const uint32_t tg_x = cfg.sg_per_tg * 32u;
 
     [enc setComputePipelineState:pipe];
-    if (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) {
+    if (is_fp4_or_fp8_or_bf16(ws.quant)) {
       [enc setBuffer:act_in offset:0 atIndex:0];
       [enc setBuffer:ws.wd offset:0 atIndex:1];
       [enc setBuffer:ws.sd offset:0 atIndex:2];
@@ -1336,7 +1998,7 @@ static id<MTLCommandBuffer> enqueue_down_combine_async(
       [enc setBuffer:ws.wts offset:0 atIndex:4];
       [enc setBuffer:y_out offset:0 atIndex:5];
       [enc setBytes:&args length:sizeof(args) atIndex:6];
-      if (has_tg_arg) {
+      if (has_tg_arg || ws.quant == QuantKind::Fp8 || ws.quant == QuantKind::Bf16) {
         size_t raw_tg = size_t(args.topk) * (cfg.rps + 1u) * sizeof(float);
         size_t tg_bytes = (cfg.sg_per_tg > 1u)
             ? std::max<size_t>(16u, (raw_tg + 15u) & ~size_t(15u))
@@ -1357,6 +2019,7 @@ static id<MTLCommandBuffer> enqueue_down_combine_async(
   }
 
   [enc endEncoding];
+  aux.signal_on_gpu(cb);
   [cb commit];
   return cb;
 }
@@ -1374,18 +2037,18 @@ static double dispatch_gate_up_burst(
     const FusedArgs& args,
     const Tier1Config& cfg,
     bool has_tg_arg) {
-  (void)aux;
   if (n_inner <= 1u) {
     return dispatch_gate_up_once(queue, pipe, aux, ws, B, start_rot % n_rots, nil, act_out, args, cfg, has_tg_arg);
   }
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
+    aux.wait_pending_on_gpu(cb);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     const uint32_t rows_per_tg = cfg.sg_per_tg * cfg.rps;
     const uint32_t gx = (args.inter + rows_per_tg - 1u) / rows_per_tg;
     const uint32_t gy = args.n_rows * args.topk;
     const uint32_t tg_x = cfg.sg_per_tg * 32u;
-    if ((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.use_ptrs) {
+    if (is_fp4_or_fp8_or_bf16(ws.quant) && ws.shape.use_ptrs) {
       const GroupedArgs gargs = make_grouped_args(ws.shape, args.e_start, args.e_count, args.n_rows);
       fp4_ptrs_use_resources(enc, ws);
       [enc setComputePipelineState:pipe];
@@ -1393,7 +2056,7 @@ static double dispatch_gate_up_burst(
       [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
       [enc setBuffer:act_out offset:0 atIndex:3];
       [enc setBytes:&gargs length:sizeof(gargs) atIndex:4];
-      size_t tg_bytes = (cfg.stage_x != 0u) ? (256u * 8u) : 16u;
+      size_t tg_bytes = (cfg.stage_x != 0u) ? stage_x_bytes_for(ws.quant) : 16u;
       [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
       for (uint32_t k = 0; k < n_inner; ++k) {
         id<MTLBuffer> ids_buf = ws.ids_by_batch.at(B)[(start_rot + k) % n_rots];
@@ -1402,7 +2065,7 @@ static double dispatch_gate_up_burst(
       }
     } else {
       [enc setComputePipelineState:pipe];
-      if (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) {
+      if (is_fp4_or_fp8_or_bf16(ws.quant)) {
         [enc setBuffer:ws.x offset:0 atIndex:0];
         [enc setBuffer:ws.wg offset:0 atIndex:1];
         [enc setBuffer:ws.sg offset:0 atIndex:2];
@@ -1422,12 +2085,10 @@ static double dispatch_gate_up_burst(
         [enc setBytes:&args length:sizeof(args) atIndex:9];
       }
       if (has_tg_arg) {
-        size_t tg_bytes = (cfg.stage_x != 0u)
-            ? ((ws.quant == QuantKind::Affine8) ? (128u * 8u) : (256u * 8u))
-            : 16u;
+        size_t tg_bytes = (cfg.stage_x != 0u) ? stage_x_bytes_for(ws.quant) : 16u;
         [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
       }
-      const uint32_t ids_idx = (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) ? 5u : 7u;
+      const uint32_t ids_idx = is_fp4_or_fp8_or_bf16(ws.quant) ? 5u : 7u;
       for (uint32_t k = 0; k < n_inner; ++k) {
         id<MTLBuffer> ids_buf = ws.ids_by_batch.at(B)[(start_rot + k) % n_rots];
         [enc setBuffer:ids_buf offset:0 atIndex:ids_idx];
@@ -1437,7 +2098,10 @@ static double dispatch_gate_up_burst(
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) return -1.0;
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      aux.reset_sync_on_error();
+      return -1.0;
+    }
     return ((cb.GPUEndTime - cb.GPUStartTime) * 1e6) / static_cast<double>(n_inner);
   }
 }
@@ -1459,7 +2123,10 @@ static double dispatch_down_combine_once(
     id<MTLCommandBuffer> cb = enqueue_down_combine_async(
         queue, pipe, aux, ws, B, rot_idx, act_in, ids_override, y_out, args, cfg, has_tg_arg);
     [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) return -1.0;
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      aux.reset_sync_on_error();
+      return -1.0;
+    }
     return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
   }
 }
@@ -1478,17 +2145,17 @@ static double dispatch_down_combine_burst(
     const FusedArgs& args,
     const Tier1Config& cfg,
     bool has_tg_arg) {
-  (void)aux;
   if (n_inner <= 1u) {
     return dispatch_down_combine_once(queue, pipe, aux, ws, B, start_rot % n_rots, act_in, nil, y_out, args, cfg, has_tg_arg);
   }
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
+    aux.wait_pending_on_gpu(cb);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     const uint32_t gx = (args.hidden + cfg.rps - 1u) / cfg.rps;
     const uint32_t gy = args.n_rows;
     const uint32_t tg_x = cfg.sg_per_tg * 32u;
-    if ((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.use_ptrs) {
+    if (is_fp4_or_fp8_or_bf16(ws.quant) && ws.shape.use_ptrs) {
       const GroupedArgs gargs = make_grouped_args(ws.shape, args.e_start, args.e_count, args.n_rows);
       fp4_ptrs_use_resources(enc, ws);
       [enc setComputePipelineState:pipe];
@@ -1509,14 +2176,14 @@ static double dispatch_down_combine_burst(
       }
     } else {
       [enc setComputePipelineState:pipe];
-      if (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) {
+      if (is_fp4_or_fp8_or_bf16(ws.quant)) {
         [enc setBuffer:act_in offset:0 atIndex:0];
         [enc setBuffer:ws.wd offset:0 atIndex:1];
         [enc setBuffer:ws.sd offset:0 atIndex:2];
         [enc setBuffer:ws.wts offset:0 atIndex:4];
         [enc setBuffer:y_out offset:0 atIndex:5];
         [enc setBytes:&args length:sizeof(args) atIndex:6];
-        if (has_tg_arg) {
+        if (has_tg_arg || ws.quant == QuantKind::Fp8 || ws.quant == QuantKind::Bf16) {
           size_t raw_tg = size_t(args.topk) * (cfg.rps + 1u) * sizeof(float);
           size_t tg_bytes = (cfg.sg_per_tg > 1u)
               ? std::max<size_t>(16u, (raw_tg + 15u) & ~size_t(15u))
@@ -1532,7 +2199,7 @@ static double dispatch_down_combine_burst(
         [enc setBuffer:y_out offset:0 atIndex:6];
         [enc setBytes:&args length:sizeof(args) atIndex:7];
       }
-      const uint32_t ids_idx = (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) ? 3u : 4u;
+      const uint32_t ids_idx = is_fp4_or_fp8_or_bf16(ws.quant) ? 3u : 4u;
       for (uint32_t k = 0; k < n_inner; ++k) {
         id<MTLBuffer> ids_buf = ws.ids_by_batch.at(B)[(start_rot + k) % n_rots];
         [enc setBuffer:ids_buf offset:0 atIndex:ids_idx];
@@ -1542,56 +2209,128 @@ static double dispatch_down_combine_burst(
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) return -1.0;
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      aux.reset_sync_on_error();
+      return -1.0;
+    }
     return ((cb.GPUEndTime - cb.GPUStartTime) * 1e6) / static_cast<double>(n_inner);
   }
+}
+
+static uint32_t floor_chunks_for(uint32_t u4_e, uint32_t n_uniq) {
+  const uint32_t max_chunks = std::max<uint32_t>(1u, u4_e / 1024u);
+  const uint32_t cap = std::min<uint32_t>(256u, max_chunks);
+  const uint32_t lo = std::min<uint32_t>(16u, cap);
+  const uint32_t want = (4096u + std::max<uint32_t>(1u, n_uniq) - 1u) / std::max<uint32_t>(1u, n_uniq);
+  return std::clamp<uint32_t>(want, lo, cap);
 }
 
 static double measure_memcpy_gbps(
     id<MTLCommandQueue> queue,
     id<MTLComputePipelineState> mem_pipe,
+    AuxPipes& aux,
     const TuneWorkspace& ws,
     id<MTLBuffer> uniq_buf,
     uint32_t n_uniq,
-    double& floor_us_out) {
-  std::vector<double> times;
-  const int warmup = 3;
-  const int iters = 11;
-  uint64_t bytes = 0;
+    double& floor_us_out,
+    double* floor_cv_pct_out = nullptr,
+    double* cb_ms_out = nullptr) {
+  // Ensure GPU DVFS P-state has been warmed (>= 650 ms) and keep-hot rate calibrated.
+  aux.ensure_dvfs_warm_and_calibrated(queue, 650.0);
 
   const uint32_t u4_e = ws.u4_per_expert();
-  const uint64_t n_mats = ((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.no_gate) ? 2ULL : 3ULL;
-  bytes = uint64_t(n_uniq) * n_mats * uint64_t(u4_e) * 16ULL;
-  for (int it = 0; it < warmup + iters; ++it) {
+  const bool has_wg = !((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.no_gate);
+  const uint64_t n_mats = has_wg ? 3ULL : 2ULL;
+  const uint64_t bytes_one_pass = uint64_t(n_uniq) * n_mats * uint64_t(u4_e) * 16ULL;
+  const bool use_floor_stream = (aux.dram_floor != nil);
+  const uint32_t chunks = use_floor_stream ? floor_chunks_for(u4_e, n_uniq) : 64u;
+  id<MTLComputePipelineState> pipe = use_floor_stream ? aux.dram_floor : mem_pipe;
+
+  auto run_multipass_cb_us = [&](uint32_t n_passes, double kh_ms) -> double {
     @autoreleasepool {
+      // Queue async keep-hot CB right ahead on the same serial queue (zero CPU gap;
+      // cb.GPUEndTime - cb.GPUStartTime measures strictly the DRAM floor CB).
+      if (kh_ms > 0.0) {
+        aux.enqueue_keephot_async(queue, kh_ms);
+      }
       id<MTLCommandBuffer> cb = [queue commandBuffer];
+      aux.wait_pending_on_gpu(cb);
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      [enc setComputePipelineState:mem_pipe];
+      [enc setComputePipelineState:pipe];
       [enc setBuffer:uniq_buf offset:0 atIndex:1];
       [enc setBuffer:ws.sink offset:0 atIndex:2];
       [enc setBytes:&u4_e length:sizeof(u4_e) atIndex:3];
       [enc setBytes:&n_uniq length:sizeof(n_uniq) atIndex:4];
-      if (!((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.no_gate)) {
-        [enc setBuffer:ws.wg offset:0 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      if (use_floor_stream) {
+        [enc setBytes:&chunks length:sizeof(chunks) atIndex:5];
       }
-      [enc setBuffer:ws.wu offset:0 atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      [enc setBuffer:ws.wd offset:0 atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      for (uint32_t p = 0; p < n_passes; ++p) {
+        if (has_wg) {
+          [enc setBuffer:ws.wg offset:0 atIndex:0];
+          [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc setBuffer:ws.wu offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setBuffer:ws.wd offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
       [enc endEncoding];
       [cb commit];
       [cb waitUntilCompleted];
-      if (it >= warmup) {
-        double dt = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
-        if (dt > 0.0) times.push_back(dt);
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        aux.reset_sync_on_error();
+        return -1.0;
       }
+      return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+    }
+  };
+
+  // Calibrate pass count so every single-CB measurement window sustains >= 5.0 ms on GPU,
+  // eliminating 24 MHz sub-ms tick quantization and single-pass boundary bias.
+  // Fail closed when a timed command buffer fails (never fall back silently to 500 us or 1 us).
+  double cal_us = run_multipass_cb_us(1u, 3.0);
+  if (cal_us <= 0.0) {
+    std::cerr << "ERROR: measure_memcpy_gbps calibration CB failed (status != Completed)\n";
+    floor_us_out = 0.0;
+    if (floor_cv_pct_out) *floor_cv_pct_out = 0.0;
+    if (cb_ms_out) *cb_ms_out = 0.0;
+    return -1.0;
+  }
+  const uint32_t n_passes = std::clamp<uint32_t>(
+      static_cast<uint32_t>(std::ceil(5600.0 / std::max(cal_us, 10.0))), 1u, 512u);
+
+  const int warmup_cbs = 2;
+  const int timed_cbs = 11;
+  std::vector<double> cb_times_us;
+  cb_times_us.reserve(timed_cbs);
+  for (int it = 0; it < warmup_cbs + timed_cbs; ++it) {
+    double dt = run_multipass_cb_us(n_passes, 3.5);
+    if (dt <= 0.0) {
+      std::cerr << "ERROR: measure_memcpy_gbps timed CB failed at iter " << it << "\n";
+      floor_us_out = 0.0;
+      if (floor_cv_pct_out) *floor_cv_pct_out = 0.0;
+      if (cb_ms_out) *cb_ms_out = 0.0;
+      return -1.0;
+    }
+    if (it >= warmup_cbs) {
+      cb_times_us.push_back(dt);
     }
   }
 
-  std::sort(times.begin(), times.end());
-  floor_us_out = times.empty() ? 1.0 : times.front();
-  return (static_cast<double>(bytes) / 1e9) / (floor_us_out * 1e-6);
+  SampleStats st = compute_sample_stats(cb_times_us);
+  if (cb_times_us.empty() || st.median_us <= 0.0) {
+    std::cerr << "ERROR: measure_memcpy_gbps collected zero valid timed CB samples\n";
+    floor_us_out = 0.0;
+    if (floor_cv_pct_out) *floor_cv_pct_out = 0.0;
+    if (cb_ms_out) *cb_ms_out = 0.0;
+    return -1.0;
+  }
+  const double med_cb_us = st.median_us;
+  floor_us_out = med_cb_us / static_cast<double>(n_passes);
+  if (floor_cv_pct_out) *floor_cv_pct_out = st.cv_pct;
+  if (cb_ms_out) *cb_ms_out = med_cb_us / 1000.0;
+  const double total_bytes = static_cast<double>(bytes_one_pass) * static_cast<double>(n_passes);
+  return (total_bytes / 1e9) / (med_cb_us * 1e-6);
 }
 
 static Tier1Config default_cfg_for_shape(QuantKind q, const ShapeSpec& sp, const std::string& op) {
@@ -1604,40 +2343,62 @@ static Tier1Config default_cfg_for_shape(QuantKind q, const ShapeSpec& sp, const
 static id<MTLCommandBuffer> enqueue_slc_flush_async(
     id<MTLCommandQueue> queue,
     id<MTLComputePipelineState> mem_pipe,
+    const AuxPipes& aux,
     const TuneWorkspace& ws,
-    bool evict_wd = false) {
+    bool evict_wd = false,
+    double keephot_ms = 0.0) {
   const uint32_t n_uniq = ws.shape.num_experts;
   const uint32_t u4_e = ws.u4_per_expert();
   const bool has_wg = !((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.no_gate);
+  const bool use_floor_stream = (aux.dram_floor != nil);
+  const uint32_t chunks = use_floor_stream ? floor_chunks_for(u4_e, n_uniq) : 64u;
+  id<MTLComputePipelineState> pipe = use_floor_stream ? aux.dram_floor : mem_pipe;
+
   id<MTLCommandBuffer> cb = [queue commandBuffer];
+  aux.wait_pending_on_gpu(cb);
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-  [enc setComputePipelineState:mem_pipe];
+  [enc setComputePipelineState:pipe];
   [enc setBuffer:ws.uniq_all offset:0 atIndex:1];
   [enc setBuffer:ws.sink offset:0 atIndex:2];
   [enc setBytes:&u4_e length:sizeof(u4_e) atIndex:3];
   [enc setBytes:&n_uniq length:sizeof(n_uniq) atIndex:4];
+  if (use_floor_stream) {
+    [enc setBytes:&chunks length:sizeof(chunks) atIndex:5];
+  }
   if (evict_wd) {
     // Flush wd first and stream wg+wu last so wd is genuinely evicted from Apple Silicon SLC
     // before down_combine runs (instead of being prefetched into SLC!).
     [enc setBuffer:ws.wd offset:0 atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     if (has_wg) {
       [enc setBuffer:ws.wg offset:0 atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     [enc setBuffer:ws.wu offset:0 atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   } else {
     if (has_wg) {
       [enc setBuffer:ws.wg offset:0 atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     [enc setBuffer:ws.wu offset:0 atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc setBuffer:ws.wd offset:0 atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+  // Optional unmeasured keep-hot pulse appended inside the flush CB so SLC eviction
+  // never drags Apple Silicon DVFS down to a low-power P-state before timed bursts.
+  if (keephot_ms > 0.0 && aux.keep_hot && aux.kh_buf) {
+    const uint32_t kh_iters = aux.iters_for_ms(keephot_ms);
+    if (kh_iters > 0u) {
+      [enc setComputePipelineState:aux.keep_hot];
+      [enc setBuffer:aux.kh_buf offset:0 atIndex:0];
+      [enc setBytes:&kh_iters length:sizeof(kh_iters) atIndex:1];
+      [enc dispatchThreadgroups:MTLSizeMake(aux.kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
   }
   [enc endEncoding];
+  aux.signal_on_gpu(cb);
   [cb commit];
   return cb;
 }
@@ -1645,6 +2406,7 @@ static id<MTLCommandBuffer> enqueue_slc_flush_async(
 static double probe_memcpy_gbps_once(
     id<MTLCommandQueue> queue,
     id<MTLComputePipelineState> mem_pipe,
+    const AuxPipes& aux,
     const TuneWorkspace& ws,
     bool evict_wd = false) {
   const uint32_t n_uniq = ws.shape.num_experts;
@@ -1652,9 +2414,13 @@ static double probe_memcpy_gbps_once(
   const uint64_t n_mats = ((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.no_gate) ? 2ULL : 3ULL;
   const uint64_t bytes = uint64_t(n_uniq) * n_mats * uint64_t(u4_e) * 16ULL;
   @autoreleasepool {
-    id<MTLCommandBuffer> cb = enqueue_slc_flush_async(queue, mem_pipe, ws, evict_wd);
+    aux.enqueue_keephot_async(queue, 2.0);
+    id<MTLCommandBuffer> cb = enqueue_slc_flush_async(queue, mem_pipe, aux, ws, evict_wd, 0.0);
     [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) return 0.0;
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      aux.reset_sync_on_error();
+      return 0.0;
+    }
     double dt_us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
     if (dt_us <= 0.0) return 0.0;
     return (static_cast<double>(bytes) / 1e9) / (dt_us * 1e-6);
@@ -1665,10 +2431,9 @@ static double run_gpu_warmup(
     id<MTLCommandQueue> queue,
     id<MTLComputePipelineState> mem_pipe,
     id<MTLComputePipelineState> gu_pipe,
-    const AuxPipes& aux,
+    AuxPipes& aux,
     const TuneWorkspace& ws,
     bool gu_is_ptrs = false) {
-  (void)aux;
   const uint32_t B_max = ws.ids_by_batch.rbegin()->first;
   const FusedArgs args = make_fused_args(ws.quant, ws.shape, 0u, ws.shape.num_experts, B_max);
   const Tier1Config def_gu = gu_is_ptrs
@@ -1676,19 +2441,24 @@ static double run_gpu_warmup(
       : default_cfg_for(ws.quant, "gate_up_glu");
   const uint32_t n_uniq = ws.shape.num_experts;
   const uint32_t u4_e = ws.u4_per_expert();
+  const bool use_floor_stream = (aux.dram_floor != nil);
+  const uint32_t chunks = use_floor_stream ? floor_chunks_for(u4_e, n_uniq) : 64u;
+  id<MTLComputePipelineState> fpipe = use_floor_stream ? aux.dram_floor : mem_pipe;
 
-  // Sustain combined compute (gu_pipe) + memory (mem_pipe) load across ALL shapes
-  // (including pointer-table FP4 shapes like ergo, minimax_m3, nemotron3_super)
-  // until rolling memcpy_floor_gbps CV < 1.0% (min 650 ms, max 3000 ms cap).
+  // Phase 1: Ramp GPU DVFS cleanly to peak P-state (>= 650 ms) and calibrate keep-hot rate.
+  aux.ensure_dvfs_warm_and_calibrated(queue, 650.0);
+
+  // Phase 2: Sustain combined compute (keep_hot + gu_pipe) + memory (dram_floor) load across ALL
+  // shapes until rolling DRAM floor CV < 1.0% (max 3000 ms total cap).
   constexpr size_t ROLLING_W = 6;
-  constexpr double MIN_WARMUP_MS = 650.0;
-  constexpr double MAX_WARMUP_MS = 3000.0;
+  constexpr double MIN_PHASE2_MS = 150.0;
+  constexpr double MAX_PHASE2_MS = 2350.0;
   constexpr double TARGET_CV_PCT = 1.0;
   std::deque<double> rolling_gbps;
   double last_cv_pct = 0.0;
 
   auto t_start = std::chrono::steady_clock::now();
-  for (int it = 0; it < 4000; ++it) {
+  for (int it = 0; it < 2000; ++it) {
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1697,6 +2467,14 @@ static double run_gpu_warmup(
       const uint32_t gx = (args.inter + rows_per_tg - 1u) / rows_per_tg;
       const uint32_t gy = args.n_rows * args.topk;
       const uint32_t tg_x = def_gu.sg_per_tg * 32u;
+
+      if (aux.keep_hot && aux.kh_buf) {
+        const uint32_t kh_iters = aux.iters_for_ms(1.0);
+        [enc setComputePipelineState:aux.keep_hot];
+        [enc setBuffer:aux.kh_buf offset:0 atIndex:0];
+        [enc setBytes:&kh_iters length:sizeof(kh_iters) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(aux.kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
 
       if (gu_is_ptrs) {
         const GroupedArgs gargs = make_grouped_args(ws.shape, 0u, ws.shape.num_experts, B_max);
@@ -1711,7 +2489,7 @@ static double run_gpu_warmup(
         [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
       } else {
         [enc setComputePipelineState:gu_pipe];
-        if (ws.quant == QuantKind::Mxfp4 || ws.quant == QuantKind::Nvfp4) {
+        if (is_fp4_or_fp8_or_bf16(ws.quant)) {
           [enc setBuffer:ws.x offset:0 atIndex:0];
           [enc setBuffer:ws.wg offset:0 atIndex:1];
           [enc setBuffer:ws.sg offset:0 atIndex:2];
@@ -1735,19 +2513,22 @@ static double run_gpu_warmup(
         [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
       }
 
-      [enc setComputePipelineState:mem_pipe];
+      [enc setComputePipelineState:fpipe];
       [enc setBuffer:ws.uniq_all offset:0 atIndex:1];
       [enc setBuffer:ws.sink offset:0 atIndex:2];
       [enc setBytes:&u4_e length:sizeof(u4_e) atIndex:3];
       [enc setBytes:&n_uniq length:sizeof(n_uniq) atIndex:4];
+      if (use_floor_stream) {
+        [enc setBytes:&chunks length:sizeof(chunks) atIndex:5];
+      }
       if (!((ws.quant == QuantKind::Nvfp4 || ws.quant == QuantKind::Mxfp4) && ws.shape.no_gate)) {
         [enc setBuffer:ws.wg offset:0 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
       [enc setBuffer:ws.wu offset:0 atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       [enc setBuffer:ws.wd offset:0 atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(64, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(chunks, n_uniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
       [enc endEncoding];
       [cb commit];
@@ -1755,7 +2536,7 @@ static double run_gpu_warmup(
     }
 
     if ((it % 4) == 3) {
-      double gbps = probe_memcpy_gbps_once(queue, mem_pipe, ws);
+      double gbps = probe_memcpy_gbps_once(queue, mem_pipe, aux, ws);
       if (gbps > 0.0) {
         rolling_gbps.push_back(gbps);
         if (rolling_gbps.size() > ROLLING_W) rolling_gbps.pop_front();
@@ -1768,8 +2549,8 @@ static double run_gpu_warmup(
 
     auto elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_start).count();
-    if (elapsed_ms >= MAX_WARMUP_MS) break;
-    if (it >= 24 && elapsed_ms >= MIN_WARMUP_MS &&
+    if (elapsed_ms >= MAX_PHASE2_MS) break;
+    if (it >= 24 && elapsed_ms >= MIN_PHASE2_MS &&
         rolling_gbps.size() >= ROLLING_W && last_cv_pct < TARGET_CV_PCT) {
       break;
     }
@@ -1815,8 +2596,8 @@ static ParityResult verify_gate_up_parity(
 
   {
     const uint32_t B_part = std::min<uint32_t>(ws.max_batch, 4u);
-    const uint32_t es = ws.shape.num_experts / 4u;
-    const uint32_t ec = ws.shape.num_experts / 2u;
+    const uint32_t es = (ws.shape.num_experts >= 4u) ? (ws.shape.num_experts / 4u) : 0u;
+    const uint32_t ec = std::max<uint32_t>(1u, ws.shape.num_experts / 2u);
     const FusedArgs args_part = make_fused_args(ws.quant, ws.shape, es, ec, B_part);
     const size_t n_part = size_t(B_part) * ws.shape.topk * ws.shape.inter;
     std::memset([ws.act_ref contents], 0x00, n_part * 2);
@@ -1877,8 +2658,8 @@ static ParityResult verify_down_combine_parity(
 
   {
     const uint32_t B_part = std::min<uint32_t>(ws.max_batch, 4u);
-    const uint32_t es = ws.shape.num_experts / 4u;
-    const uint32_t ec = ws.shape.num_experts / 2u;
+    const uint32_t es = (ws.shape.num_experts >= 4u) ? (ws.shape.num_experts / 4u) : 0u;
+    const uint32_t ec = std::max<uint32_t>(1u, ws.shape.num_experts / 2u);
     const FusedArgs args_part = make_fused_args(ws.quant, ws.shape, es, ec, B_part);
     dispatch_gate_up_once(queue, base_gu_pipe, aux, ws, B_part, 0u, ws.ids_partial, ws.act_ref, args_part, base_gu_cfg, false);
     const size_t n_part = size_t(B_part) * ws.shape.hidden;
@@ -1956,12 +2737,21 @@ static BenchMetrics bench_op(
 
   std::vector<double> times;
   times.reserve(iters);
+  aux.enqueue_keephot_async(queue, 0.75);
+  double since_kh_us = 0.0;
   for (int it = 0; it < warmup + iters; ++it) {
+    if (since_kh_us >= 2500.0) {
+      aux.enqueue_keephot_async(queue, 0.75);
+      since_kh_us = 0.0;
+    }
     uint32_t ridx = static_cast<uint32_t>(it) % n_rots;
     double dt = (op == "gate_up_glu")
         ? dispatch_gate_up_once(queue, pipe, aux, ws, B, ridx, nil, ws.act_cand, args, cfg, has_tg_arg)
         : dispatch_down_combine_once(queue, pipe, aux, ws, B, ridx, ws.act_ref, nil, ws.y_cand, args, cfg, has_tg_arg);
-    if (it >= warmup && dt > 0.0) times.push_back(dt);
+    if (dt > 0.0) {
+      since_kh_us += dt;
+      if (it >= warmup) times.push_back(dt);
+    }
   }
 
   SampleStats st = compute_sample_stats(times);
@@ -2004,13 +2794,30 @@ static std::vector<Tier1Config> generate_sweep_grid(QuantKind q, const std::stri
   return grid;
 }
 
-static void write_output(const std::string& out_path, const std::string& content) {
+static bool write_output(const std::string& out_path, const std::string& content) {
   if (out_path.empty()) {
     std::cout << content << "\n";
-  } else {
-    std::ofstream ofs(out_path, std::ios::out | std::ios::binary);
-    ofs << content << "\n";
+    std::cout.flush();
+    if (!std::cout.good()) {
+      std::cerr << "Error: failed writing output to stdout\n";
+      return false;
+    }
+    return true;
   }
+  std::ofstream ofs(out_path, std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open()) {
+    std::cerr << "Error: failed to open output file for writing: " << out_path << "\n";
+    return false;
+  }
+  ofs << content << "\n";
+  ofs.flush();
+  bool write_ok = static_cast<bool>(ofs);
+  ofs.close();
+  if (!write_ok || ofs.fail()) {
+    std::cerr << "Error: failed to write/flush/close output file: " << out_path << "\n";
+    return false;
+  }
+  return true;
 }
 
 static size_t find_matching_bracket(const std::string& s, size_t open_pos, char open_c, char close_c) {
@@ -2275,6 +3082,41 @@ static int run_host_self_test() {
   return 0;
 }
 
+bool g_progress_jsonl = false;
+
+void emit_prog_phase(const std::string& quant, const std::string& kernel, size_t idx, size_t total, double ms) {
+  if (!g_progress_jsonl) return;
+  std::fprintf(stderr,
+      "{\"event\":\"phase\",\"stage\":\"pso_compile\",\"quant\":\"%s\",\"kernel\":\"%s\","
+      "\"idx\":%zu,\"total\":%zu,\"compile_ms\":%.3f,\"slow\":%s}\n",
+      json_escape(quant).c_str(), json_escape(kernel).c_str(), idx, total, ms, ms > 250.0 ? "true" : "false");
+  std::fflush(stderr);
+}
+
+void emit_prog_abba(const std::string& quant, const std::string& kernel, const std::string& cand,
+                    int round, int total_rounds, double inc_us, double cand_us,
+                    const char* outcome, int wins, int gate_wins) {
+  if (!g_progress_jsonl) return;
+  std::fprintf(stderr,
+      "{\"event\":\"abba_round\",\"quant\":\"%s\",\"kernel\":\"%s\",\"candidate\":\"%s\","
+      "\"round\":%d,\"total_rounds\":%d,\"inc_us\":%.4f,\"cand_us\":%.4f,"
+      "\"outcome\":\"%s\",\"wins\":%d,\"gate_wins\":%d}\n",
+      json_escape(quant).c_str(), json_escape(kernel).c_str(), json_escape(cand).c_str(),
+      round, total_rounds, inc_us, cand_us, outcome, wins, gate_wins);
+  std::fflush(stderr);
+}
+
+void emit_prog_done(const std::string& quant, const std::string& kernel, const std::string& winner,
+                    double speedup_pct, bool parity_0ulp_ok) {
+  if (!g_progress_jsonl) return;
+  std::fprintf(stderr,
+      "{\"event\":\"kernel_done\",\"quant\":\"%s\",\"kernel\":\"%s\",\"winner\":\"%s\","
+      "\"speedup_pct\":%.3f,\"parity_0ulp_ok\":%s}\n",
+      json_escape(quant).c_str(), json_escape(kernel).c_str(), json_escape(winner).c_str(),
+      speedup_pct, parity_0ulp_ok ? "true" : "false");
+  std::fflush(stderr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2286,8 +3128,11 @@ int main(int argc, char** argv) {
     std::string candidate_path;
     std::string tuning_path;
     std::string shape_name = "auto";
+    std::string config_path;
+    std::string dims_spec;
     std::string batches_str = "1,2,4,8,16";
     std::string out_path;
+    std::string sweep_log_path;
     int warmup = 3;
     int iters = 11;
     uint32_t pool_experts_override = 0;
@@ -2310,8 +3155,12 @@ int main(int argc, char** argv) {
         }
         return argv[++i];
       };
+#ifndef HYBRIDAFD_VERSION
+#define HYBRIDAFD_VERSION "0.0.0-dev"
+#endif
+
       if (arg == "--version" || arg == "-V") {
-        std::cout << "hybridafd-tune-metal 0.1.0 (proto=v1, target=darwin-arm64)\n";
+        std::cout << "hybridafd-tune-metal " << HYBRIDAFD_VERSION << " (proto=v1, target=darwin-arm64)\n";
         return 0;
       }
       if (arg == "--mode") mode = next();
@@ -2321,8 +3170,11 @@ int main(int argc, char** argv) {
       else if (arg == "--candidate") candidate_path = next();
       else if (arg == "--tuning") tuning_path = next();
       else if (arg == "--shape") shape_name = next();
+      else if (arg == "--config") config_path = next();
+      else if (arg == "--dims") dims_spec = next();
       else if (arg == "--batches") batches_str = next();
       else if (arg == "--out") out_path = next();
+      else if (arg == "--sweep-log") sweep_log_path = next();
       else if (arg == "--warmup") warmup = std::stoi(next());
       else if (arg == "--iters") iters = std::stoi(next());
       else if (arg == "--pool-experts") pool_experts_override = static_cast<uint32_t>(std::stoul(next()));
@@ -2343,6 +3195,8 @@ int main(int argc, char** argv) {
       else if (arg == "--self-test") run_self_test = true;
       else if (arg == "--sha256-shader") sha256_shader_path = next();
       else if (arg == "--controls") controls_path = next();
+      else if (arg == "--verify-only") mode = "verify-zero-overhead";
+      else if (arg == "--progress-jsonl") g_progress_jsonl = true;
       else if (arg == "--json") { /* JSON is always emitted */ }
       else {
         std::cerr << "Unknown argument: " << arg << "\n";
@@ -2396,7 +3250,7 @@ int main(int argc, char** argv) {
         ej << "{\"mode\": \"verify-controls\", \"ok\": false, \"error\": \"Contract controls shader not found ("
            << json_escape(controls_path)
            << "); verify-controls is a lab-only falsification harness.\"}";
-        write_output(out_path, ej.str());
+        if (!write_output(out_path, ej.str())) return 1;
         return 2;
       }
       std::string err_c;
@@ -2584,6 +3438,64 @@ int main(int argc, char** argv) {
               verify_down_combine_parity(queue, ab_gu, ab_dc, p, aux_c, ws_aff, 1u, sc, true)});
         }
       }
+      // FP8 (Block-128x128) & Native BF16 positive + specialization + negative controls
+      id<MTLLibrary> fp8_base_lib = compile_metal_library(device, default_baseline_path(QuantKind::Fp8), err_c, b_ms);
+      id<MTLLibrary> fp8_t1_lib = compile_metal_library(device, default_tier1_path(QuantKind::Fp8), err_c, b_ms);
+      id<MTLLibrary> bf16_base_lib = compile_metal_library(device, default_baseline_path(QuantKind::Bf16), err_c, b_ms);
+      id<MTLLibrary> bf16_t1_lib = compile_metal_library(device, default_tier1_path(QuantKind::Bf16), err_c, b_ms);
+      if (!fp8_base_lib || !fp8_t1_lib || !bf16_base_lib || !bf16_t1_lib) {
+        std::cerr << "FP8/BF16 compile failed in verify-controls: " << err_c << "\n";
+        return 1;
+      }
+      id<MTLComputePipelineState> fp8_base_gu = make_pipeline(device, fp8_base_lib, "fp8_gate_up_glu", nullptr, err_c, p_ms_c);
+      id<MTLComputePipelineState> fp8_base_dc = make_pipeline(device, fp8_base_lib, "fp8_down_combine", nullptr, err_c, p_ms_c);
+      id<MTLComputePipelineState> bf16_base_gu = make_pipeline(device, bf16_base_lib, "bf16_gate_up_glu", nullptr, err_c, p_ms_c);
+      id<MTLComputePipelineState> bf16_base_dc = make_pipeline(device, bf16_base_lib, "bf16_down_combine", nullptr, err_c, p_ms_c);
+      if (!fp8_base_gu || !fp8_base_dc || !bf16_base_gu || !bf16_base_dc) return 1;
+      // Non-K_STEP-multiple shapes: FP8 H=1280 (256 tail), I=640 (128 tail); BF16 H=1408 (128 tail), I=640 (128 tail)
+      ShapeSpec sp_fp8_ctrl{"fp8_control_tail", 1280u, 640u, 8u, 16u, 8u, false, false, 0u, 0.0f, 1.702f, 1.0f, "control/fp8-tail"};
+      TuneWorkspace ws_fp8;
+      if (!ws_fp8.init(device, QuantKind::Fp8, sp_fp8_ctrl, {1u}, TuneWorkspace::MAX_FOOTPRINT_BYTES, 0u)) return 1;
+      ShapeSpec sp_bf16_ctrl{"bf16_control_tail", 1408u, 640u, 8u, 16u, 8u, false, false, 0u, 0.0f, 1.702f, 1.0f, "control/bf16-tail"};
+      TuneWorkspace ws_bf16;
+      if (!ws_bf16.init(device, QuantKind::Bf16, sp_bf16_ctrl, {1u}, TuneWorkspace::MAX_FOOTPRINT_BYTES, 0u)) return 1;
+      {
+        double cms = 0.0;
+        id<MTLComputePipelineState> p_fp8_gu = make_pipeline(device, fp8_t1_lib, "fp8_gate_up_glu", &ctrl_cfg, err_c, cms);
+        id<MTLComputePipelineState> p_fp8_dc = make_pipeline(device, fp8_t1_lib, "fp8_down_combine", &ctrl_cfg, err_c, cms);
+        id<MTLComputePipelineState> p_bf16_gu = make_pipeline(device, bf16_t1_lib, "bf16_gate_up_glu", &ctrl_cfg, err_c, cms);
+        id<MTLComputePipelineState> p_bf16_dc = make_pipeline(device, bf16_t1_lib, "bf16_down_combine", &ctrl_cfg, err_c, cms);
+        if (!p_fp8_gu || !p_fp8_dc || !p_bf16_gu || !p_bf16_dc) return 1;
+        positives.push_back({"fp8_gate_up_glu", sp_fp8_ctrl.name, ctrl_cfg,
+            verify_gate_up_parity(queue, fp8_base_gu, p_fp8_gu, aux_c, ws_fp8, 1u, ctrl_cfg, true)});
+        positives.push_back({"fp8_down_combine", sp_fp8_ctrl.name, ctrl_cfg,
+            verify_down_combine_parity(queue, fp8_base_gu, fp8_base_dc, p_fp8_dc, aux_c, ws_fp8, 1u, ctrl_cfg, true)});
+        positives.push_back({"bf16_gate_up_glu", sp_bf16_ctrl.name, ctrl_cfg,
+            verify_gate_up_parity(queue, bf16_base_gu, p_bf16_gu, aux_c, ws_bf16, 1u, ctrl_cfg, true)});
+        positives.push_back({"bf16_down_combine", sp_bf16_ctrl.name, ctrl_cfg,
+            verify_down_combine_parity(queue, bf16_base_gu, bf16_base_dc, p_bf16_dc, aux_c, ws_bf16, 1u, ctrl_cfg, true)});
+        for (const auto& pr : positives) {
+          if (!pr.pr.ok || !pr.pr.dispatch_ok || pr.pr.mismatches != 0u || pr.pr.max_ulp != 0u) all_positives_ok = false;
+        }
+        for (const auto& sc : gu_specs) {
+          id<MTLComputePipelineState> pf = make_pipeline(device, fp8_t1_lib, "fp8_gate_up_glu", &sc, err_c, cms);
+          id<MTLComputePipelineState> pb = make_pipeline(device, bf16_t1_lib, "bf16_gate_up_glu", &sc, err_c, cms);
+          if (!pf || !pb) return 1;
+          spec_checks.push_back({"fp8_gate_up_glu", sp_fp8_ctrl.name, sc,
+              verify_gate_up_parity(queue, fp8_base_gu, pf, aux_c, ws_fp8, 1u, sc, true)});
+          spec_checks.push_back({"bf16_gate_up_glu", sp_bf16_ctrl.name, sc,
+              verify_gate_up_parity(queue, bf16_base_gu, pb, aux_c, ws_bf16, 1u, sc, true)});
+        }
+        for (const auto& sc : dc_specs) {
+          id<MTLComputePipelineState> pf = make_pipeline(device, fp8_t1_lib, "fp8_down_combine", &sc, err_c, cms);
+          id<MTLComputePipelineState> pb = make_pipeline(device, bf16_t1_lib, "bf16_down_combine", &sc, err_c, cms);
+          if (!pf || !pb) return 1;
+          spec_checks.push_back({"fp8_down_combine", sp_fp8_ctrl.name, sc,
+              verify_down_combine_parity(queue, fp8_base_gu, fp8_base_dc, pf, aux_c, ws_fp8, 1u, sc, true)});
+          spec_checks.push_back({"bf16_down_combine", sp_bf16_ctrl.name, sc,
+              verify_down_combine_parity(queue, bf16_base_gu, bf16_base_dc, pb, aux_c, ws_bf16, 1u, sc, true)});
+        }
+      }
       bool all_specs_ok = true;
       for (const auto& sr : spec_checks) {
         if (!sr.pr.ok || !sr.pr.dispatch_ok || sr.pr.mismatches != 0u || sr.pr.max_ulp != 0u) {
@@ -2595,15 +3507,21 @@ int main(int argc, char** argv) {
         std::string name;
         std::string quant;
         std::string defect;
-        bool is_nvfp4;
+        int kind; // 0=mxfp4, 1=nvfp4, 2=fp8, 3=bf16
       };
       const std::vector<ControlCase> cases = {
-          {"mxfp4_gate_up_glu_bad_scale", "mxfp4", "scale", false},
-          {"mxfp4_gate_up_glu_bad_tail", "mxfp4", "tail", false},
-          {"mxfp4_gate_up_glu_bad_rounding", "mxfp4", "rounding", false},
-          {"nvfp4_up_relu2_narrow_dec_bad_scale", "nvfp4", "scale", true},
-          {"nvfp4_up_relu2_narrow_dec_bad_tail", "nvfp4", "tail", true},
-          {"nvfp4_up_relu2_narrow_dec_bad_rounding", "nvfp4", "rounding", true},
+          {"mxfp4_gate_up_glu_bad_scale", "mxfp4", "scale", 0},
+          {"mxfp4_gate_up_glu_bad_tail", "mxfp4", "tail", 0},
+          {"mxfp4_gate_up_glu_bad_rounding", "mxfp4", "rounding", 0},
+          {"nvfp4_up_relu2_narrow_dec_bad_scale", "nvfp4", "scale", 1},
+          {"nvfp4_up_relu2_narrow_dec_bad_tail", "nvfp4", "tail", 1},
+          {"nvfp4_up_relu2_narrow_dec_bad_rounding", "nvfp4", "rounding", 1},
+          {"fp8_gate_up_glu_bad_scale", "fp8", "scale", 2},
+          {"fp8_gate_up_glu_bad_tail", "fp8", "tail", 2},
+          {"fp8_gate_up_glu_bad_rounding", "fp8", "rounding", 2},
+          {"bf16_gate_up_glu_bad_scale", "bf16", "scale", 3},
+          {"bf16_gate_up_glu_bad_tail", "bf16", "tail", 3},
+          {"bf16_gate_up_glu_bad_rounding", "bf16", "rounding", 3},
       };
 
       bool all_caught = true;
@@ -2653,9 +3571,13 @@ int main(int argc, char** argv) {
           std::cerr << "Control pipeline creation failed for " << cc.name << ": " << err_c << "\n";
           return 1;
         }
-        ParityResult pr = cc.is_nvfp4
+        ParityResult pr = (cc.kind == 1)
             ? verify_gate_up_parity(queue, nv_base_ptrs_gu, pso, aux_c, ws_nv, 1u, ctrl_cfg, true)
-            : verify_gate_up_parity(queue, mx_base_gu, pso, aux_c, ws_mx, 1u, ctrl_cfg, true);
+            : (cc.kind == 2)
+                ? verify_gate_up_parity(queue, fp8_base_gu, pso, aux_c, ws_fp8, 1u, ctrl_cfg, true)
+                : (cc.kind == 3)
+                    ? verify_gate_up_parity(queue, bf16_base_gu, pso, aux_c, ws_bf16, 1u, ctrl_cfg, true)
+                    : verify_gate_up_parity(queue, mx_base_gu, pso, aux_c, ws_mx, 1u, ctrl_cfg, true);
         // Non-vacuous signature checks: must dispatch cleanly, overwrite every sentinel,
         // and match the expected defect class (small ULP for rounding; large ULP < 65535 for scale/tail).
         const bool wrote_all = (pr.dispatch_ok && pr.sentinel_untouched == 0u);
@@ -2683,7 +3605,7 @@ int main(int argc, char** argv) {
       js << "  \"all_controls_caught\": " << (all_caught ? "true" : "false") << ",\n";
       js << "  \"ok\": " << (overall_ok ? "true" : "false") << "\n";
       js << "}";
-      write_output(out_path, js.str());
+      if (!write_output(out_path, js.str())) return 1;
       return overall_ok ? 0 : 1;
     }
 
@@ -2705,16 +3627,27 @@ int main(int argc, char** argv) {
       return 1;
     }
     AuxPipes aux;
+    if (!aux.init(device, err)) {
+      std::cerr << "Aux pipeline creation failed: " << err << "\n";
+      return 1;
+    }
 
     const std::vector<uint32_t> batches = parse_batches(batches_str);
+
+    auto resolve_shape = [&](const std::string& fallback_name) -> ShapeSpec {
+      if (!config_path.empty()) return parse_config_json_shape(quant, config_path);
+      if (!dims_spec.empty()) return parse_dims_shape(quant, dims_spec);
+      return get_shape(quant, fallback_name);
+    };
 
     // =========================================================================
     // MODE 1: verify-zero-overhead
     // =========================================================================
     if (mode == "verify-zero-overhead") {
-      ShapeSpec sp = get_shape(quant, shape_name);
+      ShapeSpec sp = resolve_shape(shape_name);
       TuneWorkspace ws;
       if (!ws.init(device, quant, sp, batches, TuneWorkspace::MAX_FOOTPRINT_BYTES, align_offset)) return 1;
+      sp = ws.shape;
 
       double t1_compile_ms = 0.0;
       id<MTLLibrary> t1_lib = compile_metal_library(device, tier1_path, err, t1_compile_ms);
@@ -2749,7 +3682,9 @@ int main(int argc, char** argv) {
         }
       }
       id<MTLComputePipelineState> t1_gu_pipe = make_pipeline(device, t1_lib, kernel_fn_name_for_shape(quant, sp, "gate_up_glu"), &def_gu, err, gu_pso_ms, c4_gu, c5_gu, c6_gu);
+      emit_prog_phase(quant_schema_tag(quant), "gate_up_glu", 1u, 2u, gu_pso_ms);
       id<MTLComputePipelineState> t1_dc_pipe = make_pipeline(device, t1_lib, kernel_fn_name_for_shape(quant, sp, "down_combine"), &def_dc, err, dc_pso_ms);
+      emit_prog_phase(quant_schema_tag(quant), "down_combine", 2u, 2u, dc_pso_ms);
       if (!t1_gu_pipe || !t1_dc_pipe) {
         std::cerr << "Autotuned default pipeline failed: " << err << "\n";
         return 1;
@@ -2757,8 +3692,12 @@ int main(int argc, char** argv) {
 
       const double warmup_cv_pct = run_gpu_warmup(queue, mem_copy_pipe, eff_base_gu, aux, ws, eff_ptrs);
 
-      double mem_us = 0.0;
-      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_all, sp.num_experts, mem_us);
+      double mem_us = 0.0, mem_cv_pct = 0.0, mem_cb_ms = 0.0;
+      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mem_us, &mem_cv_pct, &mem_cb_ms);
+      if (dram_floor_gbps <= 0.0) {
+        std::cerr << "ERROR: DRAM floor measurement failed closed in verify-zero-overhead\n";
+        return 1;
+      }
 
       std::ostringstream js;
       js << std::fixed << std::setprecision(4);
@@ -2772,6 +3711,8 @@ int main(int argc, char** argv) {
       js << "  \"align_offset\": " << ws.align_offset << ",\n";
       js << "  \"memcpy_floor_gbps\": " << dram_floor_gbps << ",\n";
       js << "  \"memcpy_floor_us\": " << mem_us << ",\n";
+      js << "  \"memcpy_floor_cv_pct\": " << mem_cv_pct << ",\n";
+      js << "  \"memcpy_floor_cb_ms\": " << mem_cb_ms << ",\n";
       js << "  \"baseline_compile_ms\": " << base_compile_ms << ",\n";
       js << "  \"tier1_compile_ms\": " << t1_compile_ms << ",\n";
       js << "  \"tier1_default_pso_ms\": {\"gate_up_glu\": " << gu_pso_ms << ", \"down_combine\": " << dc_pso_ms << ", \"total\": " << (gu_pso_ms + dc_pso_ms) << "},\n";
@@ -2792,6 +3733,7 @@ int main(int argc, char** argv) {
           BenchMetrics mb = bench_op(queue, bpipe, aux, op, ws, B, def_cfg, sp.use_ptrs, dram_floor_gbps, 0.0, warmup, iters);
           BenchMetrics mt = bench_op(queue, tpipe, aux, op, ws, B, def_cfg, true, dram_floor_gbps, mb.median_us, warmup, iters);
           double overhead_pct = mb.median_us > 0.0 ? (100.0 * (mt.median_us - mb.median_us) / mb.median_us) : 0.0;
+          emit_prog_done(quant_schema_tag(quant), op + " b" + std::to_string(B), def_cfg.key(), -overhead_pct, pr.ok && pr.max_ulp == 0u);
 
           if (!first) js << ",\n";
           first = false;
@@ -2812,7 +3754,7 @@ int main(int argc, char** argv) {
       js << "\n  ],\n";
       js << "  \"all_parity_ok\": " << (all_ok ? "true" : "false") << "\n";
       js << "}";
-      write_output(out_path, js.str());
+      if (!write_output(out_path, js.str())) return 1;
       return all_ok ? 0 : 1;
     }
 
@@ -2820,7 +3762,8 @@ int main(int argc, char** argv) {
     // MODE 2: tune
     // =========================================================================
     if (mode == "tune") {
-      ShapeSpec sp = get_shape(quant, shape_name);
+      ShapeSpec sp = resolve_shape(shape_name);
+      const uint32_t orig_num_experts = sp.num_experts;
       uint64_t fp_cap = TuneWorkspace::MAX_FOOTPRINT_BYTES;
       if (pool_experts_override > 0) {
         sp.num_experts = pool_experts_override;
@@ -2828,6 +3771,8 @@ int main(int argc, char** argv) {
       }
       TuneWorkspace ws;
       if (!ws.init(device, quant, sp, batches, fp_cap, align_offset)) return 1;
+      sp = ws.shape;
+      (void)orig_num_experts;
 
       const std::string expanded_t1_src = read_metal_source(tier1_path);
       const std::string shader_sha256 = sha256_hex(expanded_t1_src);
@@ -2868,14 +3813,23 @@ int main(int argc, char** argv) {
 
       const double warmup_cv_pct = run_gpu_warmup(queue, mem_copy_pipe, eff_base_gu, aux, ws, eff_ptrs);
 
-      double mem_full_us = 0.0;
-      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_all, sp.num_experts, mem_full_us);
+      double mem_full_us = 0.0, mem_full_cv_pct = 0.0, mem_full_cb_ms = 0.0;
+      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mem_full_us, &mem_full_cv_pct, &mem_full_cb_ms);
+      if (dram_floor_gbps <= 0.0) {
+        std::cerr << "ERROR: DRAM floor measurement failed closed in tune mode\n";
+        return 1;
+      }
 
       std::map<std::pair<std::string, uint32_t>, BenchMetrics> base_metrics;
       std::map<uint32_t, double> batch_memcpy_gbps;
       for (uint32_t B : batches) {
         double bus = 0.0;
-        batch_memcpy_gbps[B] = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_ids_by_batch.at(B), ws.uniq_by_batch.at(B), bus);
+        double bg = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_ids_by_batch.at(B), ws.uniq_by_batch.at(B), bus);
+        if (bg <= 0.0) {
+          std::cerr << "ERROR: Batch DRAM floor measurement failed closed for B=" << B << "\n";
+          return 1;
+        }
+        batch_memcpy_gbps[B] = bg;
         const FusedArgs args = make_fused_args(quant, sp, 0u, sp.num_experts, B);
         dispatch_gate_up_once(queue, eff_base_gu, aux, ws, B, 0u, nil, ws.act_ref, args, def_gu, sp.use_ptrs);
         base_metrics[{"gate_up_glu", B}] = bench_op(queue, eff_base_gu, aux, "gate_up_glu", ws, B, def_gu, sp.use_ptrs, dram_floor_gbps, 0.0, warmup, iters);
@@ -2920,10 +3874,12 @@ int main(int argc, char** argv) {
           double pso_ms;
         };
         std::vector<CompiledCand> compiled;
-        for (const auto& cfg : grid) {
+        for (size_t gi = 0; gi < grid.size(); ++gi) {
+          const auto& cfg = grid[gi];
           double cms = 0.0;
           std::string perr;
           id<MTLComputePipelineState> pso = make_pipeline(device, t1_lib, fn, &cfg, perr, cms, ec4, ec5, ec6);
+          emit_prog_phase(quant_schema_tag(quant), op, gi + 1u, grid.size(), cms);
           if (pso) compiled.push_back({cfg, pso, cms});
         }
 
@@ -3068,6 +4024,11 @@ int main(int argc, char** argv) {
           const double est_us = std::max(bbase.median_us, 10.0);
           const uint32_t n_inner = std::min<uint32_t>(
               n_rots, std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(600.0 / est_us))));
+          const int gate_wins = static_cast<int>(std::ceil(11.0 * static_cast<double>(interleaved_rounds) / 15.0));
+          size_t def_fi = M;
+          for (size_t fi = 0; fi < M; ++fi) {
+            if (t_cands[fi].cfg == def_cfg) { def_fi = fi; break; }
+          }
           for (int r = 0; r < interleaved_rounds; ++r) {
             const uint32_t ridx = static_cast<uint32_t>(r) % n_rots;
             const size_t shift = static_cast<size_t>(r / 2) % M;
@@ -3076,12 +4037,34 @@ int main(int argc, char** argv) {
               const size_t fi = rev ? ((shift + (M - 1u - j)) % M) : ((shift + j) % M);
               const auto& cc = compiled[finalists[fi].compiled_idx];
               if (need_slc_flush) {
-                (void)probe_memcpy_gbps_once(queue, mem_copy_pipe, ws, op == "down_combine");
+                (void)enqueue_slc_flush_async(queue, mem_copy_pipe, aux, ws, op == "down_combine", 0.75);
+              } else {
+                aux.enqueue_keephot_async(queue, 0.75);
               }
               double dt = (op == "gate_up_glu")
                   ? dispatch_gate_up_burst(queue, cc.pipe, aux, ws, B, ridx, n_rots, n_inner, ws.act_cand, args, cc.cfg, true)
                   : dispatch_down_combine_burst(queue, cc.pipe, aux, ws, B, ridx, n_rots, n_inner, ws.act_ref, ws.y_cand, args, cc.cfg, true);
               t_cands[fi].round_us.push_back(dt > 0.0 ? dt : 0.0);
+            }
+            if (g_progress_jsonl) {
+              size_t lead_fi = (def_fi == 0 && M > 1) ? 1u : 0u;
+              double lead_sum = 1e30;
+              for (size_t fi = 0; fi < M; ++fi) {
+                if (M > 1 && fi == def_fi) continue;
+                double s = std::accumulate(t_cands[fi].round_us.begin(), t_cands[fi].round_us.end(), 0.0);
+                if (s < lead_sum) { lead_sum = s; lead_fi = fi; }
+              }
+              double inc_r = (def_fi < M) ? t_cands[def_fi].round_us[r] : bbase.median_us;
+              double cand_r = t_cands[lead_fi].round_us[r];
+              double dpct = (inc_r > 0.0) ? ((inc_r - cand_r) / inc_r * 100.0) : 0.0;
+              const char* oc = (std::abs(dpct) <= hysteresis_pct) ? "floor" : (cand_r < inc_r ? "win" : "loss");
+              int wcnt = 0;
+              for (int k = 0; k <= r; ++k) {
+                double ik = (def_fi < M) ? t_cands[def_fi].round_us[k] : bbase.median_us;
+                if (t_cands[lead_fi].round_us[k] < ik) ++wcnt;
+              }
+              emit_prog_abba(quant_schema_tag(quant), op + " b" + std::to_string(B), t_cands[lead_fi].cfg.key(),
+                             r + 1, interleaved_rounds, inc_r, cand_r, oc, wcnt, gate_wins);
             }
           }
 
@@ -3144,6 +4127,8 @@ int main(int argc, char** argv) {
             return a.median_us < b.median_us;
           });
           winners[{op, B}] = best;
+          emit_prog_done(quant_schema_tag(quant), op + " b" + std::to_string(B), best.cfg.key(),
+                         (best.metrics.speedup_vs_baseline - 1.0) * 100.0, best.parity.ok && best.parity.max_ulp == 0u);
         }
       }
 
@@ -3169,6 +4154,8 @@ int main(int argc, char** argv) {
       js << "  \"gpu_footprint_mib\": " << gpu_footprint_mib << ",\n";
       js << "  \"memcpy_floor_gbps\": " << dram_floor_gbps << ",\n";
       js << "  \"memcpy_floor_us\": " << mem_full_us << ",\n";
+      js << "  \"memcpy_floor_cv_pct\": " << mem_full_cv_pct << ",\n";
+      js << "  \"memcpy_floor_cb_ms\": " << mem_full_cb_ms << ",\n";
       js << "  \"tier1_compile_ms\": " << t1_compile_ms << ",\n";
       js << "  \"provenance\": {\n";
       js << "    \"shader_sha256\": \"" << shader_sha256 << "\",\n";
@@ -3189,7 +4176,9 @@ int main(int argc, char** argv) {
           if (!first) js << ",\n";
           first = false;
           js << "    {\n";
-          js << "      \"op\": \"" << op << "\", \"batch\": " << B << ", \"n_uniq\": " << mb.n_uniq << ",\n";
+          js << "      \"op\": \"" << op << "\", \"batch\": " << B
+             << ", \"n_uniq\": " << mb.n_uniq
+             << ", \"pairs\": " << (B * sp.topk) << ",\n";
           js << "      \"batch_memcpy_gbps\": " << batch_memcpy_gbps.at(B) << ",\n";
           js << "      \"baseline_us\": " << mb.median_us << ", \"baseline_gbps\": " << mb.achieved_gbps
              << ", \"baseline_pct_memcpy\": " << mb.pct_of_memcpy << ",\n";
@@ -3209,26 +4198,52 @@ int main(int argc, char** argv) {
              << ", \"paired_wins\": " << w.paired_wins
              << ", \"paired_rounds\": " << w.paired_rounds
              << ", \"guided_16_regret_us\": " << w.guided_16_regret_us
-             << ", \"tie_break_reason\": \"" << json_escape(w.tie_break_reason) << "\"},\n";
-          js << "      \"candidates\": [";
-          for (size_t ci = 0; ci < w.candidates.size(); ++ci) {
-            const auto& ct = w.candidates[ci];
-            if (ci > 0) js << ", ";
-            js << "{\"sg_per_tg\": " << ct.cfg.sg_per_tg
-               << ", \"rps\": " << ct.cfg.rps
-               << ", \"k_unroll\": " << ct.cfg.k_unroll
-               << ", \"stage_x\": " << ct.cfg.stage_x
-               << ", \"median_us\": " << ct.median_us
-               << ", \"stage2\": " << (ct.in_stage2 ? "true" : "false")
-               << ", \"guided_16\": " << (ct.in_guided_16 ? "true" : "false") << "}";
-          }
-          js << "]\n";
+             << ", \"tie_break_reason\": \"" << json_escape(w.tie_break_reason) << "\"}\n";
           js << "    }";
         }
       }
       js << "\n  ]\n";
       js << "}";
-      write_output(out_path, js.str());
+      if (!write_output(out_path, js.str())) return 1;
+
+      if (!sweep_log_path.empty()) {
+        std::ostringstream sl;
+        sl << std::fixed << std::setprecision(4);
+        sl << "{\n";
+        sl << "  \"schema\": \"hybridafd.tuning_sweep_log.v1\",\n";
+        sl << "  \"mode\": \"tune\",\n";
+        sl << "  \"quant\": \"" << quant_schema_tag(quant) << "\",\n";
+        sl << "  \"shape\": \"" << sp.name << "\",\n";
+        sl << "  \"gpu\": \"" << json_escape(gpu_name) << "\",\n";
+        sl << "  \"shader_sha256\": \"" << shader_sha256 << "\",\n";
+        sl << "  \"results\": [\n";
+        bool first_sl = true;
+        for (uint32_t B : batches) {
+          for (const std::string& op : {std::string("gate_up_glu"), std::string("down_combine")}) {
+            const Winner& w = winners.at({op, B});
+            if (!first_sl) sl << ",\n";
+            first_sl = false;
+            sl << "    {\"op\": \"" << op << "\", \"batch\": " << B
+               << ", \"tuned_cfg\": " << cfg_to_json(w.cfg)
+               << ", \"candidates\": [";
+            for (size_t ci = 0; ci < w.candidates.size(); ++ci) {
+              const auto& ct = w.candidates[ci];
+              if (ci > 0) sl << ", ";
+              sl << "{\"sg_per_tg\": " << ct.cfg.sg_per_tg
+                 << ", \"rps\": " << ct.cfg.rps
+                 << ", \"k_unroll\": " << ct.cfg.k_unroll
+                 << ", \"stage_x\": " << ct.cfg.stage_x
+                 << ", \"median_us\": " << ct.median_us
+                 << ", \"stage2\": " << (ct.in_stage2 ? "true" : "false")
+                 << ", \"guided_16\": " << (ct.in_guided_16 ? "true" : "false") << "}";
+            }
+            sl << "]}";
+          }
+        }
+        sl << "\n  ]\n";
+        sl << "}";
+        if (!write_output(sweep_log_path, sl.str())) return 1;
+      }
       return 0;
     }
 
@@ -3240,12 +4255,17 @@ int main(int argc, char** argv) {
         std::cerr << "--candidate <path.metal> is required for eval-candidate mode.\n";
         return 2;
       }
-      ShapeSpec sp = get_shape(quant, shape_name);
+      ShapeSpec sp = resolve_shape(shape_name);
       TuneWorkspace ws;
       if (!ws.init(device, quant, sp, batches, TuneWorkspace::MAX_FOOTPRINT_BYTES, align_offset)) return 1;
+      sp = ws.shape;
       const double warmup_cv_pct = run_gpu_warmup(queue, mem_copy_pipe, base_gu_pipe, aux, ws, false);
       double mem_full_us = 0.0;
-      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_all, sp.num_experts, mem_full_us);
+      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mem_full_us);
+      if (dram_floor_gbps <= 0.0) {
+        std::cerr << "ERROR: DRAM floor measurement failed closed in eval-candidate\n";
+        return 1;
+      }
       const std::string cand_shader_sha256 = sha256_hex(read_metal_source(candidate_path));
 
       double cand_compile_ms = 0.0;
@@ -3268,7 +4288,7 @@ int main(int argc, char** argv) {
            << "  \"memcpy_gbps\": " << dram_floor_gbps << ",\n"
            << "  \"results\": []\n"
            << "}";
-        write_output(out_path, js.str());
+        if (!write_output(out_path, js.str())) return 1;
         return 0;
       }
 
@@ -3426,7 +4446,11 @@ int main(int argc, char** argv) {
                 for (size_t j = 0; j < M; ++j) {
                   const size_t fi = rev ? ((shift + (M - 1u - j)) % M) : ((shift + j) % M);
                   const auto& cc = compiled[finalists[fi].idx];
-                  if (need_slc_flush) (void)probe_memcpy_gbps_once(queue, mem_copy_pipe, ws, op == "down_combine");
+                  if (need_slc_flush) {
+                    (void)enqueue_slc_flush_async(queue, mem_copy_pipe, aux, ws, op == "down_combine", 0.75);
+                  } else {
+                    aux.enqueue_keephot_async(queue, 0.75);
+                  }
                   double dt = (op == "gate_up_glu")
                       ? dispatch_gate_up_burst(queue, cc.pipe, aux, ws, B, ridx, n_rots, n_inner, ws.act_cand, args, cc.cfg, true)
                       : dispatch_down_combine_burst(queue, cc.pipe, aux, ws, B, ridx, n_rots, n_inner, ws.act_ref, ws.y_cand, args, cc.cfg, true);
@@ -3511,7 +4535,7 @@ int main(int argc, char** argv) {
       }
       js << "\n  ]\n";
       js << "}";
-      write_output(out_path, js.str());
+      if (!write_output(out_path, js.str())) return 1;
       return 0;
     }
 
@@ -3600,6 +4624,7 @@ int main(int argc, char** argv) {
         }
         TuneWorkspace ws;
         if (!ws.init(device, quant, sp, sbatches, TuneWorkspace::MAX_FOOTPRINT_BYTES, align_offset)) return 1;
+        sp = ws.shape;
         id<MTLComputePipelineState> eff_bgu = base_gu_pipe;
         id<MTLComputePipelineState> eff_bdc = base_dc_pipe;
         const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4) && sp.use_ptrs);
@@ -3613,7 +4638,11 @@ int main(int argc, char** argv) {
         }
         (void)run_gpu_warmup(queue, mem_copy_pipe, eff_bgu, aux, ws, eff_ptrs);
         double mus = 0.0;
-        double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_all, sp.num_experts, mus);
+        double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mus);
+        if (dram_floor_gbps <= 0.0) {
+          std::cerr << "ERROR: DRAM floor measurement failed closed in replay-tuning\n";
+          return 1;
+        }
 
         for (const auto& item : kv.second) {
           const std::string& op = std::get<0>(item);
@@ -3626,6 +4655,7 @@ int main(int argc, char** argv) {
               : verify_down_combine_parity(queue, eff_bgu, eff_bdc, pso, aux, ws, B, cfg, true);
           if (!pr.ok) all_ok = false;
           BenchMetrics bm = bench_op(queue, pso, aux, op, ws, B, cfg, true, dram_floor_gbps, 0.0, warmup, iters);
+          emit_prog_done(quant_schema_tag(quant), op + " b" + std::to_string(B), cfg.key(), 0.0, pr.ok && pr.max_ulp == 0u);
           if (!first) js << ",\n";
           first = false;
           js << "    {\"shape\": \"" << sp.name << "\", \"op\": \"" << op << "\", \"batch\": " << B
@@ -3641,7 +4671,7 @@ int main(int argc, char** argv) {
       js << "\n  ],\n";
       js << "  \"all_parity_ok\": " << (all_ok ? "true" : "false") << "\n";
       js << "}";
-      write_output(out_path, js.str());
+      if (!write_output(out_path, js.str())) return 1;
       return all_ok ? 0 : 1;
     }
 
@@ -3649,7 +4679,7 @@ int main(int argc, char** argv) {
     // MODE 5: bench-parity-cost (Real per-model, per-chip Roofline Floor Probe)
     // =========================================================================
     if (mode == "bench-parity-cost") {
-      ShapeSpec sp = get_shape(quant, shape_name);
+      ShapeSpec sp = resolve_shape(shape_name);
       // Use a non-saturating synthetic expert pool so t_mem_copy grows cleanly across batches!
       if (pool_experts_override > 0) {
         sp.num_experts = pool_experts_override;
@@ -3657,9 +4687,12 @@ int main(int argc, char** argv) {
         sp.num_experts = 64u;
       } else if (sp.name == "nemotron3_super") {
         sp.num_experts = 128u;
+      } else if (sp.name == "qwen4_35b") {
+        sp.num_experts = 256u;
       }
       TuneWorkspace ws;
       if (!ws.init(device, quant, sp, batches, 4096ULL * 1024ULL * 1024ULL, align_offset)) return 1;
+      sp = ws.shape;
 
       double t1_compile_ms = 0.0;
       id<MTLLibrary> t1_lib = compile_metal_library(device, tier1_path, err, t1_compile_ms);
@@ -3711,7 +4744,7 @@ int main(int argc, char** argv) {
 
       (void)run_gpu_warmup(queue, mem_copy_pipe, eff_bgu, aux, ws, eff_ptrs);
       double mem_full_us = 0.0;
-      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_all, sp.num_experts, mem_full_us);
+      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mem_full_us);
 
       // Derive chip_slug from gpu_name (e.g. "Apple M5 Ultra" -> "apple_m5_ultra")
       std::string chip_slug;
@@ -3762,7 +4795,7 @@ int main(int argc, char** argv) {
         if (!pr_gu.ok || !pr_dc.ok) all_ok = false;
 
         double t_mem_us = 0.0;
-        double batch_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, ws, ws.uniq_ids_by_batch.at(B), ws.uniq_by_batch.at(B), t_mem_us);
+        double batch_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_ids_by_batch.at(B), ws.uniq_by_batch.at(B), t_mem_us);
         BenchMetrics m_gu = bench_op(queue, gu_pso, aux, "gate_up_glu", ws, B, gu_cfg, true, dram_floor_gbps, 0.0, warmup, iters);
         BenchMetrics m_dc = bench_op(queue, dc_pso, aux, "down_combine", ws, B, dc_cfg, true, dram_floor_gbps, 0.0, warmup, iters);
         const double t_exact_us = m_gu.median_us + m_dc.median_us;
@@ -3792,7 +4825,7 @@ int main(int argc, char** argv) {
       js << "\n  ],\n";
       js << "  \"all_parity_ok\": " << (all_ok ? "true" : "false") << "\n";
       js << "}";
-      write_output(out_path, js.str());
+      if (!write_output(out_path, js.str())) return 1;
       return all_ok ? 0 : 1;
     }
 

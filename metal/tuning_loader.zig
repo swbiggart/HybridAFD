@@ -6,7 +6,32 @@
 //! Pure std-only schema validation & exact-then-nearest single-shape JSON loading
 //! live in `metal/common/tuning.zig` (unit-tested on Linux & macOS CI).
 const std = @import("std");
-const mtl = @import("metal");
+const builtin = @import("builtin");
+const mtl = if (builtin.is_test) struct {
+    pub const Device = struct { id: usize = 0 };
+    pub const Library = struct { id: usize = 0 };
+    pub const Pipeline = struct {
+        id: usize = 0,
+        pub fn deinit(_: Pipeline) void {}
+    };
+    pub const objc = struct {
+        pub const Id = usize;
+        pub fn class(_: []const u8) Id {
+            return 0;
+        }
+        pub fn string(_: []const u8) Id {
+            return 0;
+        }
+        pub fn release(_: Id) void {}
+        pub fn errorText(_: ?Id) []const u8 {
+            return "";
+        }
+        pub fn msg(comptime Ret: type, _: anytype, _: []const u8, _: anytype) Ret {
+            if (Ret == void) return;
+            return @as(Ret, undefined);
+        }
+    };
+} else @import("metal");
 const tuning_mod = @import("common/tuning.zig");
 
 const Allocator = std.mem.Allocator;
@@ -184,6 +209,7 @@ pub const SpecializedTable = struct {
             tuning.dc_buckets[0..tuning.dc_len]
         else
             tuning.gu_buckets[0..tuning.gu_len];
+        if (src_buckets.len > MAX_BUCKETS) return error.PipelineBuild;
 
         if (src_buckets.len == 0) {
             const def = defaultBucket(tuning.quantSlug(), is_down);
@@ -272,97 +298,48 @@ pub const RuntimeModelDims = struct {
         return ((self.moe_layer_mask >> @intCast(li)) & 1) != 0;
     }
 
-    fn extractObject(haystack: []const u8, key: []const u8) ?[]const u8 {
-        var pat_buf: [64]u8 = undefined;
-        if (key.len + 2 > pat_buf.len) return null;
-        pat_buf[0] = '"';
-        @memcpy(pat_buf[1 .. 1 + key.len], key);
-        pat_buf[1 + key.len] = '"';
-        const k = std.mem.indexOf(u8, haystack, pat_buf[0 .. key.len + 2]) orelse return null;
-        var i = k + key.len + 2;
-        while (i < haystack.len and haystack[i] != ':') : (i += 1) {}
-        if (i >= haystack.len) return null;
-        i += 1;
-        while (i < haystack.len and haystack[i] != '{') : (i += 1) {}
-        if (i >= haystack.len) return null;
-        const start = i;
-        var depth: i32 = 0;
-        var in_str = false;
-        while (i < haystack.len) : (i += 1) {
-            const c = haystack[i];
-            if (c == '"' and (i == 0 or haystack[i - 1] != '\\')) {
-                in_str = !in_str;
-            } else if (!in_str) {
-                if (c == '{') {
-                    depth += 1;
-                } else if (c == '}') {
-                    depth -= 1;
-                    if (depth == 0) return haystack[start .. i + 1];
-                }
-            }
-        }
-        return null;
-    }
-
-    fn parseJsonFloat(haystack: []const u8, key: []const u8) ?f32 {
-        var pat_buf: [64]u8 = undefined;
-        if (key.len + 2 > pat_buf.len) return null;
-        pat_buf[0] = '"';
-        @memcpy(pat_buf[1 .. 1 + key.len], key);
-        pat_buf[1 + key.len] = '"';
-        const k = std.mem.indexOf(u8, haystack, pat_buf[0 .. key.len + 2]) orelse return null;
-        var i = k + key.len + 2;
-        while (i < haystack.len and haystack[i] != ':') : (i += 1) {}
-        if (i >= haystack.len) return null;
-        i += 1;
-        while (i < haystack.len and (haystack[i] == ' ' or haystack[i] == '\t' or haystack[i] == '\n' or haystack[i] == '\r')) : (i += 1) {}
-        const start = i;
-        while (i < haystack.len) : (i += 1) {
-            const c = haystack[i];
-            const ok = (c >= '0' and c <= '9') or c == '.' or c == '-' or c == '+' or c == 'e' or c == 'E';
-            if (!ok) break;
-        }
-        if (i == start) return null;
-        return std.fmt.parseFloat(f32, haystack[start..i]) catch null;
+    fn parseTopLevelF32(obj: []const u8, key: []const u8) ?f32 {
+        const v = TuningConfig.parseTopLevelJsonFloat(obj, key) orelse return null;
+        return @floatCast(v);
     }
 
     pub fn parseFromJson(text: []const u8) RuntimeModelDims {
-        const sub = extractObject(text, "text_config") orelse text;
+        const sub = TuningConfig.extractTopLevelObject(text, "text_config") orelse text;
         var d: RuntimeModelDims = .{};
-        d.num_layers = TuningConfig.parseJsonUint(sub, "num_hidden_layers") orelse
-            TuningConfig.parseJsonUint(text, "num_hidden_layers") orelse 0;
-        d.hidden = TuningConfig.parseJsonUint(sub, "moe_latent_size") orelse
-            TuningConfig.parseJsonUint(text, "moe_latent_size") orelse
-            TuningConfig.parseJsonUint(sub, "hidden_size") orelse
-            TuningConfig.parseJsonUint(text, "hidden_size") orelse 0;
-        d.inter = TuningConfig.parseJsonUint(sub, "moe_intermediate_size") orelse
-            TuningConfig.parseJsonUint(text, "moe_intermediate_size") orelse
-            TuningConfig.parseJsonUint(sub, "intermediate_size") orelse
-            TuningConfig.parseJsonUint(text, "intermediate_size") orelse 0;
-        d.experts = TuningConfig.parseJsonUint(sub, "n_routed_experts") orelse
-            TuningConfig.parseJsonUint(sub, "num_local_experts") orelse
-            TuningConfig.parseJsonUint(sub, "num_experts") orelse
-            TuningConfig.parseJsonUint(text, "n_routed_experts") orelse
-            TuningConfig.parseJsonUint(text, "num_local_experts") orelse
-            TuningConfig.parseJsonUint(text, "num_experts") orelse 0;
-        d.topk = TuningConfig.parseJsonUint(sub, "num_experts_per_tok") orelse
-            TuningConfig.parseJsonUint(text, "num_experts_per_tok") orelse 0;
-        d.vocab_size = TuningConfig.parseJsonUint(sub, "vocab_size") orelse
-            TuningConfig.parseJsonUint(text, "vocab_size") orelse 0;
-        if (parseJsonFloat(sub, "routed_scaling_factor") orelse parseJsonFloat(text, "routed_scaling_factor")) |rs| {
+        d.num_layers = TuningConfig.parseTopLevelJsonUint(sub, "num_hidden_layers") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "num_hidden_layers") orelse 0;
+        d.hidden = TuningConfig.parseTopLevelJsonUint(sub, "moe_latent_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "moe_latent_size") orelse
+            TuningConfig.parseTopLevelJsonUint(sub, "hidden_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "hidden_size") orelse 0;
+        d.inter = TuningConfig.parseTopLevelJsonUint(sub, "moe_intermediate_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "moe_intermediate_size") orelse
+            TuningConfig.parseTopLevelJsonUint(sub, "intermediate_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "intermediate_size") orelse 0;
+        d.experts = TuningConfig.parseTopLevelJsonUint(sub, "n_routed_experts") orelse
+            TuningConfig.parseTopLevelJsonUint(sub, "num_local_experts") orelse
+            TuningConfig.parseTopLevelJsonUint(sub, "num_experts") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "n_routed_experts") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "num_local_experts") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "num_experts") orelse 0;
+        d.topk = TuningConfig.parseTopLevelJsonUint(sub, "num_experts_per_tok") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "num_experts_per_tok") orelse 0;
+        d.vocab_size = TuningConfig.parseTopLevelJsonUint(sub, "vocab_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "vocab_size") orelse 0;
+        if (parseTopLevelF32(sub, "routed_scaling_factor") orelse parseTopLevelF32(text, "routed_scaling_factor")) |rs| {
             d.routed_scale = rs;
         }
-        if (parseJsonFloat(sub, "swiglu_alpha") orelse parseJsonFloat(text, "swiglu_alpha")) |sa| {
+        if (parseTopLevelF32(sub, "swiglu_alpha") orelse parseTopLevelF32(text, "swiglu_alpha")) |sa| {
             d.swiglu_alpha = sa;
         }
-        if (parseJsonFloat(sub, "swiglu_limit") orelse parseJsonFloat(text, "swiglu_limit")) |sl| {
+        if (parseTopLevelF32(sub, "swiglu_limit") orelse parseTopLevelF32(text, "swiglu_limit")) |sl| {
             d.swiglu_limit = sl;
         }
         if (std.mem.indexOf(u8, text, "NVFP4") != null or std.mem.indexOf(u8, text, "nvfp4") != null) {
             d.is_nvfp4 = true;
         }
-        if (TuningConfig.parseJsonStr(sub, "hybrid_override_pattern") orelse
-            TuningConfig.parseJsonStr(text, "hybrid_override_pattern")) |pat|
+        if (TuningConfig.parseTopLevelJsonStr(sub, "hybrid_override_pattern") orelse
+            TuningConfig.parseTopLevelJsonStr(text, "hybrid_override_pattern")) |pat|
         {
             if (pat.len > 0) {
                 d.has_layer_pattern = true;
@@ -373,10 +350,10 @@ pub const RuntimeModelDims = struct {
                 d.moe_layer_mask = mask;
             }
         }
-        const mlp_act = TuningConfig.parseJsonStr(sub, "mlp_hidden_act") orelse
-            TuningConfig.parseJsonStr(text, "mlp_hidden_act") orelse "";
-        const mtype = TuningConfig.parseJsonStr(sub, "model_type") orelse
-            TuningConfig.parseJsonStr(text, "model_type") orelse "";
+        const mlp_act = TuningConfig.parseTopLevelJsonStr(sub, "mlp_hidden_act") orelse
+            TuningConfig.parseTopLevelJsonStr(text, "mlp_hidden_act") orelse "";
+        const mtype = TuningConfig.parseTopLevelJsonStr(sub, "model_type") orelse
+            TuningConfig.parseTopLevelJsonStr(text, "model_type") orelse "";
         if (std.mem.eql(u8, mlp_act, "relu2")) {
             d.act_mode = 3;
             d.no_gate = true;
@@ -406,3 +383,99 @@ pub const RuntimeModelDims = struct {
         return d;
     }
 };
+
+// ============================================================================
+// Standalone CPU-Only Contract Tests (`zig test -lc metal/tuning_loader.zig`)
+// ============================================================================
+
+test "tuning_loader: nested batch, candidates parity_ok=false, and nested nax_min_rows/xmma_decode scoping" {
+    const doc =
+        \\{
+        \\  "schema": "hybridafd.tuning.v1",
+        \\  "chip_slug": "apple_m5_ultra",
+        \\  "gpu_cores": 80,
+        \\  "quant": "nvfp4_g16",
+        \\  "provenance": {
+        \\    "nax_min_rows": 9999,
+        \\    "xmma_decode": true
+        \\  },
+        \\  "entries": [
+        \\    {
+        \\      "shape": "minimax_m3",
+        \\      "op": "gate_up_glu",
+        \\      "stats": {"batch": 999},
+        \\      "candidates": [
+        \\        {"batch": 999, "parity_ok": false, "sg_per_tg": 8, "rps": 8, "k_unroll": 2, "stage_x": 0}
+        \\      ],
+        \\      "batch": 8,
+        \\      "cfg": {"sg_per_tg": 2, "rps": 2, "k_unroll": 1, "stage_x": 0},
+        \\      "parity_ok": true
+        \\    }
+        \\  ]
+        \\}
+    ;
+    const cfg = TuningConfig.parseFromJsonEx(doc, "loader_scoped.json", "nvfp4", "minimax_m3", .{ .expected_gpu_cores = 80 });
+    try std.testing.expect(cfg.loaded);
+    try std.testing.expectEqual(@as(usize, 1), cfg.gu_len);
+    try std.testing.expectEqual(@as(u32, 8), cfg.gu_buckets[0].batch);
+    try std.testing.expectEqual(@as(u32, 2), cfg.gu_buckets[0].sg_per_tg);
+    try std.testing.expectEqual(@as(?u32, null), cfg.nax_min_rows);
+    try std.testing.expectEqual(@as(?bool, null), cfg.xmma_decode);
+}
+
+test "tuning_loader: unknown/v2 schema and gpu_cores mismatch fail closed" {
+    const v2_doc =
+        "{\"schema\": \"hybridafd.tuning." ++ "v2\", \"chip_slug\": \"apple_m5_ultra\", \"gpu_cores\": 80, \"quant\": \"mxfp4_g32\", \"entries\": [" ++
+        "{\"shape\": \"dsv41\", \"op\": \"gate_up_glu\", \"batch\": 1, \"cfg\": {\"sg_per_tg\": 2, \"rps\": 2, \"k_unroll\": 1, \"stage_x\": 0}, \"parity_ok\": true}" ++
+        "]}";
+    try std.testing.expect(!TuningConfig.parseFromJson(v2_doc, "v2.json", "mxfp4", "dsv41").loaded);
+
+    const cores_doc =
+        \\{
+        \\  "schema": "hybridafd.tuning.v1",
+        \\  "chip_slug": "apple_m5_max",
+        \\  "gpu_cores": 40,
+        \\  "quant": "mxfp4_g32",
+        \\  "entries": [
+        \\    {"shape": "dsv41", "op": "gate_up_glu", "batch": 1, "cfg": {"sg_per_tg": 2, "rps": 2, "k_unroll": 1, "stage_x": 0}, "parity_ok": true}
+        \\  ]
+        \\}
+    ;
+    try std.testing.expect(!TuningConfig.parseFromJsonEx(cores_doc, "40c.json", "mxfp4", "dsv41", .{ .expected_gpu_cores = 32 }).loaded);
+    try std.testing.expect(TuningConfig.parseFromJsonEx(cores_doc, "40c.json", "mxfp4", "dsv41", .{ .expected_gpu_cores = 40 }).loaded);
+}
+
+test "tuning_loader: RuntimeModelDims depth-scoping ignores nested vision_config decoys" {
+    const cfg_json =
+        \\{
+        \\  "vision_config": {
+        \\    "num_hidden_layers": 27,
+        \\    "hidden_size": 1152,
+        \\    "intermediate_size": 4304,
+        \\    "num_experts": 999,
+        \\    "model_type": "vision_decoy",
+        \\    "mlp_hidden_act": "relu2",
+        \\    "text_config": {"hidden_size": 111}
+        \\  },
+        \\  "text_config": {
+        \\    "num_hidden_layers": 40,
+        \\    "hidden_size": 2048,
+        \\    "moe_intermediate_size": 512,
+        \\    "num_experts": 256,
+        \\    "num_experts_per_tok": 8,
+        \\    "vocab_size": 248320,
+        \\    "model_type": "qwen3_5_moe_text",
+        \\    "routed_scaling_factor": 1.0
+        \\  }
+        \\}
+    ;
+    const dims = RuntimeModelDims.parseFromJson(cfg_json);
+    try std.testing.expectEqual(@as(u32, 40), dims.num_layers);
+    try std.testing.expectEqual(@as(u32, 2048), dims.hidden);
+    try std.testing.expectEqual(@as(u32, 512), dims.inter);
+    try std.testing.expectEqual(@as(u32, 256), dims.experts);
+    try std.testing.expectEqual(@as(u32, 8), dims.topk);
+    try std.testing.expectEqual(@as(u32, 248320), dims.vocab_size);
+    try std.testing.expect(!dims.no_gate);
+    try std.testing.expectEqual(@as(u32, 0), dims.act_mode);
+}

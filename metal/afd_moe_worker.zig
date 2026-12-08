@@ -13,11 +13,13 @@ const tuning_loader = @import("tuning_loader.zig");
 const wire_safety = @import("wire_safety.zig");
 const ep_rdma = @import("ep_rdma.zig");
 const common_wire = @import("common/wire.zig");
+const common_version = @import("common/version.zig");
 const common_auth = @import("common/auth.zig");
 const common_zstd = @import("common/zstd_bounded.zig");
 const common_stats = @import("common/stats.zig");
 const common_keep_hot = @import("common/keep_hot.zig");
 const pso_spec = @import("common/pso_spec.zig");
+const hf_direct = @import("common/hf_direct_loader.zig");
 
 pub const tf_metal4 = true;
 
@@ -76,8 +78,14 @@ const FP4_COMMON_MSL: []const u8 = @embedFile("kernels/fp4_common.metal");
 const ROW_STREAM_SKELETON_MSL: []const u8 = @embedFile("kernels/row_stream_moe_skeleton.metal");
 const CODEC_MXFP4_MSL: []const u8 = @embedFile("kernels/codecs/mxfp4.metal");
 const CODEC_NVFP4_MSL: []const u8 = @embedFile("kernels/codecs/nvfp4.metal");
+const CODEC_FP8_MSL: []const u8 = @embedFile("kernels/codecs/fp8.metal");
+const CODEC_BF16_MSL: []const u8 = @embedFile("kernels/codecs/bf16.metal");
 const MXFP4_TUNED_MSL: []const u8 = @embedFile("kernels/mxfp4_moe.metal");
 const NVFP4_TUNED_MSL: []const u8 = @embedFile("kernels/nvfp4_moe.metal");
+const FP8_TUNED_MSL: []const u8 = @embedFile("kernels/fp8_moe.metal");
+const BF16_TUNED_MSL: []const u8 = @embedFile("kernels/bf16_moe.metal");
+const NAX_FRAG_MSL: []const u8 = @embedFile("kernels/common/nax_frag.metal");
+const QWEN4_PREFILL_GEMM_MSL: []const u8 = @embedFile("kernels/qwen4_prefill_gemm.metal");
 
 fn expandFp4Includes(a: Allocator, src: []const u8) ![]u8 {
     const entries = [_]pso_spec.IncludeEntry{
@@ -85,6 +93,8 @@ fn expandFp4Includes(a: Allocator, src: []const u8) ![]u8 {
         .{ .name = "row_stream_moe_skeleton.metal", .content = ROW_STREAM_SKELETON_MSL },
         .{ .name = "codecs/mxfp4.metal", .content = CODEC_MXFP4_MSL },
         .{ .name = "codecs/nvfp4.metal", .content = CODEC_NVFP4_MSL },
+        .{ .name = "codecs/fp8.metal", .content = CODEC_FP8_MSL },
+        .{ .name = "codecs/bf16.metal", .content = CODEC_BF16_MSL },
     };
     return pso_spec.expandMslIncludes(a, src, &entries);
 }
@@ -92,15 +102,38 @@ fn expandFp4Includes(a: Allocator, src: []const u8) ![]u8 {
 pub const AFD_QUANT_MXFP4: u32 = common_wire.AFD_QUANT_MXFP4;
 pub const AFD_QUANT_NVFP4: u32 = common_wire.AFD_QUANT_NVFP4;
 pub const AFD_QUANT_FP8B128: u32 = common_wire.AFD_QUANT_FP8B128;
+pub const AFD_QUANT_BF16: u32 = common_wire.AFD_QUANT_BF16;
 
 const Fp4Mode = enum(u32) {
     mxfp4 = AFD_QUANT_MXFP4,
     nvfp4 = AFD_QUANT_NVFP4,
+    fp8b128 = AFD_QUANT_FP8B128,
+    bf16 = AFD_QUANT_BF16,
 
     fn slug(self: Fp4Mode) []const u8 {
         return switch (self) {
             .mxfp4 => "mxfp4",
             .nvfp4 => "nvfp4",
+            .fp8b128 => "fp8",
+            .bf16 => "bf16",
+        };
+    }
+
+    fn codecSpec(self: Fp4Mode) pso_spec.Codec {
+        return switch (self) {
+            .mxfp4 => .mxfp4,
+            .nvfp4 => .nvfp4,
+            .fp8b128 => .fp8b128,
+            .bf16 => .bf16,
+        };
+    }
+
+    fn toDirectQuant(self: Fp4Mode) hf_direct.QuantKind {
+        return switch (self) {
+            .mxfp4 => .mxfp4,
+            .nvfp4 => .nvfp4,
+            .fp8b128 => .fp8,
+            .bf16 => .bf16,
         };
     }
 
@@ -113,47 +146,14 @@ const Fp4Mode = enum(u32) {
                 "moe_d2304_i1152_softcap"
             else
                 "minimax_m3",
+            .fp8b128, .bf16 => "qwen4_35b",
         };
     }
 };
 
-const FusedArgs = extern struct {
-    hidden: u32,
-    inter: u32,
-    e_start: u32,
-    e_count: u32,
-    topk: u32,
-    n_rows: u32,
-    scale_g: f32,
-    scale_u: f32,
-    scale_d: f32,
-};
-
-const GroupedTile = extern struct {
-    expert: u32,
-    offset: u32,
-    count: u32,
-    pad: u32 = 0,
-};
-
-const GroupedArgs = extern struct {
-    hidden: u32,
-    inter: u32,
-    e_start: u32,
-    e_count: u32,
-    topk: u32,
-    n_rows: u32,
-    n_tiles: u32,
-    act_mode: u32,
-    scale_g: f32,
-    scale_u: f32,
-    scale_d: f32,
-    act_limit: f32,
-    act_alpha: f32 = 1.702,
-    pad0: u32 = 0,
-    pad1: u32 = 0,
-    pad2: u32 = 0,
-};
+const FusedArgs = pso_spec.FusedArgs;
+const GroupedTile = pso_spec.GroupedTile;
+const GroupedArgs = pso_spec.GroupedArgs;
 
 const AFD_WIRE_MAGIC = common_wire.AFD_WIRE_MAGIC;
 const AFD3_WIRE_MAGIC = common_wire.AFD3_WIRE_MAGIC;
@@ -165,10 +165,15 @@ const AFD_OP_RESET_STATS = common_wire.AFD_OP_RESET_STATS;
 const AFD_OP_MODEL_INFO = common_wire.AFD_OP_MODEL_INFO;
 const AFD_OP_WORKER_INFO = common_wire.AFD_OP_WORKER_INFO;
 const AFD_OP_HELLO = common_wire.AFD_OP_HELLO;
+const AFD_OP_BENCH_PROBE = common_wire.AFD_OP_BENCH_PROBE;
+const AFD_OP_TUNING_DIGEST = common_wire.AFD_OP_TUNING_DIGEST;
 const AFD_OP_ERR = common_wire.AFD_OP_ERR;
 
 const AFD_STATUS_OK = common_wire.AFD_STATUS_OK;
 const AFD_STATUS_UNAUTHORIZED = common_wire.AFD_STATUS_UNAUTHORIZED;
+const AFD_STATUS_INVALID_REQ = common_wire.AFD_STATUS_INVALID_REQ;
+const AFD_STATUS_INTERNAL_ERR = common_wire.AFD_STATUS_INTERNAL_ERR;
+const AFD_STATUS_BUSY = common_wire.AFD_STATUS_BUSY;
 
 const AFD_FLAG_ZSTD_SHUFFLE = common_wire.AFD_FLAG_ZSTD_SHUFFLE;
 const AFD_FLAG_PREFILL = common_wire.AFD_FLAG_PREFILL;
@@ -181,12 +186,24 @@ const AFD_FLAG_PARTIAL_ALL_ZERO = common_wire.AFD_FLAG_PARTIAL_ALL_ZERO;
 const AFD_FP8_WIRE_MIN_ROWS = common_wire.AFD_FP8_WIRE_MIN_ROWS;
 const AFD_HELLO_MAX_TOKEN_LEN = common_wire.AFD_HELLO_MAX_TOKEN_LEN;
 const AFD_MAX_CTRL_PAYLOAD = common_wire.AFD_MAX_CTRL_PAYLOAD;
+const AFD_MAX_BENCH_PROBE_BYTES = common_wire.AFD_MAX_BENCH_PROBE_BYTES;
+const AFD_PROBE_IDLE_WINDOW_NS = common_wire.AFD_PROBE_IDLE_WINDOW_NS;
+const AFD_TUNING_DIGEST_MAX_REQ_LEN = common_wire.AFD_TUNING_DIGEST_MAX_REQ_LEN;
 const AFD_CAP_FP8_WIRE = common_wire.AFD_CAP_FP8_WIRE;
 const AFD_CAP_GROUPED_PREFILL = common_wire.AFD_CAP_GROUPED_PREFILL;
 const AFD_CAP_PINGPONG = common_wire.AFD_CAP_PINGPONG;
 const AFD_CAP_WORKER_INFO = common_wire.AFD_CAP_WORKER_INFO;
 const AFD_CAP_AUTH_REQUIRED = common_wire.AFD_CAP_AUTH_REQUIRED;
 const AFD_CAP_DUAL_STRIPED = common_wire.AFD_CAP_DUAL_STRIPED;
+const AFD_CAP_BENCH_PROBE = common_wire.AFD_CAP_BENCH_PROBE;
+const AFD_CAP_TUNING_DIGEST = common_wire.AFD_CAP_TUNING_DIGEST;
+const AFD_CAP_PROBE_ONLY = common_wire.AFD_CAP_PROBE_ONLY;
+
+const AFD_BENCH_PROBE_ECHO_RTT = common_wire.AFD_BENCH_PROBE_ECHO_RTT;
+const AFD_BENCH_PROBE_UPLINK_SINK = common_wire.AFD_BENCH_PROBE_UPLINK_SINK;
+const AFD_BENCH_PROBE_DOWNLINK_SRC = common_wire.AFD_BENCH_PROBE_DOWNLINK_SRC;
+const AFD_BENCH_PROBE_BIDIR_ECHO = common_wire.AFD_BENCH_PROBE_BIDIR_ECHO;
+const AFD_BENCH_PROBE_FLAG_TOUCH = common_wire.AFD_BENCH_PROBE_FLAG_TOUCH;
 
 const MAX_DECODE_ROWS: u32 = 128;
 const MAX_PREFILL_ROWS: u32 = 2688;
@@ -195,21 +212,12 @@ const MAX_CONCURRENT_CONNS: u32 = 16;
 const GRP_TILE_BM: u32 = 8;
 const MMA_TILE_BM: u32 = 32;
 
-const Fp4ExpertPtrs = extern struct {
-    wg: u64,
-    sg: u64,
-    wu: u64,
-    su: u64,
-    wd: u64,
-    sd: u64,
-    s2_g: f32,
-    s2_u: f32,
-    s2_d: f32,
-    pad: f32 = 0.0,
-};
+const Fp4ExpertPtrs = pso_spec.Fp4ExpertPtrs;
 
 const Afd3HealthResp = common_wire.Afd3HealthResp;
 const ModelInfoResp = common_wire.ModelInfoResp;
+const BenchProbeReq = common_wire.BenchProbeReq;
+const BenchProbeResp = common_wire.BenchProbeResp;
 const KEEPHOT_MSL = common_keep_hot.KEEPHOT_MSL;
 
 const WireHdr = common_wire.WireHdr;
@@ -311,6 +319,7 @@ const RoutedLayer = struct {
         const w_names: [3][]const u8 = .{ "w1", "w3", "w2" };
         const p_names: [3][]const u8 = .{ "gate_proj", "up_proj", "down_proj" };
         const prefixes = [_][]const u8{
+            "model.language_model.layers.{d}.mlp.experts.{d}.{s}.{s}",
             "language_model.model.layers.{d}.block_sparse_moe.experts.{d}.{s}.{s}",
             "backbone.layers.{d}.mixer.experts.{d}.{s}.{s}",
             "model.layers.{d}.mlp.experts.{d}.{s}.{s}",
@@ -365,16 +374,20 @@ const RoutedLayer = struct {
 
         for (0..E) |ei| {
             const e: u32 = @intCast(ei);
+            const scale_kind: []const u8 = if (fp4_mode == .fp8b128) "weight_scale_inv" else "weight_scale";
+            const need_scale = (fp4_mode != .bf16);
             const g_w = if (dims.no_gate) null else lookupExpertTensor(pack, layer, e, 0, "weight", &name_buf);
-            const g_s = if (dims.no_gate) null else lookupExpertTensor(pack, layer, e, 0, "weight_scale", &name_buf);
-            if (!dims.no_gate and (g_w == null or g_s == null)) return error.MissingExpertTensor;
+            const g_s = if (dims.no_gate or !need_scale) null else (lookupExpertTensor(pack, layer, e, 0, scale_kind, &name_buf) orelse lookupExpertTensor(pack, layer, e, 0, "weight_scale", &name_buf));
+            if (!dims.no_gate and (g_w == null or (need_scale and g_s == null))) return error.MissingExpertTensor;
+            const u_s = if (!need_scale) null else (lookupExpertTensor(pack, layer, e, 1, scale_kind, &name_buf) orelse lookupExpertTensor(pack, layer, e, 1, "weight_scale", &name_buf) orelse return error.MissingExpertTensor);
+            const d_s = if (!need_scale) null else (lookupExpertTensor(pack, layer, e, 2, scale_kind, &name_buf) orelse lookupExpertTensor(pack, layer, e, 2, "weight_scale", &name_buf) orelse return error.MissingExpertTensor);
             const infos = [6]?host.pack.Info{
                 g_w,
                 g_s,
                 lookupExpertTensor(pack, layer, e, 1, "weight", &name_buf) orelse return error.MissingExpertTensor,
-                lookupExpertTensor(pack, layer, e, 1, "weight_scale", &name_buf) orelse return error.MissingExpertTensor,
+                u_s,
                 lookupExpertTensor(pack, layer, e, 2, "weight", &name_buf) orelse return error.MissingExpertTensor,
-                lookupExpertTensor(pack, layer, e, 2, "weight_scale", &name_buf) orelse return error.MissingExpertTensor,
+                d_s,
             };
             for (infos, 0..) |opt_info, si| {
                 const info = opt_info orelse {
@@ -442,9 +455,9 @@ const RoutedLayer = struct {
             ep.wg = if (slots[ei][0].off == std.math.maxInt(usize)) 0 else (slots[ei][0].buf orelse arena).gpuAddress() + slots[ei][0].off;
             ep.sg = if (slots[ei][1].off == std.math.maxInt(usize)) 0 else (slots[ei][1].buf orelse arena).gpuAddress() + slots[ei][1].off;
             ep.wu = (slots[ei][2].buf orelse arena).gpuAddress() + slots[ei][2].off;
-            ep.su = (slots[ei][3].buf orelse arena).gpuAddress() + slots[ei][3].off;
+            ep.su = if (slots[ei][3].off == std.math.maxInt(usize)) 0 else (slots[ei][3].buf orelse arena).gpuAddress() + slots[ei][3].off;
             ep.wd = (slots[ei][4].buf orelse arena).gpuAddress() + slots[ei][4].off;
-            ep.sd = (slots[ei][5].buf orelse arena).gpuAddress() + slots[ei][5].off;
+            ep.sd = if (slots[ei][5].off == std.math.maxInt(usize)) 0 else (slots[ei][5].buf orelse arena).gpuAddress() + slots[ei][5].off;
             dst_ptrs[ei] = ep;
         }
         out.arena = arena;
@@ -453,6 +466,319 @@ const RoutedLayer = struct {
         out.addBacking(arena);
         out.addBacking(ptrs_buf);
         return out;
+    }
+
+    fn loadContiguousStacked(a: Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, layer: u32, map: *mapped.Map, fp4_mode: Fp4Mode, dims: RuntimeModelDims) !RoutedLayer {
+        var name_buf: [128]u8 = undefined;
+        const need_scale = (fp4_mode != .bf16);
+        const keys = [6][]const u8{ "w1_weight", "w1_scale", "w3_weight", "w3_scale", "w2_weight", "w2_scale" };
+        const E: u64 = dims.experts;
+        const H: u64 = dims.hidden;
+        const I: u64 = dims.inter;
+        const w_elem: u64 = if (fp4_mode == .bf16) 2 else 1;
+        const exp_w_bytes: u64 = E * I * H * w_elem;
+        const exp_s_bytes: u64 = E * ((I + 127) / 128) * ((H + 127) / 128) * 4;
+        var infos: [6]?host.pack.Info = @splat(null);
+        for (keys, 0..) |k, si| {
+            if ((si % 2 == 1) and !need_scale) continue;
+            const full = try std.fmt.bufPrint(&name_buf, "layers.{d}.{s}", .{ layer, k });
+            const info = pack.names.get(full) orelse return error.MissingExpertTensor;
+            if (si % 2 == 0) {
+                const want_dtype = if (fp4_mode == .bf16) host.pack.DType.bf16 else host.pack.DType.f8_e4m3;
+                if (info.dtype != want_dtype) return error.QuantModeMismatch;
+                if (info.nbytes != exp_w_bytes) return error.UnexpectedExpertTensorShape;
+            } else {
+                if (info.dtype != .f32) return error.QuantModeMismatch;
+                if (info.nbytes != exp_s_bytes) return error.UnexpectedExpertTensorShape;
+            }
+            infos[si] = info;
+        }
+
+        const CopyItem = struct { info: host.pack.Info, off: usize };
+        var copies: std.ArrayList(CopyItem) = .empty;
+        defer copies.deinit(a);
+        var arena_bytes: usize = 0;
+
+        var out: RoutedLayer = .{
+            .layer = layer,
+            .arena = undefined,
+            .table = undefined,
+        };
+        const PlaceSlot = struct { buf: ?mtl.Buffer, off: usize };
+        var slots: [6]PlaceSlot = @splat(.{ .buf = null, .off = 0 });
+
+        for (infos, 0..) |opt_info, si| {
+            const info = opt_info orelse continue;
+            const al: u32 = if (si % 2 == 0) 16 else 4;
+            if (try map.place(info, al)) |pl| {
+                slots[si] = .{ .buf = pl.buf, .off = pl.off };
+                out.addBacking(pl.buf);
+            } else {
+                const aligned = align256(arena_bytes);
+                try copies.append(a, .{ .info = info, .off = aligned });
+                slots[si] = .{ .buf = null, .off = aligned };
+                arena_bytes = aligned + info.nbytes;
+            }
+        }
+
+        const arena = try device.buffer(@max(arena_bytes, 256), mtl.ResourceOptions.shared);
+        errdefer arena.deinit();
+        if (copies.items.len > 0) {
+            var path_buf: [1024]u8 = undefined;
+            for (copies.items) |it| {
+                const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pack.dir, pack.files.items[it.info.file] });
+                const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+                defer f.close(io);
+                _ = try f.readPositionalAll(io, arena.contents()[it.off .. it.off + it.info.nbytes], it.info.start);
+            }
+        }
+        const table = try device.buffer(256, mtl.ResourceOptions.shared);
+        errdefer table.deinit();
+
+        out.arena = arena;
+        out.table = table;
+        out.contig = .{
+            .wg_buf = slots[0].buf orelse arena,
+            .wg_off = slots[0].off,
+            .sg_buf = if (need_scale) (slots[1].buf orelse arena) else table,
+            .sg_off = if (need_scale) slots[1].off else 0,
+            .wu_buf = slots[2].buf orelse arena,
+            .wu_off = slots[2].off,
+            .su_buf = if (need_scale) (slots[3].buf orelse arena) else table,
+            .su_off = if (need_scale) slots[3].off else 0,
+            .wd_buf = slots[4].buf orelse arena,
+            .wd_off = slots[4].off,
+            .sd_buf = if (need_scale) (slots[5].buf orelse arena) else table,
+            .sd_off = if (need_scale) slots[5].off else 0,
+        };
+        out.addBacking(arena);
+        out.addBacking(table);
+        return out;
+    }
+
+    fn loadDirectHf(
+        a: Allocator,
+        device: mtl.Device,
+        pack: *const Pack,
+        layout: hf_direct.Layout,
+        layer: u32,
+        fp4_mode: Fp4Mode,
+        dims: RuntimeModelDims,
+        ep: EpPartition,
+        load_threads: u32,
+        progress: ?*hf_direct.LoadProgress,
+    ) !RoutedLayer {
+        const quant = fp4_mode.toDirectQuant();
+        const ddims: hf_direct.Dims = .{
+            .experts = dims.experts,
+            .hidden = dims.hidden,
+            .inter = dims.inter,
+            .no_gate = dims.no_gate,
+        };
+        const ep_range: hf_direct.ExpertRange = .{ .first = ep.first, .last = ep.last };
+        const plan = try hf_direct.planLayerBytes(quant, ddims, ep_range);
+        const arena = try device.buffer(plan.total_bytes, mtl.ResourceOptions.shared);
+        errdefer arena.deinit();
+
+        const owned: usize = plan.owned_experts;
+        var s2_g: ?[]f32 = null;
+        var s2_u: ?[]f32 = null;
+        var s2_d: ?[]f32 = null;
+        if (fp4_mode == .nvfp4) {
+            if (!dims.no_gate) s2_g = try a.alloc(f32, owned);
+            s2_u = try a.alloc(f32, owned);
+            s2_d = try a.alloc(f32, owned);
+        }
+        defer {
+            if (s2_g) |b| a.free(b);
+            if (s2_u) |b| a.free(b);
+            if (s2_d) |b| a.free(b);
+        }
+
+        const slices = plan.bindSlices(arena.contents()[0..plan.total_bytes], s2_g, s2_u, s2_d);
+        try hf_direct.readLayer(a, pack, layout, quant, layer, ddims, slices, .{
+            .num_threads = load_threads,
+            .ep = ep_range,
+            .progress = progress,
+        });
+
+        const arena_gpu = arena.gpuAddress();
+        if (fp4_mode == .bf16 or fp4_mode == .fp8b128) {
+            const table = try device.buffer(256, mtl.ResourceOptions.shared);
+            errdefer table.deinit();
+            const need_scale = (fp4_mode == .fp8b128);
+            var out: RoutedLayer = .{
+                .layer = layer,
+                .arena = arena,
+                .table = table,
+                .contig = .{
+                    .wg_buf = arena,
+                    .wg_off = plan.wg_off,
+                    .sg_buf = if (need_scale) arena else table,
+                    .sg_off = if (need_scale) plan.sg_off else 0,
+                    .wu_buf = arena,
+                    .wu_off = plan.wu_off,
+                    .su_buf = if (need_scale) arena else table,
+                    .su_off = if (need_scale) plan.su_off else 0,
+                    .wd_buf = arena,
+                    .wd_off = plan.wd_off,
+                    .sd_buf = if (need_scale) arena else table,
+                    .sd_off = if (need_scale) plan.sd_off else 0,
+                },
+            };
+            out.addBacking(arena);
+            out.addBacking(table);
+            return out;
+        }
+
+        if (fp4_mode == .mxfp4) {
+            const table = try device.buffer(@as(usize, dims.experts) * @sizeOf(ex.ExpertPtrs), mtl.ResourceOptions.shared);
+            errdefer table.deinit();
+            for (table.slice(ex.ExpertPtrs, dims.experts), 0..) |*t, ei| {
+                const e_u32: u32 = @intCast(ei);
+                if (!ep.ownsExpert(e_u32)) {
+                    t.* = .{ .w1p = 0, .w1s = 0, .w3p = 0, .w3s = 0, .w2p = 0, .w2s = 0 };
+                    continue;
+                }
+                const le: usize = e_u32 - ep.first;
+                t.* = .{
+                    .w1p = arena_gpu + plan.wg_off + le * plan.gu_w_stride,
+                    .w1s = arena_gpu + plan.sg_off + le * plan.gu_s_stride,
+                    .w3p = arena_gpu + plan.wu_off + le * plan.gu_w_stride,
+                    .w3s = arena_gpu + plan.su_off + le * plan.gu_s_stride,
+                    .w2p = arena_gpu + plan.wd_off + le * plan.dn_w_stride,
+                    .w2s = arena_gpu + plan.sd_off + le * plan.dn_s_stride,
+                };
+            }
+            var out: RoutedLayer = .{
+                .layer = layer,
+                .arena = arena,
+                .table = table,
+                .contig = if (ep.world == 1) .{
+                    .wg_buf = arena,
+                    .wg_off = plan.wg_off,
+                    .sg_buf = arena,
+                    .sg_off = plan.sg_off,
+                    .wu_buf = arena,
+                    .wu_off = plan.wu_off,
+                    .su_buf = arena,
+                    .su_off = plan.su_off,
+                    .wd_buf = arena,
+                    .wd_off = plan.wd_off,
+                    .sd_buf = arena,
+                    .sd_off = plan.sd_off,
+                } else null,
+            };
+            out.addBacking(arena);
+            out.addBacking(table);
+            return out;
+        }
+
+        // NVFP4: populate Fp4ExpertPtrs with arena GPU addresses + weight_scale_2 scalars
+        const table = try device.buffer(256, mtl.ResourceOptions.shared);
+        errdefer table.deinit();
+        const ptrs_buf = try device.buffer(@as(usize, dims.experts) * @sizeOf(Fp4ExpertPtrs), mtl.ResourceOptions.shared);
+        errdefer ptrs_buf.deinit();
+        const dst_ptrs = ptrs_buf.slice(Fp4ExpertPtrs, dims.experts);
+        for (dst_ptrs, 0..) |*p, ei| {
+            const e_u32: u32 = @intCast(ei);
+            if (!ep.ownsExpert(e_u32)) {
+                p.* = .{ .wg = 0, .sg = 0, .wu = 0, .su = 0, .wd = 0, .sd = 0, .s2_g = 1.0, .s2_u = 1.0, .s2_d = 1.0 };
+                continue;
+            }
+            const le: usize = e_u32 - ep.first;
+            p.* = .{
+                .wg = if (dims.no_gate) 0 else arena_gpu + plan.wg_off + le * plan.gu_w_stride,
+                .sg = if (dims.no_gate) 0 else arena_gpu + plan.sg_off + le * plan.gu_s_stride,
+                .wu = arena_gpu + plan.wu_off + le * plan.gu_w_stride,
+                .su = arena_gpu + plan.su_off + le * plan.gu_s_stride,
+                .wd = arena_gpu + plan.wd_off + le * plan.dn_w_stride,
+                .sd = arena_gpu + plan.sd_off + le * plan.dn_s_stride,
+                .s2_g = if (s2_g) |arr| arr[le] else 1.0,
+                .s2_u = if (s2_u) |arr| arr[le] else 1.0,
+                .s2_d = if (s2_d) |arr| arr[le] else 1.0,
+            };
+        }
+        var out: RoutedLayer = .{
+            .layer = layer,
+            .arena = arena,
+            .table = table,
+            .ptrs = ptrs_buf,
+        };
+        out.addBacking(arena);
+        out.addBacking(ptrs_buf);
+        return out;
+    }
+
+    fn resolveGpuPtr(l: *const RoutedLayer, addr: u64, len: usize) ?[]const u8 {
+        if (addr == 0 or len == 0) return &.{};
+        for (l.backing()) |b| {
+            const base = b.gpuAddress();
+            if (addr >= base and addr - base + len <= b.length()) {
+                return b.contents()[addr - base ..][0..len];
+            }
+        }
+        return null;
+    }
+
+    /// Update a SHA-256 hasher with the canonical logical `(wg, sg, wu, su, wd, sd[, s2])`
+    /// contents of this layer's Metal buffers (independent of mmap vs direct-HF load path).
+    fn hashLogicalContents(l: *const RoutedLayer, h: *std.crypto.hash.sha2.Sha256, fp4_mode: Fp4Mode, dims: RuntimeModelDims, ep: EpPartition) !void {
+        const ddims: hf_direct.Dims = .{
+            .experts = dims.experts,
+            .hidden = dims.hidden,
+            .inter = dims.inter,
+            .no_gate = dims.no_gate,
+        };
+        const plan = try hf_direct.planLayerBytes(fp4_mode.toDirectQuant(), ddims, .{ .first = ep.first, .last = ep.last });
+        if (l.contig) |c| {
+            if (plan.wg_len > 0) h.update(c.wg_buf.contents()[c.wg_off .. c.wg_off + plan.wg_len]);
+            if (plan.sg_len > 0) h.update(c.sg_buf.contents()[c.sg_off .. c.sg_off + plan.sg_len]);
+            if (plan.wu_len > 0) h.update(c.wu_buf.contents()[c.wu_off .. c.wu_off + plan.wu_len]);
+            if (plan.su_len > 0) h.update(c.su_buf.contents()[c.su_off .. c.su_off + plan.su_len]);
+            if (plan.wd_len > 0) h.update(c.wd_buf.contents()[c.wd_off .. c.wd_off + plan.wd_len]);
+            if (plan.sd_len > 0) h.update(c.sd_buf.contents()[c.sd_off .. c.sd_off + plan.sd_len]);
+            return;
+        }
+        if (l.ptrs) |pb| {
+            const arr = pb.slice(Fp4ExpertPtrs, dims.experts);
+            if (!dims.no_gate) {
+                for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(arr[ei].wg, plan.gu_w_stride) orelse return error.MissingExpertTensor);
+                if (plan.gu_s_stride > 0) for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(arr[ei].sg, plan.gu_s_stride) orelse return error.MissingExpertTensor);
+            }
+            for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(arr[ei].wu, plan.gu_w_stride) orelse return error.MissingExpertTensor);
+            if (plan.gu_s_stride > 0) for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(arr[ei].su, plan.gu_s_stride) orelse return error.MissingExpertTensor);
+            for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(arr[ei].wd, plan.dn_w_stride) orelse return error.MissingExpertTensor);
+            if (plan.dn_s_stride > 0) for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(arr[ei].sd, plan.dn_s_stride) orelse return error.MissingExpertTensor);
+            if (fp4_mode == .nvfp4) {
+                if (!dims.no_gate) {
+                    for (ep.first..ep.last) |ei| {
+                        var b: [4]u8 = undefined;
+                        std.mem.writeInt(u32, &b, @bitCast(arr[ei].s2_g), .little);
+                        h.update(&b);
+                    }
+                }
+                for (ep.first..ep.last) |ei| {
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b, @bitCast(arr[ei].s2_u), .little);
+                    h.update(&b);
+                }
+                for (ep.first..ep.last) |ei| {
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b, @bitCast(arr[ei].s2_d), .little);
+                    h.update(&b);
+                }
+            }
+            return;
+        }
+        // MXFP4 non-contiguous table (`ex.ExpertPtrs`)
+        const tbl = l.table.slice(ex.ExpertPtrs, dims.experts);
+        for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(tbl[ei].w1p, plan.gu_w_stride) orelse return error.MissingExpertTensor);
+        for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(tbl[ei].w1s, plan.gu_s_stride) orelse return error.MissingExpertTensor);
+        for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(tbl[ei].w3p, plan.gu_w_stride) orelse return error.MissingExpertTensor);
+        for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(tbl[ei].w3s, plan.gu_s_stride) orelse return error.MissingExpertTensor);
+        for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(tbl[ei].w2p, plan.dn_w_stride) orelse return error.MissingExpertTensor);
+        for (ep.first..ep.last) |ei| h.update(l.resolveGpuPtr(tbl[ei].w2s, plan.dn_s_stride) orelse return error.MissingExpertTensor);
     }
 
     fn isContiguousPlaces(ptrs: []const [6]weights.Place, arena: mtl.Buffer, comptime idx: usize, stride: usize) ?struct { buf: mtl.Buffer, off: usize } {
@@ -912,8 +1238,9 @@ const Worker = struct {
     grp_comb_pipe: mtl.Pipeline,
     ptrs_grp_gu_pipe: mtl.Pipeline,
     ptrs_grp_dn_pipe: mtl.Pipeline,
-    mma_pf_gu_pipe: mtl.Pipeline,
-    mma_pf_dn_pipe: mtl.Pipeline,
+    mma_pf_gu_pipe: ?mtl.Pipeline = null,
+    mma_pf_dn_pipe: ?mtl.Pipeline = null,
+    q4_nax_pf: bool = false,
     fp8_deq_pipe: mtl.Pipeline,
     fp8_q_pipe: mtl.Pipeline,
     dims: RuntimeModelDims,
@@ -982,6 +1309,13 @@ const Worker = struct {
     // Auth token (mandatory for non-loopback binds unless --unsafe-no-auth)
     auth_token: ?[]const u8 = null,
 
+    // Host silicon telemetry, single preallocated 4 MiB bench-probe scratch buffer, and atomic busy lock
+    host_telemetry: common_stats.HostTelemetry = .{},
+    probe_scratch: []u8 = &.{},
+    probe_busy: std.atomic.Value(bool) = .init(false),
+    fallback_dram_floor: f64 = 0.0,
+    explicit_tuning_path: ?[]const u8 = null,
+
     // EP=2 state (TB5 RDMA or TCP fallback in single_10gbe mode, or direct RTX <-> Mac Rank 0 & 1 in dual_10gbe_striped mode)
     ep: EpPartition = .{ .world = 1, .rank = 0, .first = 0, .last = 0, .per_group = 0, .grp_start = 0, .grp_count = 8 },
     dual_10gbe_striped: bool = false,
@@ -993,6 +1327,8 @@ const Worker = struct {
     rdma_lanes: u32 = 0,
     ep_peer_fatal: std.atomic.Value(bool) = .init(false),
     ep_seq: std.atomic.Value(u32) = .init(1),
+    ep_peer_rtt_p50_us: ?f64 = null,
+    ep_peer_bw_GB_s: ?f64 = null,
     dec_peer_y_f32: [2][]f32 = .{ &.{}, &.{} },
     pf_peer_y_f32: []f32 = &.{},
     total_rdma_us: u64 = 0,
@@ -1008,13 +1344,33 @@ const Worker = struct {
     max_mid_pass_growth: u64 = 0,
     total_gpu_us: u64 = 0,
     total_wall_us: u64 = 0,
+    load_elapsed_ms: f64 = 0.0,
+    load_progress_ms: u64 = 0,
+    load_bytes_loaded: u64 = 0,
+    load_bytes_total: u64 = 0,
+    sharded_arena_bytes: u64 = 0,
+    direct_hf_active: bool = false,
+    direct_layout_name: []const u8 = "unknown",
 
     // Preallocated host scratch buffers for prefill zstd decode / zlib encode (2 banks for mb=0/1 overlap!)
     decomp_bufs: [2][MAX_COMP_THREADS][]u8 = .{ @splat(&.{}), @splat(&.{}) },
     comp_shuf_bufs: [2][MAX_COMP_THREADS][]u8 = .{ @splat(&.{}), @splat(&.{}) },
     comp_out_bufs: [2][MAX_COMP_THREADS][]u8 = .{ @splat(&.{}), @splat(&.{}) },
 
-    fn init(a: Allocator, io: std.Io, ckpt_dir: []const u8, start_layer: u32, simulate_256gb: bool, tuning_path: ?[]const u8, fp4_mode: Fp4Mode, ep_world: u32, ep_rank: u32) !*Worker {
+    fn init(
+        a: Allocator,
+        io: std.Io,
+        ckpt_dir: []const u8,
+        start_layer: u32,
+        simulate_256gb: bool,
+        tuning_path: ?[]const u8,
+        fp4_mode: Fp4Mode,
+        ep_world: u32,
+        ep_rank: u32,
+        direct_hf: bool,
+        load_threads: u32,
+        local_layer_mask: ?u128,
+    ) !*Worker {
         const w = try a.create(Worker);
         errdefer a.destroy(w);
 
@@ -1088,12 +1444,48 @@ const Worker = struct {
 
         var pack = try Pack.open(a, io, ckpt_dir);
         defer pack.deinit();
-        // True EP=2 per-rank memory sharding: when ep.world > 1, do NOT mmap/wire the full
-        // unsharded 384-expert safetensors files into Metal residency (~138.3 GiB). Instead,
-        // `RoutedLayer.load(..., map=null, ep)` reads ONLY this rank's owned expert half
-        // (E=[0..192) on Rank 0, E=[192..384) on Rank 1) into per-layer arenas (~69.2 GiB/Mac),
-        // staying 100% compatible with unsharded L20..L39 directories on disk!
-        var map: ?mapped.Map = if (ep.world == 1) try mapped.Map.open(a, device, &pack) else null;
+
+        const layer_sel = if (local_layer_mask) |lm|
+            try hf_direct.LayerSelection.fromLocalLayerMaskChecked(dims.num_layers, lm)
+        else
+            hf_direct.LayerSelection.fromLocalLayers(dims.num_layers, start_layer);
+
+        var first_moe_layer: ?u32 = null;
+        for (0..dims.num_layers) |li| {
+            if (layer_sel.includes(@intCast(li)) and dims.isMoeLayer(li)) {
+                first_moe_layer = @intCast(li);
+                break;
+            }
+        }
+        const probe_layer = first_moe_layer orelse return error.NoRemoteMoeLayers;
+        const ddims: hf_direct.Dims = .{
+            .experts = dims.experts,
+            .hidden = dims.hidden,
+            .inter = dims.inter,
+            .no_gate = dims.no_gate,
+        };
+        const direct_layout = try hf_direct.detectLayout(&pack, probe_layer, dims.num_layers, fp4_mode.toDirectQuant(), ddims);
+        const eff_threads = std.math.clamp(load_threads, 1, hf_direct.MAX_LOAD_THREADS);
+        // Engage unified F_NOCACHE direct HF loader (zero mmap) whenever:
+        //   - operator passes --direct-hf, OR
+        //   - official BF16/FP8 layout (never mmap full HF shards), OR
+        //   - official fused gate_up_proj layout, OR
+        //   - unmodified full official HF directory containing non-expert backbone tensors.
+        const use_direct_hf = direct_hf or
+            (direct_layout.isOfficial() and (fp4_mode == .bf16 or fp4_mode == .fp8b128 or direct_layout.isFused() or hf_direct.hasNonExpertTensors(&pack)));
+
+        std.log.info("afd_moe_worker: checkpoint loader={s} (layout={s}, quant={s}, mmap={}, threads={d})", .{
+            if (use_direct_hf) "hf_direct_nocache" else "mmap_sliced",
+            @tagName(direct_layout),
+            fp4_mode.slug(),
+            !use_direct_hf and (ep.world == 1),
+            eff_threads,
+        });
+
+        // NEVER mmap full official HF shards (which contain dense backbone, PLE, and local GPU layers)
+        // or when --direct-hf or EP=2 sharding is active.
+        const need_mmap = (!use_direct_hf) and (ep.world == 1);
+        var map: ?mapped.Map = if (need_mmap) try mapped.Map.open(a, device, &pack) else null;
         errdefer if (map) |*m| m.deinit();
 
         const layers = try a.alloc(?RoutedLayer, dims.num_layers);
@@ -1102,14 +1494,36 @@ const Worker = struct {
             for (layers) |*opt| if (opt.*) |*l| l.deinit();
             a.free(layers);
         }
-        var use_generic_fp4 = (cfg_opt == null) or (fp4_mode == .nvfp4);
+        var use_generic_fp4 = (cfg_opt == null) or (fp4_mode != .mxfp4);
         var remote_mask: u128 = 0;
         var loaded_count: u32 = 0;
         var sharded_arena_bytes: u64 = 0;
         const map_ptr: ?*mapped.Map = if (map) |*m| m else null;
-        for (start_layer..dims.num_layers) |li| {
-            if (!dims.isMoeLayer(li)) continue;
-            const layer_res = if (!use_generic_fp4) blk: {
+        var load_progress: hf_direct.LoadProgress = .{};
+        if (use_direct_hf) {
+            var planned_layers: u64 = 0;
+            for (0..dims.num_layers) |li| {
+                if (layer_sel.includes(@intCast(li)) and dims.isMoeLayer(li)) planned_layers += 1;
+            }
+            const lp_plan = hf_direct.planLayerBytes(
+                fp4_mode.toDirectQuant(),
+                .{ .experts = dims.experts, .hidden = dims.hidden, .inter = dims.inter, .no_gate = dims.no_gate },
+                .{ .first = ep.first, .last = ep.last },
+            ) catch null;
+            if (lp_plan) |pl| {
+                load_progress.begin(pl.payloadBytes() * planned_layers);
+            }
+        }
+        const load_t0_ns = nowNs();
+        for (0..dims.num_layers) |li| {
+            if (!layer_sel.includes(@intCast(li)) or !dims.isMoeLayer(li)) continue;
+            const layer_res = if (use_direct_hf) blk: {
+                if (ep.world > 1 and fp4_mode != .mxfp4) return error.UnsupportedEpModel;
+                break :blk try RoutedLayer.loadDirectHf(a, device, &pack, direct_layout, @intCast(li), fp4_mode, dims, ep, eff_threads, &load_progress);
+            } else if (fp4_mode == .fp8b128 or fp4_mode == .bf16) blk: {
+                if (ep.world > 1) return error.UnsupportedEpModel;
+                break :blk try RoutedLayer.loadContiguousStacked(a, io, device, &pack, @intCast(li), map_ptr.?, fp4_mode, dims);
+            } else if (!use_generic_fp4) blk: {
                 if (RoutedLayer.load(a, io, device, &pack, &cfg_opt.?, @intCast(li), map_ptr, fp4_mode, dims, ep)) |rl| {
                     break :blk rl;
                 } else |_| {
@@ -1126,7 +1540,15 @@ const Worker = struct {
             if (li < 128) remote_mask |= (@as(u128, 1) << @intCast(li));
             loaded_count += 1;
         }
+        load_progress.finish();
+        const lp_snap = load_progress.snapshot();
+        const load_elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - load_t0_ns)) / 1_000_000.0;
         if (loaded_count == 0) return error.NoRemoteMoeLayers;
+        std.log.info("afd_moe_worker: loaded {d} remote MoE layer(s) in {d:.1} ms ({d:.2} GiB arena)", .{
+            loaded_count,
+            load_elapsed_ms,
+            @as(f64, @floatFromInt(sharded_arena_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        });
 
         var decode_arenas: [2]DecodeArena = .{
             try DecodeArena.init(device, dims, ep.world),
@@ -1143,7 +1565,7 @@ const Worker = struct {
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(a);
         if (map) |*m| try m.buffers(a, &bufs);
-        for (layers[start_layer..]) |opt| if (opt) |l| {
+        for (layers) |opt| if (opt) |l| {
             try bufs.appendSlice(a, &.{ l.arena, l.table });
             if (l.ptrs) |pb| try bufs.append(a, pb);
         };
@@ -1166,7 +1588,7 @@ const Worker = struct {
         const scratch_bytes: u64 = decode_arenas[0].total_bytes + decode_arenas[1].total_bytes + prefill_arena.total_bytes + 4096;
 
         var has_ptrs_layers = false;
-        for (layers[start_layer..]) |opt| if (opt) |l| {
+        for (layers) |opt| if (opt) |l| {
             if (l.ptrs != null) {
                 has_ptrs_layers = true;
                 break;
@@ -1202,69 +1624,107 @@ const Worker = struct {
                 .{ host_chip_slug, tuning.tableChipSlug(), tuning.sourcePath() },
             );
         }
-        const raw_fp4_msl = if (fp4_mode == .nvfp4) NVFP4_TUNED_MSL else MXFP4_TUNED_MSL;
-        const fp4_msl = try expandFp4Includes(a, raw_fp4_msl);
-        defer a.free(fp4_msl);
-        const codec_spec: pso_spec.Codec = if (fp4_mode == .nvfp4) .nvfp4 else .mxfp4;
+        const raw_fp4_msl = switch (fp4_mode) {
+            .mxfp4 => MXFP4_TUNED_MSL,
+            .nvfp4 => NVFP4_TUNED_MSL,
+            .fp8b128 => FP8_TUNED_MSL,
+            .bf16 => BF16_TUNED_MSL,
+        };
+        const fp4_msl_base = try expandFp4Includes(a, raw_fp4_msl);
+        defer a.free(fp4_msl_base);
+        const q4_nax_pf = (fp4_mode == .fp8b128 or fp4_mode == .bf16) and
+            device.tensorUnits() and device.hasMetal4() and !envBool("HYBRIDAFD_DISABLE_NAX", false);
+        const fp4_msl_extra: ?[]u8 = if (fp4_mode == .fp8b128 or fp4_mode == .bf16)
+            try std.mem.concat(a, u8, &.{
+                fp4_msl_base,
+                if (q4_nax_pf) "\n#define HYBRIDAFD_USE_NAX 1\n" else "\n",
+                NAX_FRAG_MSL,
+                "\n",
+                QWEN4_PREFILL_GEMM_MSL,
+            })
+        else
+            null;
+        defer if (fp4_msl_extra) |buf| a.free(buf);
+        const fp4_msl: []const u8 = fp4_msl_extra orelse fp4_msl_base;
+        const codec_spec: pso_spec.Codec = fp4_mode.codecSpec();
         const act_spec: pso_spec.ActMode = @fromBackingInt(@intCast(dims.act_mode));
         // Validate EVERY loaded bucket (or compiled-in default if unloaded) against the dispatched variant.
-        const gu_bkts: []const tuning_loader.TuningBucket = if (tuning.gu_len > 0)
-            tuning.gu_buckets[0..tuning.gu_len]
-        else
-            &.{tuning.bucketForOrDefault(false, 1)};
-        for (gu_bkts) |bkt| {
-            try (pso_spec.RecipeLayout{
-                .codec = codec_spec,
-                .variant = active_gu_variant,
-                .op = .gate_up_glu,
-                .act_mode = act_spec,
-                .has_gate = !dims.no_gate,
-                .hidden = dims.hidden,
-                .inter = dims.inter,
-                .topk = dims.topk,
-                .sg_per_tg = bkt.sg_per_tg,
-                .rps = bkt.rps,
-                .k_unroll = bkt.k_unroll,
-                .stage_x = bkt.stage_x,
-            }).validate();
-        }
-        const dc_bkts: []const tuning_loader.TuningBucket = if (tuning.dc_len > 0)
-            tuning.dc_buckets[0..tuning.dc_len]
-        else
-            &.{tuning.bucketForOrDefault(true, 1)};
-        for (dc_bkts) |bkt| {
-            try (pso_spec.RecipeLayout{
-                .codec = codec_spec,
-                .variant = active_dc_variant,
-                .op = .down_combine,
-                .act_mode = act_spec,
-                .has_gate = !dims.no_gate,
-                .hidden = dims.hidden,
-                .inter = dims.inter,
-                .topk = dims.topk,
-                .sg_per_tg = bkt.sg_per_tg,
-                .rps = bkt.rps,
-                .k_unroll = bkt.k_unroll,
-                .stage_x = bkt.stage_x,
-            }).validate();
-        }
+        try pso_spec.validateTuningBuckets(
+            codec_spec,
+            active_gu_variant,
+            active_dc_variant,
+            act_spec,
+            !dims.no_gate,
+            dims.hidden,
+            dims.inter,
+            dims.topk,
+            tuning,
+        );
         const mxfp4_lib = try mtl.Library.fromSource(device, fp4_msl, mtl.CompileOptions.mlx());
         defer mxfp4_lib.deinit();
-        const gu_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_gate_up_glu" else "mxfp4_gate_up_glu";
-        const dc_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_down_combine" else "mxfp4_down_combine";
-        const grp_gu_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_gate_up_glu_grouped" else "mxfp4_gate_up_glu_grouped";
-        const grp_dn_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_down_proj_grouped" else "mxfp4_down_proj_grouped";
+        const gu_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_gate_up_glu",
+            .nvfp4 => "nvfp4_gate_up_glu",
+            .fp8b128 => "fp8_gate_up_glu",
+            .bf16 => "bf16_gate_up_glu",
+        };
+        const dc_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_down_combine",
+            .nvfp4 => "nvfp4_down_combine",
+            .fp8b128 => "fp8_down_combine",
+            .bf16 => "bf16_down_combine",
+        };
+        const grp_gu_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_gate_up_glu_grouped",
+            .nvfp4 => "nvfp4_gate_up_glu_grouped",
+            .fp8b128 => "fp8_gate_up_glu_grouped",
+            .bf16 => "bf16_gate_up_glu_grouped",
+        };
+        const grp_dn_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_down_proj_grouped",
+            .nvfp4 => "nvfp4_down_proj_grouped",
+            .fp8b128 => "fp8_down_proj_grouped",
+            .bf16 => "bf16_down_proj_grouped",
+        };
         const ptrs_dec_gu_fn: [:0]const u8 = if (use_narrow_gu)
             "nvfp4_up_relu2_narrow_dec"
-        else if (fp4_mode == .nvfp4)
-            "nvfp4_gate_up_glu_ptrs_dec"
-        else
-            "mxfp4_gate_up_glu_ptrs_dec";
-        const ptrs_dec_dc_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_down_combine_ptrs_dec" else "mxfp4_down_combine_ptrs_dec";
-        const ptrs_grp_gu_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_gate_up_glu_ptrs_grouped" else "mxfp4_gate_up_glu_ptrs_grouped";
-        const ptrs_grp_dn_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_down_proj_ptrs_grouped" else "mxfp4_down_proj_ptrs_grouped";
-        const mma_pf_gu_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_gate_up_glu_mma_prefill" else "mxfp4_gate_up_glu_mma_prefill";
-        const mma_pf_dn_fn: [:0]const u8 = if (fp4_mode == .nvfp4) "nvfp4_down_proj_mma_prefill" else "mxfp4_down_proj_mma_prefill";
+        else switch (fp4_mode) {
+            .mxfp4 => "mxfp4_gate_up_glu_ptrs_dec",
+            .nvfp4 => "nvfp4_gate_up_glu_ptrs_dec",
+            .fp8b128 => "fp8_gate_up_glu_ptrs_dec",
+            .bf16 => "bf16_gate_up_glu_ptrs_dec",
+        };
+        const ptrs_dec_dc_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_down_combine_ptrs_dec",
+            .nvfp4 => "nvfp4_down_combine_ptrs_dec",
+            .fp8b128 => "fp8_down_combine_ptrs_dec",
+            .bf16 => "bf16_down_combine_ptrs_dec",
+        };
+        const ptrs_grp_gu_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_gate_up_glu_ptrs_grouped",
+            .nvfp4 => "nvfp4_gate_up_glu_ptrs_grouped",
+            .fp8b128 => "fp8_gate_up_glu_ptrs_grouped",
+            .bf16 => "bf16_gate_up_glu_ptrs_grouped",
+        };
+        const ptrs_grp_dn_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_down_proj_ptrs_grouped",
+            .nvfp4 => "nvfp4_down_proj_ptrs_grouped",
+            .fp8b128 => "fp8_down_proj_ptrs_grouped",
+            .bf16 => "bf16_down_proj_ptrs_grouped",
+        };
+        const has_mma_pf = true;
+        const mma_pf_gu_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_gate_up_glu_mma_prefill",
+            .nvfp4 => "nvfp4_gate_up_glu_mma_prefill",
+            .fp8b128 => if (q4_nax_pf) "qwen4_fp8_gate_up_glu_nax_prefill" else "qwen4_fp8_gate_up_glu_mma_prefill",
+            .bf16 => if (q4_nax_pf) "qwen4_bf16_gate_up_glu_nax_prefill" else "qwen4_bf16_gate_up_glu_mma_prefill",
+        };
+        const mma_pf_dn_fn: [:0]const u8 = switch (fp4_mode) {
+            .mxfp4 => "mxfp4_down_proj_mma_prefill",
+            .nvfp4 => "nvfp4_down_proj_mma_prefill",
+            .fp8b128 => if (q4_nax_pf) "qwen4_fp8_down_proj_nax_prefill" else "qwen4_fp8_down_proj_mma_prefill",
+            .bf16 => if (q4_nax_pf) "qwen4_bf16_down_proj_nax_prefill" else "qwen4_bf16_down_proj_mma_prefill",
+        };
         const fused_fcs = pso_spec.functionConstantsFor(codec_spec, .fused, .gate_up_glu, act_spec, !dims.no_gate, dims.act_limit, dims.swiglu_alpha);
         const ptrs_fcs = pso_spec.functionConstantsFor(codec_spec, ptrs_gu_variant, .gate_up_glu, act_spec, !dims.no_gate, dims.act_limit, dims.swiglu_alpha);
         var tuned_gu_pipes = try SpecializedTable.initWithConstsEx(device, mxfp4_lib, gu_fn, &tuning, false, fused_fcs.fc4_has_gate, fused_fcs.fc5_act_mode, fused_fcs.fc6_f32);
@@ -1285,24 +1745,24 @@ const Worker = struct {
         errdefer ptrs_grp_gu_pipe.deinit();
         const ptrs_grp_dn_pipe = try mtl.Pipeline.init(device, mxfp4_lib, ptrs_grp_dn_fn, false);
         errdefer ptrs_grp_dn_pipe.deinit();
-        const mma_pf_gu_pipe = try mtl.Pipeline.init(device, mxfp4_lib, mma_pf_gu_fn, false);
-        errdefer mma_pf_gu_pipe.deinit();
-        const mma_pf_dn_pipe = try mtl.Pipeline.init(device, mxfp4_lib, mma_pf_dn_fn, false);
-        errdefer mma_pf_dn_pipe.deinit();
+        const mma_pf_gu_pipe: ?mtl.Pipeline = if (has_mma_pf) try mtl.Pipeline.init(device, mxfp4_lib, mma_pf_gu_fn, false) else null;
+        errdefer if (mma_pf_gu_pipe) |p| p.deinit();
+        const mma_pf_dn_pipe: ?mtl.Pipeline = if (has_mma_pf) try mtl.Pipeline.init(device, mxfp4_lib, mma_pf_dn_fn, false) else null;
+        errdefer if (mma_pf_dn_pipe) |p| p.deinit();
         const fp8_deq_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "afd_fp8_wire_dequant_rows", false);
         errdefer fp8_deq_pipe.deinit();
         const fp8_q_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "afd_fp8_wire_quant_rows", false);
         errdefer fp8_q_pipe.deinit();
 
         const default_nax_min = tuning.nax_min_rows orelse (MAX_DECODE_ROWS + 1);
-        const default_xmma_dec = if (use_generic_fp4 or fp4_mode == .nvfp4) false else (tuning.xmma_decode orelse true);
+        const default_xmma_dec = if (use_generic_fp4 or fp4_mode != .mxfp4) false else (tuning.xmma_decode orelse true);
         const tuned_dec = envBool("TF_AFD_TUNED_DECODE", true);
-        const grouped_pf = envBool("TF_AFD_GROUPED_PREFILL", use_generic_fp4 or fp4_mode == .nvfp4);
+        const grouped_pf = envBool("TF_AFD_GROUPED_PREFILL", use_generic_fp4 or fp4_mode != .mxfp4);
         const default_ptrs_grp_min: u32 = if (use_narrow_gu) 16 else 6;
         const ptrs_grp_min = envU32("TF_AFD_PTRS_GRP_MIN_ROWS", default_ptrs_grp_min);
         const mma_min_occ = envU32("TF_AFD_MMA_MIN_OCC", 12);
         const nax_min = envU32("TF_AFD_NAX_MIN_ROWS", default_nax_min);
-        const xmma_dec = if (use_generic_fp4 or fp4_mode == .nvfp4) false else envBool("TF_AFD_XMMA_DECODE", default_xmma_dec);
+        const xmma_dec = if (use_generic_fp4 or fp4_mode != .mxfp4) false else envBool("TF_AFD_XMMA_DECODE", default_xmma_dec);
         const xmma_pf = envBool("TF_AFD_XMMA_PREFILL", false);
         const kh_on = envBool("TF_AFD_KEEPHOT", true);
         const kh_iters = envU32("TF_AFD_KEEPHOT_ITERS", 512);
@@ -1311,11 +1771,11 @@ const Worker = struct {
         const kh_groups = envU32("TF_AFD_KEEPHOT_GROUPS", 512);
         const kh_win_ms = envU32("TF_AFD_KEEPHOT_WINDOW_MS", 2000);
 
-        const active_dec_gu: []const u8 = if (use_generic_fp4) ptrs_dec_gu_fn else gu_fn;
-        const active_dec_dc: []const u8 = if (use_generic_fp4) ptrs_dec_dc_fn else dc_fn;
-        const active_pf_k: []const u8 = if (use_generic_fp4) mma_pf_gu_fn else grp_gu_fn;
-        const b1_gu = ptrs_dec_gu_pipes.select(1).cfg;
-        const b1_dc = ptrs_dec_dc_pipes.select(1).cfg;
+        const active_dec_gu: []const u8 = if (has_ptrs_layers) ptrs_dec_gu_fn else gu_fn;
+        const active_dec_dc: []const u8 = if (has_ptrs_layers) ptrs_dec_dc_fn else dc_fn;
+        const active_pf_k: []const u8 = if (has_ptrs_layers and has_mma_pf) mma_pf_gu_fn else if (has_ptrs_layers) ptrs_grp_gu_fn else grp_gu_fn;
+        const b1_gu = if (has_ptrs_layers) ptrs_dec_gu_pipes.select(1).cfg else tuned_gu_pipes.select(1).cfg;
+        const b1_dc = if (has_ptrs_layers) ptrs_dec_dc_pipes.select(1).cfg else tuned_dc_pipes.select(1).cfg;
 
         if (tuning.loaded) {
             std.log.info(
@@ -1359,6 +1819,7 @@ const Worker = struct {
             .ptrs_grp_dn_pipe = ptrs_grp_dn_pipe,
             .mma_pf_gu_pipe = mma_pf_gu_pipe,
             .mma_pf_dn_pipe = mma_pf_dn_pipe,
+            .q4_nax_pf = q4_nax_pf,
             .fp8_deq_pipe = fp8_deq_pipe,
             .fp8_q_pipe = fp8_q_pipe,
             .dims = dims,
@@ -1401,6 +1862,13 @@ const Worker = struct {
             .keephot_groups = kh_groups,
             .keephot_window_ns = @as(u64, kh_win_ms) * 1_000_000,
             .ep = ep,
+            .load_elapsed_ms = load_elapsed_ms,
+            .load_progress_ms = if (lp_snap.elapsed_ms > 0) lp_snap.elapsed_ms else @as(u64, @intFromFloat(@max(0.0, load_elapsed_ms))),
+            .load_bytes_loaded = lp_snap.bytes_loaded,
+            .load_bytes_total = lp_snap.bytes_total,
+            .sharded_arena_bytes = sharded_arena_bytes,
+            .direct_hf_active = use_direct_hf,
+            .direct_layout_name = @tagName(direct_layout),
         };
 
         if (ep.world == 2 and ep.rank == 0) {
@@ -1411,6 +1879,17 @@ const Worker = struct {
             w.pf_peer_y_f32 = try a.alloc(f32, @as(usize, MAX_PREFILL_ROWS) * dims.hidden);
             @memset(w.pf_peer_y_f32, 0.0);
         }
+
+        // Single preallocated 4 MiB bench-probe scratch buffer (zero per-connection heap growth)
+        w.probe_scratch = try a.alloc(u8, AFD_MAX_BENCH_PROBE_BYTES);
+        @memset(w.probe_scratch, 0x5A);
+        w.scratch_arena_bytes += AFD_MAX_BENCH_PROBE_BYTES;
+        w.host_telemetry = common_stats.HostTelemetry.collectStatic();
+        w.explicit_tuning_path = tuning_path;
+        w.fallback_dram_floor = if (w.tuning.dramFloorGbps() > 0.0)
+            w.tuning.dramFloorGbps()
+        else
+            TuningConfig.detectFallbackDramFloor(a, w.host_telemetry.chipSlug(), w.host_telemetry.gpu_cores);
 
         // Preallocate per-thread compression scratch buffers (2 banks for concurrent 2-socket prefill overlap)
         const blk_raw: usize = ((MAX_PREFILL_ROWS + MAX_COMP_THREADS - 1) / MAX_COMP_THREADS) * dims.hidden * 2;
@@ -1730,6 +2209,7 @@ const Worker = struct {
             ex.use(e, layer.backing());
 
             // 1. Fused FP4 gate + up + SwiGLU
+            const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, n_rows * w.dims.topk);
             e.setPipeline(gu.pipe);
             e.setBuffer(ar.x.buf, ar.x.off, 0);
             e.setBuffer(contig.wg_buf, contig.wg_off, 1);
@@ -1739,17 +2219,14 @@ const Worker = struct {
             e.setBuffer(ar.ids.buf, ar.ids.off, 5);
             e.setBuffer(ar.act.buf, ar.act.off, 6);
             e.setValue(fargs, 7);
-            if (gu.cfg.stage_x != 0) {
-                e.setThreadgroupMemory(256 * 8, 0);
-            }
-            const gu_cols_per_tg = gu.cfg.sg_per_tg * gu.cfg.rps;
-            const gu_gx = (w.dims.inter + gu_cols_per_tg - 1) / gu_cols_per_tg;
+            if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
             e.dispatchGroups(
-                mtl.Size.of(gu_gx, n_rows * w.dims.topk, 1),
-                mtl.Size.of(gu.cfg.sg_per_tg * 32, 1, 1),
+                mtl.Size.of(gu_l.grid_x, gu_l.grid_y, 1),
+                mtl.Size.of(gu_l.tg_threads, 1, 1),
             );
 
             // 2. Fused FP4 warp-compacted down_proj + weighted topk combine
+            const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
             e.setPipeline(dc.pipe);
             e.setBuffer(ar.act.buf, ar.act.off, 0);
             e.setBuffer(contig.wd_buf, contig.wd_off, 1);
@@ -1758,14 +2235,10 @@ const Worker = struct {
             e.setBuffer(ar.wts.buf, ar.wts.off, 4);
             e.setBuffer(ar.y.buf, ar.y.off, 5);
             e.setValue(fargs, 6);
-            if (dc.cfg.sg_per_tg > 1) {
-                const raw_tg = @as(usize, w.dims.topk) * (dc.cfg.rps + 1) * @sizeOf(f32);
-                e.setThreadgroupMemory((raw_tg + 15) & ~@as(usize, 15), 0);
-            }
-            const dc_gx = (w.dims.hidden + dc.cfg.rps - 1) / dc.cfg.rps;
+            if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
             e.dispatchGroups(
-                mtl.Size.of(dc_gx, n_rows, 1),
-                mtl.Size.of(dc.cfg.sg_per_tg * 32, 1, 1),
+                mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
+                mtl.Size.of(dc_l.tg_threads, 1, 1),
             );
 
             e.end();
@@ -1796,37 +2269,17 @@ const Worker = struct {
             const E: usize = w.dims.experts;
             const npairs: usize = @as(usize, n_rows) * w.dims.topk;
             const ids_ptr: [*]const u32 = @ptrCast(@alignCast(base + ar.ids.off));
-            const counts = w.dec_counts[mb & 1][0..E];
-            const offsets = w.dec_offsets[mb & 1][0..E];
-            const cursor = w.dec_cursor[mb & 1][0..E];
-            @memset(counts, 0);
-            for (0..npairs) |s| {
-                const eid = ids_ptr[s];
-                if (eid < E) counts[eid] += 1;
-            }
-            var cur: u32 = 0;
             const tiles_ptr: [*]GroupedTile = @ptrCast(@alignCast(base + ar.grp_tiles.off));
             const slots_ptr: [*]u32 = @ptrCast(@alignCast(base + ar.grp_slots.off));
-            for (0..E) |e| {
-                offsets[e] = cur;
-                const c = counts[e];
-                var off_e: u32 = 0;
-                while (off_e < c) : (off_e += GRP_TILE_BM) {
-                    const take = @min(GRP_TILE_BM, c - off_e);
-                    tiles_ptr[n_tiles] = .{ .expert = @intCast(e), .offset = cur + off_e, .count = take };
-                    n_tiles += 1;
-                }
-                cur += c;
-            }
-            @memcpy(cursor, offsets);
-            for (0..npairs) |s| {
-                const eid = ids_ptr[s];
-                if (eid < E) {
-                    const pos = cursor[eid];
-                    slots_ptr[pos] = @intCast(s);
-                    cursor[eid] = pos + 1;
-                }
-            }
+            n_tiles = pso_spec.buildGroupedTiles(
+                ids_ptr[0..npairs],
+                w.dec_counts[mb & 1][0..E],
+                w.dec_offsets[mb & 1][0..E],
+                w.dec_cursor[mb & 1][0..E],
+                tiles_ptr,
+                slots_ptr,
+                GRP_TILE_BM,
+            );
         }
 
         const eff_scale_d: f32 = if (wts_prescaled) 1.0 else w.dims.routed_scale;
@@ -1894,7 +2347,8 @@ const Worker = struct {
                     e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
                     e.setBuffer(ar.eout.buf, ar.eout.off, 4);
                     e.setValue(gargs, 5);
-                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + 7) / 8, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                    const dn_cols_per_tg: u32 = if (w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
+                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + dn_cols_per_tg - 1) / dn_cols_per_tg, n_tiles, 1), mtl.Size.of(128, 1, 1));
                 }
                 e.setPipeline(w.grp_comb_pipe);
                 e.setBuffer(ar.eout.buf, ar.eout.off, 0);
@@ -1907,6 +2361,8 @@ const Worker = struct {
                 const npairs: u32 = n_rows * w.dims.topk;
                 const gu = w.ptrs_dec_gu_pipes.select(n_rows);
                 const dc = w.ptrs_dec_dc_pipes.select(n_rows);
+                const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, npairs);
+                const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
 
                 e.setPipeline(gu.pipe);
                 e.setBuffer(ar.x.buf, ar.x.off, 0);
@@ -1914,14 +2370,10 @@ const Worker = struct {
                 e.setBuffer(ar.ids.buf, ar.ids.off, 2);
                 e.setBuffer(ar.act.buf, ar.act.off, 3);
                 e.setValue(gargs, 4);
-                if (gu.cfg.stage_x != 0) {
-                    e.setThreadgroupMemory(256 * 8, 0);
-                }
-                const gu_cols_per_tg = gu.cfg.sg_per_tg * gu.cfg.rps;
-                const gu_gx = (w.dims.inter + gu_cols_per_tg - 1) / gu_cols_per_tg;
+                if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
                 e.dispatchGroups(
-                    mtl.Size.of(gu_gx, npairs, 1),
-                    mtl.Size.of(gu.cfg.sg_per_tg * 32, 1, 1),
+                    mtl.Size.of(gu_l.grid_x, gu_l.grid_y, 1),
+                    mtl.Size.of(gu_l.tg_threads, 1, 1),
                 );
 
                 e.setPipeline(dc.pipe);
@@ -1931,14 +2383,10 @@ const Worker = struct {
                 e.setBuffer(ar.wts.buf, ar.wts.off, 3);
                 e.setBuffer(ar.y.buf, ar.y.off, 4);
                 e.setValue(gargs, 5);
-                if (dc.cfg.sg_per_tg > 1) {
-                    const raw_tg = @as(usize, w.dims.topk) * (dc.cfg.rps + 1) * @sizeOf(f32);
-                    e.setThreadgroupMemory((raw_tg + 15) & ~@as(usize, 15), 0);
-                }
-                const dc_gx = (w.dims.hidden + dc.cfg.rps - 1) / dc.cfg.rps;
+                if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
                 e.dispatchGroups(
-                    mtl.Size.of(dc_gx, n_rows, 1),
-                    mtl.Size.of(dc.cfg.sg_per_tg * 32, 1, 1),
+                    mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
+                    mtl.Size.of(dc_l.tg_threads, 1, 1),
                 );
             }
 
@@ -2178,36 +2626,27 @@ const Worker = struct {
                 counts[eid] += 1;
             }
         }
+        const use_q4_mma_pf = (layer.contig != null) and
+            (w.fp4_mode == .bf16 or w.fp4_mode == .fp8b128) and
+            (w.mma_pf_gu_pipe != null and w.mma_pf_dn_pipe != null);
         const use_mma_pf = (layer.ptrs != null) and
+            (w.mma_pf_gu_pipe != null and w.mma_pf_dn_pipe != null) and
             (n_rows >= AFD_FP8_WIRE_MIN_ROWS) and
             (active_experts > 0) and
             (npairs >= active_experts * @as(usize, w.mma_min_occ));
-        const tile_bm: u32 = if (use_mma_pf) MMA_TILE_BM else GRP_TILE_BM;
+        const tile_bm: u32 = if (use_q4_mma_pf) (if (w.q4_nax_pf) 64 else 16) else if (use_mma_pf) MMA_TILE_BM else GRP_TILE_BM;
 
-        var cur: u32 = 0;
-        var n_tiles: u32 = 0;
         const tiles_ptr: [*]GroupedTile = @ptrCast(@alignCast(base + pa.grp_tiles.off));
         const slots_ptr: [*]u32 = @ptrCast(@alignCast(base + pa.grp_slots.off));
-        for (0..E) |e| {
-            offsets[e] = cur;
-            const c = counts[e];
-            var off_e: u32 = 0;
-            while (off_e < c) : (off_e += tile_bm) {
-                const take = @min(tile_bm, c - off_e);
-                tiles_ptr[n_tiles] = .{ .expert = @intCast(e), .offset = cur + off_e, .count = take };
-                n_tiles += 1;
-            }
-            cur += c;
-        }
-        @memcpy(cursor, offsets);
-        for (0..npairs) |s| {
-            const eid = ids_ptr[s];
-            if (eid < E) {
-                const pos = cursor[eid];
-                slots_ptr[pos] = @intCast(s);
-                cursor[eid] = pos + 1;
-            }
-        }
+        const n_tiles = pso_spec.buildGroupedTilesFromCounts(
+            ids_ptr[0..npairs],
+            counts,
+            offsets,
+            cursor,
+            tiles_ptr,
+            slots_ptr,
+            tile_bm,
+        );
 
         const eff_scale_d: f32 = if (wts_prescaled) 1.0 else w.dims.routed_scale;
         const gargs: GroupedArgs = .{
@@ -2261,7 +2700,7 @@ const Worker = struct {
             if (n_tiles > 0) {
                 if (layer.ptrs) |ptrs_buf| {
                     if (use_mma_pf) {
-                        e.setPipeline(w.mma_pf_gu_pipe);
+                        e.setPipeline(w.mma_pf_gu_pipe.?);
                         e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
                         e.setBuffer(ptrs_buf, 0, 1);
                         e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
@@ -2270,7 +2709,7 @@ const Worker = struct {
                         e.setValue(gargs, 5);
                         e.dispatchGroups(mtl.Size.of((w.dims.inter + 31) / 32, n_tiles, 1), mtl.Size.of(128, 1, 1));
 
-                        e.setPipeline(w.mma_pf_dn_pipe);
+                        e.setPipeline(w.mma_pf_dn_pipe.?);
                         e.setBuffer(pa.act.buf, pa.act.off, 0);
                         e.setBuffer(ptrs_buf, 0, 1);
                         e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
@@ -2295,50 +2734,79 @@ const Worker = struct {
                         e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
                         e.setBuffer(pa.eout.buf, pa.eout.off, 4);
                         e.setValue(gargs, 5);
-                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + 7) / 8, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                        const pf_dn_cols: u32 = if (w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
+                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + pf_dn_cols - 1) / pf_dn_cols, n_tiles, 1), mtl.Size.of(128, 1, 1));
                     }
                 } else {
                     const contig = layer.contig.?;
-                    // 1. Grouped gate + up + activation
-                    e.setPipeline(w.grp_gu_pipe);
-                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                    e.setBuffer(contig.wg_buf, contig.wg_off, 1);
-                    e.setBuffer(contig.sg_buf, contig.sg_off, 2);
-                    e.setBuffer(contig.wu_buf, contig.wu_off, 3);
-                    e.setBuffer(contig.su_buf, contig.su_off, 4);
-                    if (w.fp4_mode == .nvfp4) {
-                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 5);
-                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 6);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 7);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 8);
-                        e.setBuffer(pa.act.buf, pa.act.off, 9);
-                        e.setValue(gargs, 10);
-                    } else {
+                    if (use_q4_mma_pf) {
+                        // Phase-keyed Metal 4 NAX (BM=64, BN=64/128, TG=256 on M5+) or simdgroup MMA (BM=16, BN=32, TG=128 fallback) prefill
+                        const bn_gu: u32 = if (w.q4_nax_pf) 64 else 32;
+                        const bn_dn: u32 = if (w.q4_nax_pf) 128 else 32;
+                        const tg_sz: u32 = if (w.q4_nax_pf) 256 else 128;
+                        e.setPipeline(w.mma_pf_gu_pipe.?);
+                        e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                        e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                        e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                        e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                        e.setBuffer(contig.su_buf, contig.su_off, 4);
                         e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
                         e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
                         e.setBuffer(pa.act.buf, pa.act.off, 7);
                         e.setValue(gargs, 8);
-                    }
-                    e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                        e.dispatchGroups(mtl.Size.of((w.dims.inter + bn_gu - 1) / bn_gu, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
 
-                    // 2. Grouped down_proj
-                    e.setPipeline(w.grp_dn_pipe);
-                    e.setBuffer(pa.act.buf, pa.act.off, 0);
-                    e.setBuffer(contig.wd_buf, contig.wd_off, 1);
-                    e.setBuffer(contig.sd_buf, contig.sd_off, 2);
-                    if (w.fp4_mode == .nvfp4) {
-                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 3);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 4);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 5);
-                        e.setBuffer(pa.eout.buf, pa.eout.off, 6);
-                        e.setValue(gargs, 7);
-                    } else {
+                        e.setPipeline(w.mma_pf_dn_pipe.?);
+                        e.setBuffer(pa.act.buf, pa.act.off, 0);
+                        e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                        e.setBuffer(contig.sd_buf, contig.sd_off, 2);
                         e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
                         e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
                         e.setBuffer(pa.eout.buf, pa.eout.off, 5);
                         e.setValue(gargs, 6);
+                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + bn_dn - 1) / bn_dn, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+                    } else {
+                        // 1. Grouped gate + up + activation
+                        e.setPipeline(w.grp_gu_pipe);
+                        e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                        e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                        e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                        e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                        e.setBuffer(contig.su_buf, contig.su_off, 4);
+                        if (w.fp4_mode == .nvfp4) {
+                            e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 5);
+                            e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 6);
+                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 7);
+                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 8);
+                            e.setBuffer(pa.act.buf, pa.act.off, 9);
+                            e.setValue(gargs, 10);
+                        } else {
+                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
+                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
+                            e.setBuffer(pa.act.buf, pa.act.off, 7);
+                            e.setValue(gargs, 8);
+                        }
+                        e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
+
+                        // 2. Grouped down_proj
+                        e.setPipeline(w.grp_dn_pipe);
+                        e.setBuffer(pa.act.buf, pa.act.off, 0);
+                        e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                        e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                        if (w.fp4_mode == .nvfp4) {
+                            e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 3);
+                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 4);
+                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 5);
+                            e.setBuffer(pa.eout.buf, pa.eout.off, 6);
+                            e.setValue(gargs, 7);
+                        } else {
+                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
+                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
+                            e.setBuffer(pa.eout.buf, pa.eout.off, 5);
+                            e.setValue(gargs, 6);
+                        }
+                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
                     }
-                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
                 }
             }
 
@@ -2703,7 +3171,7 @@ const Worker = struct {
     }
 
     fn buildModelInfo(w: *const Worker) ModelInfoResp {
-        var caps: u32 = AFD_CAP_FP8_WIRE | AFD_CAP_GROUPED_PREFILL | AFD_CAP_PINGPONG | AFD_CAP_WORKER_INFO;
+        var caps: u32 = AFD_CAP_FP8_WIRE | AFD_CAP_GROUPED_PREFILL | AFD_CAP_PINGPONG | AFD_CAP_WORKER_INFO | AFD_CAP_TUNING_DIGEST;
         if (w.dual_10gbe_striped) caps |= AFD_CAP_DUAL_STRIPED;
         return .{
             .hidden_dim = w.dims.hidden,
@@ -2717,7 +3185,7 @@ const Worker = struct {
         };
     }
 
-    fn buildWorkerInfoJson(w: *Worker, buf: []u8) []const u8 {
+    fn buildWorkerInfoJson(w: *Worker, fd: c_int, buf: []u8) []const u8 {
         const host_chip = w.chip_slug_buf[0..w.chip_slug_len];
         const b1_gu = w.ptrs_dec_gu_pipes.select(1).cfg;
         const b1_dc = w.ptrs_dec_dc_pipes.select(1).cfg;
@@ -2731,11 +3199,48 @@ const Worker = struct {
         w.stats_mu.unlock(w.io);
         const rdma_avg_us: f64 = if (ep_calls > 0) @as(f64, @floatFromInt(rdma_us)) / @as(f64, @floatFromInt(ep_calls)) else 0.0;
         const peer_gpu_avg_us: f64 = if (ep_calls > 0) @as(f64, @floatFromInt(peer_gpu_us)) / @as(f64, @floatFromInt(ep_calls)) else 0.0;
+
+        const nic = common_stats.resolveConnNicInfo(fd, &w.host_telemetry);
+        const wired_limit_mb = common_stats.readWiredLimitMb();
+        const swap_used_mb = common_stats.readSwapUsedMb();
+        const low_power_mode = common_stats.readLowPowerMode();
+        const mac_wired_gib: f64 = @as(f64, @floatFromInt(w.device.allocated())) / @as(f64, @floatFromInt(@as(u64, 1) << 30));
+        const dram_floor: f64 = if (w.tuning.dramFloorGbps() > 0.0) w.tuning.dramFloorGbps() else w.fallback_dram_floor;
+        var rtt_buf: [32]u8 = undefined;
+        const rtt_str = if (w.ep_peer_rtt_p50_us) |v| (std.fmt.bufPrint(&rtt_buf, "{d:.2}", .{v}) catch "null") else "null";
+        var bw_buf: [32]u8 = undefined;
+        const bw_str = if (w.ep_peer_bw_GB_s) |v| (std.fmt.bufPrint(&bw_buf, "{d:.3}", .{v}) catch "null") else "null";
+
+        var nic_iface_esc_buf: [192]u8 = undefined;
+        var nic_media_esc_buf: [320]u8 = undefined;
+        const nic_iface_esc = common_stats.jsonEscapeBuf(nic.iface(), &nic_iface_esc_buf);
+        const nic_media_esc = common_stats.jsonEscapeBuf(nic.media(), &nic_media_esc_buf);
+
         const p1 = std.fmt.bufPrint(
             buf,
-            "{{\"chip_slug\":\"{s}\",\"tuning_loaded\":{},\"tuning_path\":\"{s}\",\"tuning_chip_slug\":\"{s}\",\"tuning_shape\":\"{s}\",\"fp4_mode\":\"{s}\",\"decode_gu_kernel\":\"{s}\",\"decode_dc_kernel\":\"{s}\",\"decode_gu_b1\":{{\"sg\":{d},\"rps\":{d},\"k_unroll\":{d},\"stage_x\":{d}}},\"decode_dc_b1\":{{\"sg\":{d},\"rps\":{d},\"k_unroll\":{d}}},\"prefill_kernel\":\"{s}\",\"mma_min_occ\":{d},\"keephot_min_gap_us\":{d},\"num_remote_layers\":{d},\"remote_mask_lo\":{d},\"remote_mask_hi\":{d},\"hidden\":{d},\"inter\":{d},\"experts\":{d},\"topk\":{d},\"act_mode\":{d},\"routed_scale\":{d:.4},\"swiglu_alpha\":{d:.4}",
+            "{{\"probe_only\":false,\"chip_slug\":\"{s}\",\"sku_id\":\"{s}\",\"gpu_cores\":{d},\"total_ram_gib\":{d:.2},\"usable_wired_gib\":{d:.2},\"mac_wired_gib\":{d:.3},\"wired_limit_mb\":{d},\"swap_used_mb\":{d:.2},\"low_power_mode\":{},\"dram_floor_GB_s\":{d:.4},\"tuning_sha256\":\"{s}\",\"nic_iface\":\"{s}\",\"nic_media\":\"{s}\",\"nic_mtu\":{d},\"nic_link_Gbps\":{d:.2},\"supported_quants\":[\"mxfp4\",\"nvfp4\",\"fp8\",\"bf16\"]",
             .{
                 host_chip,
+                w.host_telemetry.skuId(),
+                w.host_telemetry.gpu_cores,
+                w.host_telemetry.total_ram_gib,
+                w.host_telemetry.usable_wired_gib,
+                mac_wired_gib,
+                wired_limit_mb,
+                swap_used_mb,
+                low_power_mode,
+                dram_floor,
+                w.tuning.sha256Hex(),
+                nic_iface_esc,
+                nic_media_esc,
+                nic.mtu,
+                nic.link_gbps,
+            },
+        ) catch return "{}";
+        const p2 = std.fmt.bufPrint(
+            buf[p1.len..],
+            ",\"tuning_loaded\":{},\"tuning_path\":\"{s}\",\"tuning_chip_slug\":\"{s}\",\"tuning_shape\":\"{s}\",\"fp4_mode\":\"{s}\",\"decode_gu_kernel\":\"{s}\",\"decode_dc_kernel\":\"{s}\",\"decode_gu_b1\":{{\"sg\":{d},\"rps\":{d},\"k_unroll\":{d},\"stage_x\":{d}}},\"decode_dc_b1\":{{\"sg\":{d},\"rps\":{d},\"k_unroll\":{d}}},\"prefill_kernel\":\"{s}\",\"mma_min_occ\":{d},\"keephot_min_gap_us\":{d},\"num_remote_layers\":{d},\"remote_mask_lo\":{d},\"remote_mask_hi\":{d},\"hidden\":{d},\"inter\":{d},\"experts\":{d},\"topk\":{d},\"act_mode\":{d},\"routed_scale\":{d:.4},\"swiglu_alpha\":{d:.4}",
+            .{
                 w.tuning.loaded,
                 w.tuning.sourcePath(),
                 w.tuning.tableChipSlug(),
@@ -2765,15 +3270,17 @@ const Worker = struct {
                 w.dims.swiglu_alpha,
             },
         ) catch return "{}";
-        const p2 = std.fmt.bufPrint(
-            buf[p1.len..],
-            ",\"ep_world\":{d},\"ep_rank\":{d},\"ep_first\":{d},\"ep_last\":{d},\"ep_transport\":\"{s}\",\"link_topology\":\"{s}\",\"rdma_links\":{d},\"rdma_lanes\":{d},\"rdma_devs\":\"{s}\",\"ep_rpc_calls\":{d},\"rdma_avg_us\":{d:.2},\"peer_gpu_avg_us\":{d:.2}}}",
+        const p3 = std.fmt.bufPrint(
+            buf[p1.len + p2.len ..],
+            ",\"ep_world\":{d},\"ep_rank\":{d},\"ep_first\":{d},\"ep_last\":{d},\"ep_transport\":\"{s}\",\"ep_peer_rtt_p50_us\":{s},\"ep_peer_bw_GB_s\":{s},\"link_topology\":\"{s}\",\"rdma_links\":{d},\"rdma_lanes\":{d},\"rdma_devs\":\"{s}\",\"ep_rpc_calls\":{d},\"rdma_avg_us\":{d:.2},\"peer_gpu_avg_us\":{d:.2},\"load_bytes_loaded\":{d},\"load_bytes_total\":{d},\"load_elapsed_ms\":{d}}}",
             .{
                 w.ep.world,
                 w.ep.rank,
                 w.ep.first,
                 w.ep.last,
                 w.ep_transport_name,
+                rtt_str,
+                bw_str,
                 if (w.dual_10gbe_striped) "dual_10gbe_striped" else "single_10gbe",
                 w.rdma_links,
                 w.rdma_lanes,
@@ -2781,9 +3288,12 @@ const Worker = struct {
                 ep_calls,
                 rdma_avg_us,
                 peer_gpu_avg_us,
+                w.load_bytes_loaded,
+                w.load_bytes_total,
+                w.load_progress_ms,
             },
         ) catch return "{}";
-        return buf[0 .. p1.len + p2.len];
+        return buf[0 .. p1.len + p2.len + p3.len];
     }
 
     fn buildHealth(w: *Worker) HealthResp {
@@ -3144,6 +3654,205 @@ fn recvHdrIdleAware(fd: c_int, dst: []u8, authed: bool, auth_deadline_ns: ?u64, 
     }
 }
 
+fn drainExact(fd: c_int, n_bytes: usize) !void {
+    var sink: [16384]u8 = undefined;
+    var rem = n_bytes;
+    while (rem > 0) {
+        const take = @min(rem, sink.len);
+        try recvAll(fd, sink[0..take]);
+        rem -= take;
+    }
+}
+
+fn sendBenchProbeStatus(fd: c_int, reply_magic: u32, seq_id: u32, status: u32) !void {
+    const resp: BenchProbeResp = .{
+        .status = status,
+        .rx_bytes = 0,
+        .worker_recv_ns = 0,
+    };
+    const rh: WireHdr = .{
+        .magic = reply_magic,
+        .op = AFD_OP_BENCH_PROBE,
+        .flags = 0,
+        .seq_id = seq_id,
+        .payload_len = @sizeOf(BenchProbeResp),
+    };
+    try sendAll(fd, std.mem.asBytes(&rh));
+    try sendAll(fd, std.mem.asBytes(&resp));
+}
+
+/// Shared `AFD_OP_BENCH_PROBE` handler for both live Metal workers and `--probe-only` daemons.
+/// Enforces: post-auth, zero `--unsafe-no-auth` amplification (`AFD_STATUS_UNAUTHORIZED`),
+/// 4 MiB frame cap (`AFD_STATUS_INVALID_REQ`), `active_rpcs > 0 || idle < 5s` live-traffic
+/// guard (`AFD_STATUS_BUSY`), and single-buffer atomic try-lock (`AFD_STATUS_BUSY`).
+fn handleBenchProbeOp(
+    fd: c_int,
+    reply_magic: u32,
+    hdr: WireHdr,
+    has_auth_token: bool,
+    active_rpcs: *const std.atomic.Value(u32),
+    last_rpc_ns: *const std.atomic.Value(u64),
+    probe_busy: *std.atomic.Value(bool),
+    probe_scratch: []u8,
+) !void {
+    const max_frame_payload: u32 = @sizeOf(BenchProbeReq) + AFD_MAX_BENCH_PROBE_BYTES;
+    if (hdr.payload_len < @sizeOf(BenchProbeReq) or hdr.payload_len > max_frame_payload) {
+        if (hdr.payload_len > 0 and hdr.payload_len <= AFD_MAX_CTRL_PAYLOAD) {
+            drainExact(fd, hdr.payload_len) catch {};
+        }
+        sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INVALID_REQ) catch {};
+        return error.BenchProbeFramingViolation;
+    }
+
+    const t_recv0 = nowNs();
+    var req: BenchProbeReq = undefined;
+    try recvAll(fd, std.mem.asBytes(&req));
+    const trailing_bytes: usize = hdr.payload_len - @sizeOf(BenchProbeReq);
+
+    if (req.tx_bytes > AFD_MAX_BENCH_PROBE_BYTES or trailing_bytes != req.tx_bytes) {
+        // Drain up to max_frame_payload if already bounded, then reject and close framing violation
+        sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INVALID_REQ) catch {};
+        return error.BenchProbeFramingViolation;
+    }
+
+    if (req.probe_kind > AFD_BENCH_PROBE_BIDIR_ECHO or
+        req.rx_bytes > AFD_MAX_BENCH_PROBE_BYTES or
+        (req.flags & ~@as(u32, AFD_BENCH_PROBE_FLAG_TOUCH)) != 0)
+    {
+        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INVALID_REQ);
+        return;
+    }
+
+    // Never allow amplification under --unsafe-no-auth (auth_token == null)
+    if (!has_auth_token) {
+        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_UNAUTHORIZED);
+        return;
+    }
+
+    // Live-traffic idle guard (active_rpcs > 0 or within 5s of last_rpc_ns)
+    if (!common_wire.isBenchProbeIdle(active_rpcs.load(.acquire), last_rpc_ns.load(.acquire), nowNs())) {
+        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_BUSY);
+        return;
+    }
+
+    // Atomic single-buffer try-lock (zero per-connection heap growth)
+    if (probe_busy.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_BUSY);
+        return;
+    }
+    defer probe_busy.store(false, .release);
+
+    if (probe_scratch.len < AFD_MAX_BENCH_PROBE_BYTES) {
+        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INTERNAL_ERR);
+        return;
+    }
+
+    if (req.tx_bytes > 0) {
+        try recvAll(fd, probe_scratch[0..req.tx_bytes]);
+    }
+
+    const resp_rx: u32 = switch (req.probe_kind) {
+        AFD_BENCH_PROBE_UPLINK_SINK => 0,
+        AFD_BENCH_PROBE_ECHO_RTT, AFD_BENCH_PROBE_DOWNLINK_SRC, AFD_BENCH_PROBE_BIDIR_ECHO => req.rx_bytes,
+        else => 0,
+    };
+
+    const touch = (req.flags & AFD_BENCH_PROBE_FLAG_TOUCH) != 0;
+    if (resp_rx > req.tx_bytes) {
+        const fill: u8 = if (touch) 0xA5 else 0x00;
+        @memset(probe_scratch[req.tx_bytes..resp_rx], fill);
+    } else if (touch and req.tx_bytes > 0 and req.probe_kind == AFD_BENCH_PROBE_UPLINK_SINK) {
+        var acc: u8 = 0;
+        var off: usize = 0;
+        while (off < req.tx_bytes) : (off += 4096) {
+            acc ^= probe_scratch[off];
+        }
+        std.mem.doNotOptimizeAway(&acc);
+    }
+
+    const recv_ns: u64 = nowNs() -| t_recv0;
+    const resp: BenchProbeResp = .{
+        .status = AFD_STATUS_OK,
+        .rx_bytes = resp_rx,
+        .worker_recv_ns = recv_ns,
+    };
+    const rh: WireHdr = .{
+        .magic = reply_magic,
+        .op = AFD_OP_BENCH_PROBE,
+        .flags = 0,
+        .seq_id = hdr.seq_id,
+        .payload_len = @sizeOf(BenchProbeResp) + resp_rx,
+    };
+    if (resp_rx > 0) {
+        try writev3All(fd, std.mem.asBytes(&rh), std.mem.asBytes(&resp), probe_scratch[0..resp_rx]);
+    } else {
+        try sendAll(fd, std.mem.asBytes(&rh));
+        try sendAll(fd, std.mem.asBytes(&resp));
+    }
+}
+
+/// Shared selector-scoped `AFD_OP_TUNING_DIGEST` handler.
+fn handleTuningDigestOp(
+    a: Allocator,
+    fd: c_int,
+    reply_magic: u32,
+    hdr: WireHdr,
+    rx_buf: *std.ArrayList(u8),
+    explicit_tuning_path: ?[]const u8,
+    host_info: *const common_stats.HostTelemetry,
+    fallback_dram_floor: f64,
+) !void {
+    if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) {
+        const rh_err: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_ERR, .flags = 0, .seq_id = hdr.seq_id, .payload_len = 0 };
+        sendAll(fd, std.mem.asBytes(&rh_err)) catch {};
+        return error.PayloadTooLarge;
+    }
+    if (hdr.payload_len > 0) {
+        try rx_buf.resize(a, hdr.payload_len);
+        try recvAll(fd, rx_buf.items[0..hdr.payload_len]);
+    }
+    const raw_sel = if (hdr.payload_len > 0) rx_buf.items[0..hdr.payload_len] else "";
+    const sel = common_wire.parseTuningDigestSelector(raw_sel) catch {
+        const rh_err: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_ERR, .flags = 0, .seq_id = hdr.seq_id, .payload_len = 0 };
+        try sendAll(fd, std.mem.asBytes(&rh_err));
+        return;
+    };
+
+    const file_content = TuningConfig.lookupTuningFileForQuant(
+        a,
+        explicit_tuning_path,
+        host_info.chipSlug(),
+        host_info.gpu_cores,
+        sel.quant,
+    );
+    defer if (file_content) |fc| a.free(fc);
+
+    var jbuf: [16384]u8 = undefined;
+    const json_bytes = TuningConfig.buildTuningDigestJson(
+        file_content,
+        sel.quant,
+        sel.shape,
+        host_info.chipSlug(),
+        host_info.gpu_cores,
+        fallback_dram_floor,
+        &jbuf,
+    );
+    const rh: WireHdr = .{
+        .magic = reply_magic,
+        .op = AFD_OP_TUNING_DIGEST,
+        .flags = 0,
+        .seq_id = hdr.seq_id,
+        .payload_len = @intCast(json_bytes.len),
+    };
+    try sendAll(fd, std.mem.asBytes(&rh));
+    try sendAll(fd, json_bytes);
+}
+
 fn handleTcpConn(w: *Worker, fd: c_int) void {
     defer {
         _ = std.c.close(fd);
@@ -3280,7 +3989,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
             }
             var info = w.buildModelInfo();
-            if (w.auth_token != null) info.cap_flags |= AFD_CAP_AUTH_REQUIRED;
+            if (w.auth_token != null) info.cap_flags |= AFD_CAP_AUTH_REQUIRED | AFD_CAP_BENCH_PROBE;
             const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_MODEL_INFO, .flags = 0, .seq_id = hdr.seq_id, .payload_len = @sizeOf(ModelInfoResp) };
             sendAll(fd, std.mem.asBytes(&rh)) catch break;
             sendAll(fd, std.mem.asBytes(&info)) catch break;
@@ -3290,11 +3999,33 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
                 recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
             }
-            var jbuf: [1536]u8 = undefined;
-            const json_bytes = w.buildWorkerInfoJson(&jbuf);
+            var jbuf: [4096]u8 = undefined;
+            const json_bytes = w.buildWorkerInfoJson(fd, &jbuf);
             const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_WORKER_INFO, .flags = 0, .seq_id = hdr.seq_id, .payload_len = @intCast(json_bytes.len) };
             sendAll(fd, std.mem.asBytes(&rh)) catch break;
             sendAll(fd, json_bytes) catch break;
+        } else if (hdr.op == AFD_OP_BENCH_PROBE) {
+            handleBenchProbeOp(
+                fd,
+                reply_magic,
+                hdr,
+                w.auth_token != null,
+                &w.active_rpcs,
+                &w.last_rpc_ns,
+                &w.probe_busy,
+                w.probe_scratch,
+            ) catch break;
+        } else if (hdr.op == AFD_OP_TUNING_DIGEST) {
+            handleTuningDigestOp(
+                w.a,
+                fd,
+                reply_magic,
+                hdr,
+                &rx_buf,
+                w.explicit_tuning_path,
+                &w.host_telemetry,
+                if (w.tuning.dramFloorGbps() > 0.0) w.tuning.dramFloorGbps() else w.fallback_dram_floor,
+            ) catch break;
         } else if (hdr.op == AFD_OP_MOE_REQ) {
             const is_dual_flag = (hdr.flags & AFD_FLAG_DUAL_STRIPED) != 0;
             if (w.dual_10gbe_striped) {
@@ -3475,8 +4206,11 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 }
                 continue;
             }
-            const want_prefill = is_fp8_wire or (n_rows > MAX_DECODE_ROWS) or
-                (w.grouped_prefill and n_rows >= AFD_FP8_WIRE_MIN_ROWS);
+            const want_prefill = if (w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16)
+                (is_prefill_flag or (n_rows > MAX_DECODE_ROWS))
+            else
+                (is_fp8_wire or (n_rows > MAX_DECODE_ROWS) or
+                    (w.grouped_prefill and n_rows >= AFD_FP8_WIRE_MIN_ROWS));
 
             if (!want_prefill) {
                 // Fast zero-copy direct readv into Metal shared decode arena for this microbatch!
@@ -3768,6 +4502,35 @@ fn runEpPeerLane(w: *Worker, lane: u32) void {
             break;
         }
 
+        // Quick EP=2 startup echo probe from Rank 0 (for WORKER_INFO ep_peer_rtt_p50_us / ep_peer_bw_GB_s)
+        if (req.op == ep_rdma.EP_OP_ECHO_PROBE) {
+            const payload_len: usize = @as(usize, got_bytes) - @sizeOf(ep_rdma.EpReqHdr);
+            var echo_resp: ep_rdma.EpRespHdr = .{
+                .seq_id = req.seq_id,
+                .status = 0,
+                .flags = ep_rdma.EP_RESP_FLAG_NONE,
+                .peer_gpu_us = 0,
+                .peer_wall_us = elapsedUsU32(wall_t0),
+            };
+            const send_rc = if (payload_len > 0) blk: {
+                const tx_echo = [2]ep_rdma.Tb5Iov{
+                    .{ .base = &echo_resp, .len = @sizeOf(ep_rdma.EpRespHdr) },
+                    .{ .base = rx_buf.ptr + @sizeOf(ep_rdma.EpReqHdr), .len = payload_len },
+                };
+                break :blk fab.sendIov(lane, &tx_echo);
+            } else blk: {
+                const tx_echo = [1]ep_rdma.Tb5Iov{.{ .base = &echo_resp, .len = @sizeOf(ep_rdma.EpRespHdr) }};
+                break :blk fab.sendIov(lane, &tx_echo);
+            };
+            if (send_rc != 0) {
+                w.ep_peer_fatal.store(true, .release);
+                w.stop.store(true, .release);
+                fab.markDead();
+                break;
+            }
+            continue;
+        }
+
         const layer_id: u32 = req.layer_id;
         const n_rows: u32 = req.n_rows;
         const wts_prescaled = (req.flags & ep_rdma.EP_REQ_FLAG_WTS_PRESCALED) != 0;
@@ -3939,6 +4702,325 @@ fn runEpPeerLane(w: *Worker, lane: u32) void {
     }
 }
 
+/// Quick 10-iteration EP=2 Rank 0 -> Rank 1 echo probe over TB5 RDMA / TCP fabric
+/// to populate `ep_peer_rtt_p50_us` and `ep_peer_bw_GB_s` in `AFD_OP_WORKER_INFO`.
+fn runEpStartupEchoProbe(w: *Worker) void {
+    const fab = w.ep_fab orelse return;
+    const lane: u32 = ep_rdma.LANE_DEC0;
+    const rtt_bytes: usize = 4096;
+    const bw_bytes: usize = 65536;
+    const buf = w.a.alloc(u8, bw_bytes) catch return;
+    defer w.a.free(buf);
+    @memset(buf, 0x5A);
+    const rx = w.a.alloc(u8, @sizeOf(ep_rdma.EpRespHdr) + bw_bytes) catch return;
+    defer w.a.free(rx);
+
+    var rtts: [10]f64 = undefined;
+    for (0..10) |i| {
+        const seq = w.ep_seq.fetchAdd(1, .acq_rel);
+        var req: ep_rdma.EpReqHdr = .{
+            .seq_id = seq,
+            .op = ep_rdma.EP_OP_ECHO_PROBE,
+            .flags = 0,
+            .layer_id = 0,
+            .mb_id = 0,
+            .n_rows = 0,
+        };
+        const tx_iovs = [2]ep_rdma.Tb5Iov{
+            .{ .base = &req, .len = @sizeOf(ep_rdma.EpReqHdr) },
+            .{ .base = buf.ptr, .len = rtt_bytes },
+        };
+        const rx_iovs = [1]ep_rdma.Tb5Iov{.{ .base = rx.ptr, .len = @sizeOf(ep_rdma.EpRespHdr) + rtt_bytes }};
+        const t0 = nowNs();
+        if (fab.sendIov(lane, &tx_iovs) != 0) return;
+        var got: u32 = 0;
+        if (fab.recvIov(lane, &rx_iovs, &got, false) != 0) return;
+        const dt_ns = nowNs() -| t0;
+        if (got != @sizeOf(ep_rdma.EpRespHdr) + rtt_bytes) return;
+        rtts[i] = @as(f64, @floatFromInt(dt_ns)) / 1000.0;
+    }
+    std.mem.sort(f64, &rtts, {}, std.sort.asc(f64));
+    const p50_us = 0.5 * (rtts[4] + rtts[5]);
+
+    const t_bw0 = nowNs();
+    for (0..10) |_| {
+        const seq = w.ep_seq.fetchAdd(1, .acq_rel);
+        var req: ep_rdma.EpReqHdr = .{
+            .seq_id = seq,
+            .op = ep_rdma.EP_OP_ECHO_PROBE,
+            .flags = 0,
+            .layer_id = 0,
+            .mb_id = 0,
+            .n_rows = 0,
+        };
+        const tx_iovs = [2]ep_rdma.Tb5Iov{
+            .{ .base = &req, .len = @sizeOf(ep_rdma.EpReqHdr) },
+            .{ .base = buf.ptr, .len = bw_bytes },
+        };
+        const rx_iovs = [1]ep_rdma.Tb5Iov{.{ .base = rx.ptr, .len = @sizeOf(ep_rdma.EpRespHdr) + bw_bytes }};
+        if (fab.sendIov(lane, &tx_iovs) != 0) return;
+        var got: u32 = 0;
+        if (fab.recvIov(lane, &rx_iovs, &got, false) != 0) return;
+        if (got != @sizeOf(ep_rdma.EpRespHdr) + bw_bytes) return;
+    }
+    const bw_ns = nowNs() -| t_bw0;
+    const bw_gb_s: f64 = if (bw_ns > 0)
+        (@as(f64, @floatFromInt(10 * 2 * bw_bytes)) / @as(f64, @floatFromInt(bw_ns)))
+    else
+        0.0;
+
+    w.ep_peer_rtt_p50_us = p50_us;
+    w.ep_peer_bw_GB_s = bw_gb_s;
+    std.log.info("afd_moe_worker: EP=2 peer echo probe OK ({s}: rtt_p50={d:.1} us, bw={d:.3} GB/s)", .{
+        w.ep_transport_name,
+        p50_us,
+        bw_gb_s,
+    });
+}
+
+// ============================================================================
+// Weightless `--probe-only` Daemon (0 GiB Model Memory, Zero Metal Pipelines)
+// ============================================================================
+const ProbeDaemon = struct {
+    a: Allocator,
+    auth_token: ?[]const u8 = null,
+    explicit_tuning_path: ?[]const u8 = null,
+    host_telemetry: common_stats.HostTelemetry,
+    fallback_dram_floor: f64 = 0.0,
+    probe_scratch: []u8,
+    probe_busy: std.atomic.Value(bool) = .init(false),
+    active_rpcs: std.atomic.Value(u32) = .init(0),
+    last_rpc_ns: std.atomic.Value(u64) = .init(0),
+    active_conns: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(a: Allocator, token: ?[]const u8, tuning_path: ?[]const u8) !*ProbeDaemon {
+        const d = try a.create(ProbeDaemon);
+        errdefer a.destroy(d);
+        const scratch = try a.alloc(u8, AFD_MAX_BENCH_PROBE_BYTES);
+        errdefer a.free(scratch);
+        @memset(scratch, 0x5A);
+        const ht = common_stats.HostTelemetry.collectStatic();
+        const dram_floor = TuningConfig.detectFallbackDramFloor(a, ht.chipSlug(), ht.gpu_cores);
+        d.* = .{
+            .a = a,
+            .auth_token = token,
+            .explicit_tuning_path = tuning_path,
+            .host_telemetry = ht,
+            .fallback_dram_floor = dram_floor,
+            .probe_scratch = scratch,
+        };
+        return d;
+    }
+
+    fn buildModelInfo(d: *const ProbeDaemon) ModelInfoResp {
+        var caps: u32 = AFD_CAP_WORKER_INFO | AFD_CAP_TUNING_DIGEST | AFD_CAP_PROBE_ONLY;
+        if (d.auth_token != null) caps |= AFD_CAP_AUTH_REQUIRED | AFD_CAP_BENCH_PROBE;
+        return .{
+            .hidden_dim = 0,
+            .inter_dim = 0,
+            .num_experts = 0,
+            .topk = 0,
+            .total_layers = 0,
+            .fp4_mode = 0,
+            .cap_flags = caps,
+            .wire_version = common_wire.AFD_PROTO_VERSION,
+        };
+    }
+
+    fn buildWorkerInfoJson(d: *const ProbeDaemon, fd: c_int, buf: []u8) []const u8 {
+        const nic = common_stats.resolveConnNicInfo(fd, &d.host_telemetry);
+        const wired_limit_mb = common_stats.readWiredLimitMb();
+        const swap_used_mb = common_stats.readSwapUsedMb();
+        const low_power_mode = common_stats.readLowPowerMode();
+        var nic_iface_esc_buf: [192]u8 = undefined;
+        var nic_media_esc_buf: [320]u8 = undefined;
+        const nic_iface_esc = common_stats.jsonEscapeBuf(nic.iface(), &nic_iface_esc_buf);
+        const nic_media_esc = common_stats.jsonEscapeBuf(nic.media(), &nic_media_esc_buf);
+        return std.fmt.bufPrint(
+            buf,
+            "{{\"probe_only\":true,\"chip_slug\":\"{s}\",\"sku_id\":\"{s}\",\"gpu_cores\":{d},\"total_ram_gib\":{d:.2},\"usable_wired_gib\":{d:.2},\"mac_wired_gib\":0.000,\"wired_limit_mb\":{d},\"swap_used_mb\":{d:.2},\"low_power_mode\":{},\"dram_floor_GB_s\":{d:.4},\"tuning_sha256\":\"\",\"nic_iface\":\"{s}\",\"nic_media\":\"{s}\",\"nic_mtu\":{d},\"nic_link_Gbps\":{d:.2},\"supported_quants\":[\"mxfp4\",\"nvfp4\",\"fp8\",\"bf16\"],\"tuning_loaded\":false,\"num_remote_layers\":0,\"hidden\":0,\"inter\":0,\"experts\":0,\"topk\":0,\"ep_world\":1,\"ep_rank\":0,\"ep_transport\":\"none\",\"ep_peer_rtt_p50_us\":null,\"ep_peer_bw_GB_s\":null}}",
+            .{
+                d.host_telemetry.chipSlug(),
+                d.host_telemetry.skuId(),
+                d.host_telemetry.gpu_cores,
+                d.host_telemetry.total_ram_gib,
+                d.host_telemetry.usable_wired_gib,
+                wired_limit_mb,
+                swap_used_mb,
+                low_power_mode,
+                d.fallback_dram_floor,
+                nic_iface_esc,
+                nic_media_esc,
+                nic.mtu,
+                nic.link_gbps,
+            },
+        ) catch "{}";
+    }
+};
+
+fn handleProbeConn(d: *ProbeDaemon, fd: c_int) void {
+    defer {
+        _ = std.c.close(fd);
+        _ = d.active_conns.fetchSub(1, .acq_rel);
+    }
+    var one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &one, @sizeOf(c_int));
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, SO_NOSIGPIPE, &one, @sizeOf(c_int));
+    var bsz: c_int = 4 * 1024 * 1024;
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &bsz, @sizeOf(c_int));
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVBUF, &bsz, @sizeOf(c_int));
+    var tv_auth: std.c.timeval = .{ .sec = 2, .usec = 0 };
+    var tv_io: std.c.timeval = .{ .sec = 30, .usec = 0 };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv_auth, @sizeOf(std.c.timeval));
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv_io, @sizeOf(std.c.timeval));
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(d.a);
+
+    var authed: bool = (d.auth_token == null);
+    const auth_deadline_ns: ?u64 = if (authed) null else (nowNs() + 3 * std.time.ns_per_s);
+    if (authed) {
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv_io, @sizeOf(std.c.timeval));
+    }
+
+    while (!d.stop.load(.acquire)) {
+        var hdr: WireHdr = undefined;
+        recvHdrIdleAware(fd, std.mem.asBytes(&hdr), authed, auth_deadline_ns, &d.stop) catch break;
+        if (hdr.magic != AFD_WIRE_MAGIC and hdr.magic != AFD3_WIRE_MAGIC) {
+            std.log.err("afd_moe_worker(probe-only): bad wire magic 0x{x}", .{hdr.magic});
+            break;
+        }
+        const reply_magic = hdr.magic;
+
+        if (hdr.op == AFD_OP_HELLO) {
+            if (hdr.payload_len > AFD_HELLO_MAX_TOKEN_LEN) break;
+            if (hdr.payload_len > 0) {
+                rx_buf.resize(d.a, hdr.payload_len) catch break;
+                recvAllDeadline(fd, rx_buf.items[0..hdr.payload_len], if (authed) null else auth_deadline_ns) catch break;
+            }
+            const got_tok = if (hdr.payload_len > 0) rx_buf.items[0..hdr.payload_len] else "";
+            const ok = if (d.auth_token) |exp| constantTimeTokenEql(exp, got_tok) else true;
+            const resp: HelloResp = .{
+                .status = if (ok) AFD_STATUS_OK else AFD_STATUS_UNAUTHORIZED,
+                .wire_version = common_wire.AFD_PROTO_VERSION,
+            };
+            const rh: WireHdr = .{
+                .magic = reply_magic,
+                .op = AFD_OP_HELLO,
+                .flags = 0,
+                .seq_id = hdr.seq_id,
+                .payload_len = @sizeOf(HelloResp),
+            };
+            sendAll(fd, std.mem.asBytes(&rh)) catch break;
+            sendAll(fd, std.mem.asBytes(&resp)) catch break;
+            if (!ok) break;
+            authed = true;
+            _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv_io, @sizeOf(std.c.timeval));
+            continue;
+        }
+
+        if (!authed) {
+            std.log.warn("afd_moe_worker(probe-only): rejected unauthenticated op={d} before AFD_OP_HELLO", .{hdr.op});
+            const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_ERR, .flags = 0, .seq_id = hdr.seq_id, .payload_len = 0 };
+            sendAll(fd, std.mem.asBytes(&rh)) catch {};
+            break;
+        }
+
+        if (hdr.op == AFD_OP_PING) {
+            if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
+            if (hdr.payload_len > 0) {
+                rx_buf.resize(d.a, hdr.payload_len) catch break;
+                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+            }
+            const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_PING, .flags = 0, .seq_id = hdr.seq_id, .payload_len = hdr.payload_len };
+            sendAll(fd, std.mem.asBytes(&rh)) catch break;
+            if (hdr.payload_len > 0) sendAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+        } else if (hdr.op == AFD_OP_MODEL_INFO) {
+            if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
+            if (hdr.payload_len > 0) {
+                rx_buf.resize(d.a, hdr.payload_len) catch break;
+                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+            }
+            const info = d.buildModelInfo();
+            const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_MODEL_INFO, .flags = 0, .seq_id = hdr.seq_id, .payload_len = @sizeOf(ModelInfoResp) };
+            sendAll(fd, std.mem.asBytes(&rh)) catch break;
+            sendAll(fd, std.mem.asBytes(&info)) catch break;
+        } else if (hdr.op == AFD_OP_WORKER_INFO) {
+            if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
+            if (hdr.payload_len > 0) {
+                rx_buf.resize(d.a, hdr.payload_len) catch break;
+                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+            }
+            var jbuf: [4096]u8 = undefined;
+            const json_bytes = d.buildWorkerInfoJson(fd, &jbuf);
+            const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_WORKER_INFO, .flags = 0, .seq_id = hdr.seq_id, .payload_len = @intCast(json_bytes.len) };
+            sendAll(fd, std.mem.asBytes(&rh)) catch break;
+            sendAll(fd, json_bytes) catch break;
+        } else if (hdr.op == AFD_OP_BENCH_PROBE) {
+            handleBenchProbeOp(
+                fd,
+                reply_magic,
+                hdr,
+                d.auth_token != null,
+                &d.active_rpcs,
+                &d.last_rpc_ns,
+                &d.probe_busy,
+                d.probe_scratch,
+            ) catch break;
+        } else if (hdr.op == AFD_OP_TUNING_DIGEST) {
+            handleTuningDigestOp(
+                d.a,
+                fd,
+                reply_magic,
+                hdr,
+                &rx_buf,
+                d.explicit_tuning_path,
+                &d.host_telemetry,
+                d.fallback_dram_floor,
+            ) catch break;
+        } else {
+            // Probe-only mode rejects MOE_REQ and all inference/other ops cleanly
+            std.log.warn("afd_moe_worker(probe-only): rejecting unsupported op={d} in --probe-only mode", .{hdr.op});
+            const rh_err: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_ERR, .flags = 0, .seq_id = hdr.seq_id, .payload_len = 0 };
+            sendAll(fd, std.mem.asBytes(&rh_err)) catch {};
+            break;
+        }
+    }
+}
+
+fn probeAcceptLoop(d: *ProbeDaemon, lfd: c_int, allowed_peer_addr: ?u32) void {
+    while (!d.stop.load(.acquire)) {
+        var peer: std.c.sockaddr.in = undefined;
+        var peer_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+        const cfd = std.c.accept(lfd, @ptrCast(&peer), &peer_len);
+        if (cfd < 0) {
+            var backoff = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
+            _ = std.c.nanosleep(&backoff, null);
+            continue;
+        }
+        if (allowed_peer_addr) |want_addr| {
+            if (peer.addr != want_addr) {
+                std.log.warn("afd_moe_worker(probe-only): rejected connection from disallowed peer", .{});
+                _ = std.c.close(cfd);
+                continue;
+            }
+        }
+        const prev_conns = d.active_conns.fetchAdd(1, .acq_rel);
+        if (prev_conns >= MAX_CONCURRENT_CONNS) {
+            _ = d.active_conns.fetchSub(1, .acq_rel);
+            _ = std.c.close(cfd);
+            continue;
+        }
+        const t = std.Thread.spawn(.{}, handleProbeConn, .{ d, cfd }) catch {
+            _ = d.active_conns.fetchSub(1, .acq_rel);
+            _ = std.c.close(cfd);
+            continue;
+        };
+        t.detach();
+    }
+}
+
 const TcpAcceptArgs = struct {
     w: *Worker,
     lfd: c_int,
@@ -3993,6 +5075,11 @@ pub fn main(init: std.process.Init) !void {
     var token: ?[]const u8 = null;
     var allow_peer: ?[]const u8 = null;
     var unsafe_no_auth: bool = false;
+    var probe_only: bool = false;
+    var direct_hf: bool = false;
+    var load_threads: u32 = hf_direct.DEFAULT_LOAD_THREADS;
+    var local_layer_mask: ?u128 = null;
+    var verify_load_only: bool = false;
     var ep_world: u32 = 1;
     var ep_rank: u32 = 0;
     var dual_10gbe_striped: bool = false;
@@ -4018,7 +5105,7 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
             var vbuf: [128]u8 = undefined;
-            const vline = std.fmt.bufPrint(&vbuf, "hybridafd-mac-worker 0.1.0 (proto=v{d}, target=darwin-arm64)\n", .{common_wire.AFD_PROTO_VERSION}) catch unreachable;
+            const vline = std.fmt.bufPrint(&vbuf, "hybridafd-mac-worker {s} (proto=v{d}, target=darwin-arm64)\n", .{ common_version.VERSION, common_wire.AFD_PROTO_VERSION }) catch unreachable;
             _ = std.c.write(1, vline.ptr, vline.len);
             return;
         } else if (std.mem.eql(u8, arg, "--ckpt") or std.mem.eql(u8, arg, "--model")) {
@@ -4038,6 +5125,17 @@ pub fn main(init: std.process.Init) !void {
             allow_peer = args.next() orelse return error.MissingArg;
         } else if (std.mem.eql(u8, arg, "--unsafe-no-auth")) {
             unsafe_no_auth = true;
+        } else if (std.mem.eql(u8, arg, "--probe-only")) {
+            probe_only = true;
+        } else if (std.mem.eql(u8, arg, "--direct-hf")) {
+            direct_hf = true;
+        } else if (std.mem.eql(u8, arg, "--load-threads")) {
+            load_threads = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArg, 10);
+        } else if (std.mem.eql(u8, arg, "--local-layer-mask")) {
+            const raw_mask = args.next() orelse return error.MissingArg;
+            local_layer_mask = try std.fmt.parseInt(u128, raw_mask, 0);
+        } else if (std.mem.eql(u8, arg, "--verify-load-only")) {
+            verify_load_only = true;
         } else if (std.mem.eql(u8, arg, "--tuning")) {
             tuning_path = args.next() orelse return error.MissingArg;
         } else if (std.mem.eql(u8, arg, "--fp4-mode")) {
@@ -4046,8 +5144,12 @@ pub fn main(init: std.process.Init) !void {
                 fp4_mode = .mxfp4;
             } else if (std.mem.eql(u8, mode_str, "nvfp4")) {
                 fp4_mode = .nvfp4;
+            } else if (std.mem.eql(u8, mode_str, "fp8") or std.mem.eql(u8, mode_str, "fp8b128")) {
+                fp4_mode = .fp8b128;
+            } else if (std.mem.eql(u8, mode_str, "bf16")) {
+                fp4_mode = .bf16;
             } else {
-                std.log.err("afd_moe_worker: invalid --fp4-mode '{s}' (expected mxfp4|nvfp4)", .{mode_str});
+                std.log.err("afd_moe_worker: invalid --fp4-mode '{s}' (expected mxfp4|nvfp4|fp8|bf16)", .{mode_str});
                 return error.InvalidFp4Mode;
             }
         } else if (std.mem.eql(u8, arg, "--simulate-256gb-studio")) {
@@ -4148,6 +5250,39 @@ pub fn main(init: std.process.Init) !void {
         allowed_peer_addr = tmp_in;
     }
 
+    if (probe_only) {
+        const eff_token: ?[]const u8 = token;
+        const d = try ProbeDaemon.init(gpa, eff_token, tuning_path);
+        const lfd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+        if (lfd < 0) return error.SocketCreateFailed;
+        defer _ = std.c.close(lfd);
+        var one: c_int = 1;
+        _ = std.c.setsockopt(lfd, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
+        var addr: std.c.sockaddr.in = std.mem.zeroes(std.c.sockaddr.in);
+        addr.len = @sizeOf(std.c.sockaddr.in);
+        addr.family = std.c.AF.INET;
+        addr.port = std.mem.nativeToBig(u16, port);
+        var ip_z: [64:0]u8 = @splat(0);
+        @memcpy(ip_z[0..@min(bind_ip.len, 63)], bind_ip[0..@min(bind_ip.len, 63)]);
+        if (inet_pton(std.c.AF.INET, &ip_z, &addr.addr) != 1) return error.BadBindIp;
+        if (std.c.bind(lfd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
+        if (std.c.listen(lfd, 16) != 0) return error.ListenFailed;
+
+        std.log.info(
+            "afd_moe_worker: PROBE-ONLY listening on {s}:{d} (sku={s}, ram={d:.1} GiB, auth={s}, bench_probe={}, model_mem=0 GiB)",
+            .{
+                bind_ip,
+                port,
+                d.host_telemetry.skuId(),
+                d.host_telemetry.total_ram_gib,
+                if (eff_token != null) "token" else "none",
+                eff_token != null,
+            },
+        );
+        probeAcceptLoop(d, lfd, allowed_peer_addr);
+        return;
+    }
+
     // Fail-fast EP=2 transport validation BEFORE loading ~69-138 GiB of Metal weights (single_10gbe EP=2 only).
     var parsed_devs: ep_rdma.ParsedDevs = .{};
     var resolved_transport: ep_rdma.EpTransportMode = ep_transport;
@@ -4195,9 +5330,52 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const w = try Worker.init(gpa, io, ckpt_dir, start_layer, simulate_256gb, tuning_path, fp4_mode, ep_world, ep_rank);
+    const w = try Worker.init(gpa, io, ckpt_dir, start_layer, simulate_256gb, tuning_path, fp4_mode, ep_world, ep_rank, direct_hf, load_threads, local_layer_mask);
     w.auth_token = token;
     w.dual_10gbe_striped = dual_10gbe_striped;
+
+    if (verify_load_only) {
+        var combined = std.crypto.hash.sha2.Sha256.init(.{});
+        var first_hex: [64]u8 = @splat('0');
+        var first_layer_id: i64 = -1;
+        for (w.layers, 0..) |opt, li| {
+            if (opt) |*rl| {
+                var lh = std.crypto.hash.sha2.Sha256.init(.{});
+                try rl.hashLogicalContents(&lh, w.fp4_mode, w.dims, w.ep);
+                try rl.hashLogicalContents(&combined, w.fp4_mode, w.dims, w.ep);
+                if (first_layer_id < 0) {
+                    var ldig: [32]u8 = undefined;
+                    lh.final(&ldig);
+                    first_hex = std.fmt.bytesToHex(ldig, .lower);
+                    first_layer_id = @intCast(li);
+                }
+            }
+        }
+        var cdig: [32]u8 = undefined;
+        combined.final(&cdig);
+        const comb_hex = std.fmt.bytesToHex(cdig, .lower);
+        const swap_mb = common_stats.readSwapUsedMb();
+        var out_buf: [1024]u8 = undefined;
+        const jline = try std.fmt.bufPrint(
+            &out_buf,
+            "{{\"ok\":true,\"direct_hf\":{},\"layout\":\"{s}\",\"quant\":\"{s}\",\"loaded_layers\":{d},\"first_layer\":{d},\"load_ms\":{d:.2},\"arena_bytes\":{d},\"metal_allocated_bytes\":{d},\"swap_used_mb\":{d:.2},\"first_layer_sha256\":\"{s}\",\"combined_sha256\":\"{s}\"}}\n",
+            .{
+                w.direct_hf_active,
+                w.direct_layout_name,
+                w.fp4_mode.slug(),
+                w.num_layers,
+                first_layer_id,
+                w.load_elapsed_ms,
+                w.sharded_arena_bytes,
+                w.metal_peak,
+                swap_mb,
+                first_hex,
+                comb_hex,
+            },
+        );
+        _ = std.c.write(1, jline.ptr, jline.len);
+        return;
+    }
 
     // Start keepalive thread (keeps wired Metal residency set pinned across idle gaps)
     const ka_thread = try std.Thread.spawn(.{}, Worker.keepaliveLoop, .{w});
@@ -4293,6 +5471,9 @@ pub fn main(init: std.process.Init) !void {
             w.ep.first,
             w.ep.last,
         });
+        if (ep_rank == 0) {
+            runEpStartupEchoProbe(w);
+        }
     }
     defer if (w.ep_fab) |fab| fab.close();
 
