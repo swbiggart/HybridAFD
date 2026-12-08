@@ -25,10 +25,21 @@ from cli.download_cmd import validate_local_weights
 from cli.errors import HybridAFDError
 from cli.ports import DEFAULT_RDMA_PORT, DEFAULT_WORKER_PORT
 from cli.schemas import TUNING_SCHEMA
+from cli.afd_adapter import mac_feasibility_scratch_gib
 from cli.plan_cmd import MAC_SCRATCH_GIB, mac_wired_cap_gib
 
 VALID_LINK_TOPOLOGIES = ("single_10gbe", "dual_10gbe_striped", "single_40g_usb4", "dual_40g_usb4")
 VALID_EP_TRANSPORTS = ("auto", "rdma", "tcp")
+DIRECT_HF_QUANT_FAMILIES = frozenset(("bf16", "fp8", "mxfp4", "nvfp4"))
+
+
+def _validate_direct_hf(model: dict[str, Any], direct_hf: bool) -> None:
+    if direct_hf and model.get("quant_family", "mxfp4") not in DIRECT_HF_QUANT_FAMILIES:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--direct-hf only supports Official HF Big-4 (bf16, fp8, mxfp4, nvfp4), not {model.get('slug')} ({model.get('quant_family')!r}).",
+            fix="Omit --direct-hf for non-Big-4 checkpoints.",
+        )
 
 
 def _engine_link_topology(link_topology: str) -> str:
@@ -156,6 +167,7 @@ def build_worker_argv(
     rdma_bind: str | None = None,
     rdma_port: int = DEFAULT_RDMA_PORT,
     rdma_devs: str | None = None,
+    direct_hf: bool = False,
 ) -> list[str]:
     """Assemble child worker argv. Auth token is ALWAYS passed via `HYBRIDAFD_TOKEN` env var (never argv)."""
     qfam = model.get("quant_family", "mxfp4")
@@ -182,6 +194,9 @@ def build_worker_argv(
 
     if tuning_path is not None and tuning_path.exists():
         argv.extend(["--tuning", str(tuning_path)])
+    if direct_hf:
+        _validate_direct_hf(model, True)
+        argv.append("--direct-hf")
     if unsafe_no_auth:
         argv.append("--unsafe-no-auth")
     if allow_peer:
@@ -205,6 +220,232 @@ def build_worker_argv(
     return argv
 
 
+def build_probe_only_worker_argv(
+    *,
+    binary: Path,
+    bind_ip: str,
+    port: int,
+    allow_peer: str | None,
+    unsafe_no_auth: bool,
+    tuning_path: Path | None,
+) -> list[str]:
+    """Assemble child argv for weightless `--probe-only` worker (zero model/weights/local-layers)."""
+    argv = [
+        str(binary),
+        "--probe-only",
+        "--bind", bind_ip,
+        "--port", str(port),
+    ]
+    if tuning_path is not None and tuning_path.exists():
+        argv.extend(["--tuning", str(tuning_path)])
+    if unsafe_no_auth:
+        argv.append("--unsafe-no-auth")
+    if allow_peer:
+        argv.extend(["--allow-peer", allow_peer])
+    return argv
+
+
+def _run_probe_only_worker(
+    args: Any,
+    *,
+    mac_probe_fn: Any = probe_mac_local,
+    lan_ip_fn: Any = detect_lan_ip,
+    run_fn: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Execute weightless `./hybridafd worker --probe-only` (0 GiB model memory, zero weights)."""
+    if getattr(args, "model", None):
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--probe-only` is weightless and does not accept `--model`.",
+            fix="Omit `--model`, `--weights`, and `--local-layers` when launching `./hybridafd worker --probe-only`.",
+        )
+    if getattr(args, "weights", None):
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--probe-only` is weightless and does not accept `--weights`.",
+            fix="Omit `--weights` when launching `./hybridafd worker --probe-only`.",
+        )
+    if getattr(args, "local_layers", None) is not None or getattr(args, "rank1_local_layers", None) is not None:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--probe-only` is weightless and does not accept `--local-layers` / `--rank1-local-layers`.",
+            fix="Omit `--local-layers` when launching `./hybridafd worker --probe-only`.",
+        )
+    ep_world = int(getattr(args, "ep_world", 1) or 1)
+    if ep_world != 1:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--probe-only` runs as a single-host probe daemon (`--ep-world 1` only).",
+        )
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    strict = bool(getattr(args, "strict", False))
+    unsafe_no_auth = bool(getattr(args, "unsafe_no_auth", False))
+    allow_peer = getattr(args, "allow_peer", None)
+    port = int(getattr(args, "port", None) or DEFAULT_WORKER_PORT)
+    if not (1 <= port <= 65535):
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--port must be in 1..65535 (got {port}).")
+
+    bind_ip = getattr(args, "bind", None) or lan_ip_fn()
+    is_loopback = _is_loopback_ip(bind_ip)
+
+    token = getattr(args, "token", None) or os.environ.get("HYBRIDAFD_TOKEN")
+    token_generated = False
+    if not token and not unsafe_no_auth:
+        token = secrets.token_urlsafe(24)
+        token_generated = True
+    if not is_loopback and not token and not unsafe_no_auth:
+        raise HybridAFDError(
+            "ERR_AUTH_REQUIRED",
+            f"Refusing non-loopback bind on {bind_ip} without shared-secret token.",
+        )
+    if unsafe_no_auth:
+        token = None
+        token_generated = False
+
+    explicit_bin = getattr(args, "binary", None)
+    binary = Path(explicit_bin).expanduser() if explicit_bin else (REPO_ROOT / ".build" / "bin" / "hybridafd-mac-worker")
+
+    checks: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    if not binary.exists():
+        if not dry_run:
+            raise HybridAFDError(
+                "ERR_BINARY_MISSING",
+                f"Metal worker binary not found: {binary}",
+                fix="Build Apple Silicon workers with: `bash scripts/build_mac.sh`",
+                details={"binary": str(binary)},
+            )
+        checks.append({"check": "binary", "status": "WARN", "detail": f"not built yet ({binary})"})
+        warnings.append(f"Worker binary missing ({binary}); run `bash scripts/build_mac.sh`.")
+    else:
+        checks.append({"check": "binary", "status": "PASS", "detail": str(binary)})
+
+    mac = mac_probe_fn()
+    if mac.get("os") == "Darwin":
+        wlim = mac.get("wired_limit_mb")
+        if wlim is not None and wlim != 0:
+            msg = f"iogpu.wired_limit_mb={wlim} (run `sudo sysctl iogpu.wired_limit_mb=0` before live serving)."
+            warnings.append(msg)
+            checks.append({"check": "wired_limit", "status": "WARN", "detail": msg})
+        else:
+            checks.append({"check": "wired_limit", "status": "PASS", "detail": "iogpu.wired_limit_mb=0"})
+        swap_mb = float(mac.get("swap_used_mb") or 0.0)
+        if swap_mb > 0.0:
+            msg = f"macOS swap is active ({swap_mb:.0f} MB used)."
+            warnings.append(msg)
+            checks.append({"check": "swap", "status": "WARN", "detail": msg})
+        else:
+            checks.append({"check": "swap", "status": "PASS", "detail": "0 MB swap"})
+
+    checks.append({"check": "model_memory", "status": "PASS", "detail": "0.0 GiB (weightless --probe-only)"})
+
+    explicit_tuning = getattr(args, "tuning", None)
+    tuning_path: Path | None = Path(explicit_tuning).expanduser() if explicit_tuning else None
+    if tuning_path is not None and not tuning_path.exists():
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Explicit --tuning file not found: {tuning_path}",
+        )
+
+    if strict and warnings:
+        raise HybridAFDError(
+            "ERR_STRICT_WARNING",
+            f"--strict escalated {len(warnings)} warning(s) to failure: {warnings[0]}",
+            details={"warnings": warnings, "checks": checks},
+        )
+
+    argv = build_probe_only_worker_argv(
+        binary=binary,
+        bind_ip=bind_ip,
+        port=port,
+        allow_peer=allow_peer,
+        unsafe_no_auth=unsafe_no_auth,
+        tuning_path=tuning_path,
+    )
+
+    tok_prefix = f"HYBRIDAFD_TOKEN={token} " if token else ""
+    probe_hint = f"{tok_prefix}# Target for cluster probe/tune: {bind_ip}:{port} (serve refuses AFD_CAP_PROBE_ONLY)"
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "mode": "dry_run" if dry_run else "running",
+        "probe_only": True,
+        "model": None,
+        "local_layers": None,
+        "remote_layers": 0,
+        "est_mac_gib": 0.0,
+        "bind": f"{bind_ip}:{port}",
+        "lan_ip": bind_ip,
+        "port": port,
+        "transport": "tcp",
+        "wire_format": "bf16",
+        "auth": "token (env: HYBRIDAFD_TOKEN)" if token else "none (unsafe; AFD_OP_BENCH_PROBE disabled)",
+        "token_generated": token_generated,
+        "allow_peer": allow_peer,
+        "bench_probe_enabled": bool(token),
+        "checks": checks,
+        "warnings": warnings,
+        "command": argv,
+        "probe_target_hint": probe_hint,
+    }
+    if token_generated:
+        payload["token"] = token
+
+    if dry_run:
+        return payload
+
+    if not getattr(args, "json", False):
+        print(format_worker_human(payload), flush=True)
+        payload["_banner_printed"] = True
+
+    env = os.environ.copy()
+    if token:
+        env["HYBRIDAFD_TOKEN"] = token
+    elif unsafe_no_auth:
+        env.pop("HYBRIDAFD_TOKEN", None)
+        env.pop("AFD_TOKEN", None)
+    if run_fn is subprocess.run and not getattr(args, "json", False):
+        os.execvpe(argv[0], argv, env)
+    proc = run_fn(argv, env=env, check=False)
+    payload["returncode"] = getattr(proc, "returncode", 0)
+    return payload
+
+
+def _load_worker_lock_defaults(lock_path_raw: str) -> dict[str, Any]:
+    p = Path(lock_path_raw).expanduser()
+    if not p.is_file():
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Placement lockfile not found: {p}",
+            fix="Generate a lockfile with `./hybridafd tune --worker <mac-ip:port> --lock-out hybridafd.lock.json`.",
+        )
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Invalid lockfile JSON {p}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Lockfile {p} must contain a JSON object.")
+    schema = doc.get("schema")
+    if schema not in ("hybridafd.placement_plan.v1", "fabrictune.placement_plan.v1"):
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Lockfile {p} has unsupported or missing schema {schema!r} (expected 'hybridafd.placement_plan.v1' or 'fabrictune.placement_plan.v1').",
+            fix="Regenerate with `./hybridafd tune --worker <mac-ip:port> --lock-out hybridafd.lock.json`.",
+        )
+    ac = doc.get("adapter_config") if isinstance(doc.get("adapter_config"), dict) else {}
+    return {
+        "lock_path": str(p),
+        "model": ac.get("model_slug"),
+        "local_layers": ac.get("local_layers"),
+        "rank1_local_layers": ac.get("rank1_local_layers"),
+        "gpus": ac.get("tp"),
+        "ep_world": ac.get("ep"),
+        "link_topology": ac.get("link_topology"),
+    }
+
+
 def run_worker_cmd(
     args: Any,
     *,
@@ -214,20 +455,46 @@ def run_worker_cmd(
     run_fn: Any = subprocess.run,
 ) -> dict[str, Any]:
     """Execute `./hybridafd worker` on Apple Silicon."""
+    if bool(getattr(args, "probe_only", False)):
+        return _run_probe_only_worker(
+            args,
+            mac_probe_fn=mac_probe_fn,
+            lan_ip_fn=lan_ip_fn,
+            run_fn=run_fn,
+        )
+
+    lock_raw = getattr(args, "lock", None)
+    lock_defaults: dict[str, Any] = _load_worker_lock_defaults(lock_raw) if lock_raw else {}
+    model_arg = getattr(args, "model", None) or lock_defaults.get("model")
+    if not model_arg:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "Missing required `--model <slug>` argument (or pass `--lock <hybridafd.lock.json>` / `--probe-only`).",
+        )
     cat = catalog or Catalog.load()
-    model = cat.get_model(args.model)
+    model = cat.get_model(model_arg)
     slug = model["slug"]
+    _validate_direct_hf(model, bool(getattr(args, "direct_hf", False)))
+    raw_local_layers = getattr(args, "local_layers", None)
+    if raw_local_layers is None and lock_defaults.get("local_layers") is not None:
+        raw_local_layers = lock_defaults["local_layers"]
     local_layers = int(
-        args.local_layers if args.local_layers is not None else model.get("default_local_layers", 0)
+        raw_local_layers if raw_local_layers is not None else model.get("default_local_layers", 0)
     )
     rank1_raw = getattr(args, "rank1_local_layers", None)
+    if rank1_raw is None and lock_defaults.get("rank1_local_layers") is not None:
+        lk_r1 = int(lock_defaults["rank1_local_layers"])
+        if lk_r1 > local_layers:
+            rank1_raw = lk_r1
     rank1_local_layers = int(rank1_raw) if rank1_raw is not None else None
     gpus_raw = getattr(args, "gpus", None)
+    if gpus_raw is None and lock_defaults.get("gpus") is not None:
+        gpus_raw = lock_defaults["gpus"]
     gpus = int(gpus_raw) if gpus_raw is not None else (2 if (rank1_local_layers is not None and rank1_local_layers > local_layers) else None)
 
     if gpus is not None and gpus not in (1, 2):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--gpus must be 1 or 2 (got {gpus}).")
-    if slug == "qwen35-122b-q8" and gpus is not None and gpus > 1:
+    if slug in ("qwen35-122b-q8", "qwen4-35b-fp8", "qwen4-35b-bf16") and gpus is not None and gpus > 1:
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"{slug} runs on 1 CUDA GPU (--gpus 1); tensor-parallel ranks are not supported for this model.",
@@ -259,9 +526,17 @@ def run_worker_cmd(
             f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} must leave at least 1 remote MoE layer on Mac (backbone 0..{backbone_layers - 1}).",
         )
 
-    ep_world = int(getattr(args, "ep_world", 1) or 1)
+    ep_world_raw = getattr(args, "ep_world", None)
+    if ep_world_raw is None and lock_defaults.get("ep_world") is not None and slug == "deepseek-v41-flash":
+        ep_world = int(lock_defaults["ep_world"])
+    else:
+        ep_world = int(ep_world_raw or 1)
     ep_rank = int(getattr(args, "ep_rank", 0) or 0)
-    link_topology = str(getattr(args, "link_topology", "single_10gbe") or "single_10gbe")
+    link_topo_raw = getattr(args, "link_topology", None)
+    if link_topo_raw is None and lock_defaults.get("link_topology") in VALID_LINK_TOPOLOGIES:
+        link_topology = str(lock_defaults["link_topology"])
+    else:
+        link_topology = str(link_topo_raw or "single_10gbe")
     ep_transport = str(getattr(args, "ep_transport", "auto") or "auto").strip().lower()
     rdma_gid_raw = getattr(args, "rdma_gid", "auto")
     rdma_peer = getattr(args, "rdma_peer", None)
@@ -368,7 +643,8 @@ def run_worker_cmd(
     # 3. Local macOS hardware & wired memory checks (exact remote MoE layer math; EP=2 shards experts 50/50 per Mac!)
     mac = mac_probe_fn()
     mac_per_layer = float(model.get("mac_per_layer_gib", model["per_layer_gib"]))
-    est_mac_gib = round((remote_layers * mac_per_layer / float(ep_world)) + MAC_SCRATCH_GIB, 1)
+    mac_scratch = mac_feasibility_scratch_gib()
+    est_mac_gib = round((remote_layers * mac_per_layer / float(ep_world)) + mac_scratch, 1)
     if mac.get("os") == "Darwin":
         wlim = mac.get("wired_limit_mb")
         if wlim is not None and wlim != 0:
@@ -462,6 +738,7 @@ def run_worker_cmd(
         rdma_bind=rdma_bind,
         rdma_port=rdma_port,
         rdma_devs=rdma_devs,
+        direct_hf=bool(getattr(args, "direct_hf", False)),
     )
 
     # Minimal, clean copy-paste 1-liner for the Linux GPU box (token via env var, NO SSH!)
@@ -545,6 +822,24 @@ def run_worker_cmd(
 
 def format_worker_human(payload: dict[str, Any]) -> str:
     prefix = "[dry-run] " if payload.get("mode") == "dry_run" else ""
+    if payload.get("probe_only"):
+        lines = [
+            f"{prefix}HybridAFD Mac Worker — PROBE-ONLY (weightless, 0.0 GiB model memory, zero Metal pipelines)",
+            f"  Bind      : {payload['bind']} (TCP-only, auth={payload['auth']})",
+        ]
+        if payload.get("token_generated"):
+            lines.append(f"  Token     : {payload['token']}  (generated for this session; passed via HYBRIDAFD_TOKEN)")
+        if payload.get("allow_peer"):
+            lines.append(f"  AllowPeer : {payload['allow_peer']}")
+        for c in payload.get("checks", []):
+            lines.append(f"  [{c['status']:4s}] {c['check']}: {c['detail']}")
+        lines.extend([
+            "",
+            "Cluster probe target (note: `./hybridafd serve` refuses `AFD_CAP_PROBE_ONLY` workers):",
+            f"  {payload.get('probe_target_hint', payload['bind'])}",
+        ])
+        return "\n".join(lines)
+
     start_layer = int(payload.get("remote_start_layer", payload["local_layers"]))
     end_layer = int(payload.get("backbone_layers") or (start_layer + payload["remote_layers"])) - 1
     lines = [

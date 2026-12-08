@@ -11,7 +11,9 @@ unauthenticated non-loopback binds unless `--unsafe-no-auth` is passed.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
+import platform as _platform
 import signal
 import socket
 import struct
@@ -20,15 +22,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cli.catalog import Catalog, REPO_ROOT, model_layer_stats, model_local_layer_bounds
-from cli.download_cmd import validate_local_weights
+from cli.catalog import Catalog, REPO_ROOT, model_backbone_layers, model_layer_stats, model_local_layer_bounds
+from cli.download_cmd import validate_drafter_weights, validate_local_weights
 from cli.errors import HybridAFDError
+from cli.plan_cmd import compute_standalone_memory_budget, mac_wired_cap_gib
 from cli.ports import (
     DEFAULT_API_PORT,
     DEFAULT_TP_PORT,
     DEFAULT_WORKER_PORT,
     default_stats_port,
 )
+from cli.worker_cmd import probe_mac_local
 
 VALID_LINK_TOPOLOGIES = ("single_10gbe", "dual_10gbe_striped", "single_40g_usb4", "dual_40g_usb4")
 
@@ -45,9 +49,36 @@ AFD_WIRE_MAGIC_AFFINE = 0x41464432  # "AFD2" (affine quantized)
 AFD_WIRE_MAGIC_EP_EXT = 0x41464433  # "AFD3" (extended EP/FP4)
 
 AFD_OP_HEALTH = 1
+AFD_OP_MOE_REQ = 2
+AFD_OP_MOE_RESP = 3
 AFD_OP_PING = 4
+AFD_OP_RESET_STATS = 5
 AFD_OP_MODEL_INFO = 6
+AFD_OP_WORKER_INFO = 7
 AFD_OP_HELLO = 8
+AFD_OP_BENCH_PROBE = 9
+AFD_OP_TUNING_DIGEST = 10
+AFD_OP_ERR = 0xFFFF
+
+AFD_STATUS_OK = 0
+AFD_STATUS_UNAUTHORIZED = 1
+AFD_STATUS_INVALID_REQ = 2
+AFD_STATUS_INTERNAL_ERR = 3
+AFD_STATUS_BUSY = 4
+
+AFD_CAP_NONE = 0x00000000
+AFD_CAP_FP8_WIRE = 0x00000001
+AFD_CAP_GROUPED_PREFILL = 0x00000002
+AFD_CAP_PINGPONG = 0x00000004
+AFD_CAP_WORKER_INFO = 0x00000008
+AFD_CAP_AUTH_REQUIRED = 0x00000010
+AFD_CAP_DUAL_STRIPED = 0x00000020
+AFD_CAP_BENCH_PROBE = 0x00000040
+AFD_CAP_TUNING_DIGEST = 0x00000080
+AFD_CAP_PROBE_ONLY = 0x00000100
+
+AFD_MAX_BENCH_PROBE_BYTES = 4 * 1024 * 1024
+AFD_PROBE_IDLE_WINDOW_NS = 5_000_000_000
 
 HDR_FMT = "<IHHII"
 HDR_SIZE = struct.calcsize(HDR_FMT)  # 16 bytes
@@ -55,6 +86,10 @@ HELLO_RESP_FMT = "<II"
 HELLO_RESP_SIZE = struct.calcsize(HELLO_RESP_FMT)  # 8 bytes
 MODEL_INFO_FMT = "<8I"
 MODEL_INFO_SIZE = struct.calcsize(MODEL_INFO_FMT)  # 32 bytes
+BENCH_PROBE_REQ_FMT = "<4I"
+BENCH_PROBE_REQ_SIZE = struct.calcsize(BENCH_PROBE_REQ_FMT)  # 16 bytes
+BENCH_PROBE_RESP_FMT = "<IIQ"
+BENCH_PROBE_RESP_SIZE = struct.calcsize(BENCH_PROBE_RESP_FMT)  # 16 bytes
 
 
 def _is_loopback(host: str) -> bool:
@@ -218,7 +253,7 @@ def _wire_magic_for_model(model: dict[str, Any]) -> int:
     qfam = model.get("quant_family", "mxfp4")
     if qfam == "affine8":
         return AFD_WIRE_MAGIC_AFFINE
-    if qfam == "affine4" or model["slug"] == "minimax-m3-nvfp4":
+    if qfam in ("affine4", "fp8", "bf16") or model["slug"] == "minimax-m3-nvfp4":
         return AFD_WIRE_MAGIC_EP_EXT
     return AFD_WIRE_MAGIC
 
@@ -240,6 +275,7 @@ def probe_worker_tcp(
     magic: int,
     token: str | None = None,
     timeout_s: float = 5.0,
+    allow_probe_only: bool = False,
 ) -> dict[str, Any]:
     """Perform live TCP handshake against a running Mac worker:
     1. `AFD_OP_HELLO` (shared-secret token auth)
@@ -313,7 +349,15 @@ def probe_worker_tcp(
             "fp4_mode": fp4m,
             "cap_flags": caps,
             "wire_version": mi_wire_ver,
+            "probe_only": bool(caps & AFD_CAP_PROBE_ONLY),
         }
+        if not allow_probe_only and (caps & AFD_CAP_PROBE_ONLY):
+            raise HybridAFDError(
+                "ERR_WORKER_UNREACHABLE",
+                f"Mac worker at {host}:{port} is running in weightless `--probe-only` mode (AFD_CAP_PROBE_ONLY=0x100); refusing to launch coordinator.",
+                fix="Restart the Mac worker with `./hybridafd worker --model <slug> --weights <dir>` (without `--probe-only`) before running `./hybridafd serve`.",
+                details={"worker": f"{host}:{port}", "probe_only": True, "cap_flags": caps},
+            )
 
         # 3. AFD_OP_PING RTT (average of 3 pings)
         rtts_ms: list[float] = []
@@ -420,6 +464,49 @@ def probe_gpu_local(*, run_fn: Any = subprocess.run) -> dict[str, Any]:
     return info
 
 
+def _detect_platform() -> str:
+    return _platform.system()
+
+
+def resolve_mac_server_binary(explicit_bin: str | None = None) -> Path:
+    if explicit_bin:
+        return Path(explicit_bin).expanduser()
+    bin_name = "hybridafd-mac-server"
+    repo_cand = REPO_ROOT / ".build" / "bin" / bin_name
+    if repo_cand.exists():
+        return repo_cand
+    docker_cand = Path("/opt/hybridafd/bin") / bin_name
+    if docker_cand.exists():
+        return docker_cand
+    return repo_cand
+
+
+def _estimate_drafter_vram_gib(model: dict[str, Any], drafter_arg: str | None, eff_slots: int) -> float:
+    if not drafter_arg:
+        return 0.0
+    top_d = model.get("drafter")
+    if isinstance(top_d, dict) and top_d.get("gib") is not None:
+        return float(top_d["gib"])
+    opt = model.get("optional_drafters") or []
+    if isinstance(opt, list) and opt:
+        d0 = opt[0]
+        if "base_vram_gib" in d0 and "per_slot_vram_gib" in d0:
+            return round(float(d0["base_vram_gib"]) + float(d0["per_slot_vram_gib"]) * max(1, int(eff_slots)), 3)
+        if "vram_gib" in d0:
+            return float(d0["vram_gib"])
+    return 0.0
+
+
+def _collect_inherited_overrides() -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if not v:
+            continue
+        if k in ("AFD_SIM_VRAM_GIB", "TF_AFD_METAL_LIMIT_GIB", "AFD_NO_MTP") or k.startswith("AFD_DFLASH2_"):
+            out[k] = v
+    return out
+
+
 def resolve_coordinator_binary(model: dict[str, Any], explicit_bin: str | None = None) -> Path:
     if explicit_bin:
         return Path(explicit_bin).expanduser()
@@ -444,26 +531,477 @@ def parse_worker_addr(raw: str, default_port: int) -> tuple[str, int]:
     return raw.strip(), default_port
 
 
+def _run_standalone_serve(
+    args: Any,
+    *,
+    cat: Catalog,
+    model: dict[str, Any],
+    gpu_probe_fn: Any,
+    mac_probe_fn: Any,
+    platform_fn: Any,
+    run_fn: Any,
+) -> dict[str, Any]:
+    slug = model["slug"]
+    backbone_layers = model_backbone_layers(model)
+    if not bool(model.get("standalone_supported", False)):
+        raise HybridAFDError(
+            "ERR_UNSUPPORTED_MODEL",
+            f"Model '{slug}' does not support single-machine --standalone mode.",
+            fix="Use split mode with `--worker <mac-ip:port>` or pick a standalone-capable model (e.g. qwen4-35b-fp8, qwen4-35b-bf16).",
+        )
+
+    # Reject split-only flags when --standalone is set
+    conflicts: list[str] = []
+    if getattr(args, "worker", None):
+        conflicts.append("--worker")
+    if getattr(args, "worker_peer1", None):
+        conflicts.append("--worker-peer1")
+    if getattr(args, "local_layers", None) is not None and int(args.local_layers) != backbone_layers:
+        conflicts.append(f"--local-layers {args.local_layers} (standalone runs all {backbone_layers} layers locally)")
+    if getattr(args, "rank1_local_layers", None) is not None:
+        conflicts.append("--rank1-local-layers")
+    if getattr(args, "gpus", None) is not None and int(args.gpus) > 1:
+        conflicts.append(f"--gpus {args.gpus}")
+    if getattr(args, "tp_rank", None) is not None:
+        conflicts.append("--tp-rank")
+    if getattr(args, "tp_master", None):
+        conflicts.append("--tp-master")
+    if getattr(args, "token", None):
+        conflicts.append("--token")
+    for flag, attr in (
+        ("--nic0-iface", "nic0_iface"),
+        ("--nic0-src-ip", "nic0_src_ip"),
+        ("--nic1-iface", "nic1_iface"),
+        ("--nic1-src-ip", "nic1_src_ip"),
+        ("--engram-offload", "engram_offload"),
+        ("--dspark-block", "dspark_block"),
+        ("--dspark-policy", "dspark_policy"),
+        ("--dspark-min-k", "dspark_min_k"),
+    ):
+        if getattr(args, attr, None) is not None:
+            conflicts.append(flag)
+    if getattr(args, "skip_worker_probe", False):
+        conflicts.append("--skip-worker-probe")
+    if conflicts:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"Split-only option(s) cannot be combined with --standalone: {', '.join(conflicts)}.",
+        )
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    strict = bool(getattr(args, "strict", False))
+    unsafe_no_auth = bool(getattr(args, "unsafe_no_auth", False))
+    host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1")
+    port = int(getattr(args, "port", DEFAULT_API_PORT) or DEFAULT_API_PORT)
+    if not (1 <= port <= 65535):
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--port must be in 1..65535 (got {port}).")
+    api_key = getattr(args, "api_key", None) or os.environ.get("HYBRIDAFD_API_KEY")
+    if not _is_loopback(host) and not api_key and not unsafe_no_auth:
+        raise HybridAFDError(
+            "ERR_AUTH_REQUIRED",
+            f"Refusing non-loopback HTTP bind on {host}:{port} without `--api-key` / `HYBRIDAFD_API_KEY` (pass `--unsafe-no-auth` to override).",
+            details={"host": host, "port": port},
+        )
+
+    ple_offload_raw = getattr(args, "ple_offload", None)
+    ple_offload_req: str | None = str(ple_offload_raw) if ple_offload_raw is not None else None
+    if ple_offload_req is not None and ple_offload_req not in ("auto", "ram", "rtx_ram", "nvme"):
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--ple-offload must be auto, ram, rtx_ram, or nvme (got {ple_offload_req!r}).")
+
+    weights_raw = getattr(args, "weights", None)
+    if not weights_raw:
+        raise HybridAFDError("ERR_INVALID_ARGS", "Missing required `--weights <dir>` argument.")
+    weights_dir = Path(weights_raw).expanduser()
+
+    plat = str(platform_fn()).strip()
+    is_mac = plat == "Darwin"
+    execution_topology = "standalone_mac" if is_mac else "standalone_gpu"
+
+    binary = (
+        resolve_mac_server_binary(getattr(args, "binary", None))
+        if is_mac
+        else resolve_coordinator_binary(model, getattr(args, "binary", None))
+    )
+
+    checks: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    # 1. Binary check (platform-aware remediation)
+    if not binary.exists():
+        fix_cmd = (
+            "Build with `bash scripts/build_mac.sh --target server` or fetch prebuilt binaries with `python3 scripts/fetch_binaries.py --version v0.2.0`."
+            if is_mac
+            else "Build with `bash scripts/build_cuda.sh` or fetch prebuilt binaries with `python3 scripts/fetch_binaries.py --version v0.2.0`."
+        )
+        if not dry_run:
+            raise HybridAFDError(
+                "ERR_BINARY_MISSING",
+                f"Standalone server binary not found: {binary}",
+                fix=fix_cmd,
+                details={"binary": str(binary), "execution_topology": execution_topology},
+            )
+        checks.append({"check": "binary", "status": "WARN", "detail": f"not built yet ({binary})"})
+        warnings.append(f"Standalone server binary not found: {binary}")
+    else:
+        checks.append({"check": "binary", "status": "PASS", "detail": str(binary)})
+
+    # 2. Complete standalone weights validation (rejects sliced indexes & missing shards)
+    if weights_dir.exists():
+        wval = validate_local_weights(weights_dir, model, "standalone")
+        checks.append({"check": "weights", "status": "PASS", "detail": f"{wval['shard_count']} shards ({wval['total_gib']:.1f} GiB, standalone full)"})
+    else:
+        if not dry_run:
+            raise HybridAFDError(
+                "ERR_WEIGHTS_MISMATCH",
+                f"Weights directory not found: {weights_dir}",
+                fix=f"Run `./hybridafd download --model {slug} --role standalone --dir {weights_dir}`",
+            )
+        checks.append({"check": "weights", "status": "WARN", "detail": f"missing in dry-run ({weights_dir})"})
+        warnings.append(f"Weights directory not found: {weights_dir}")
+
+    # 3. Optional drafter directory preflight & --no-drafts validation
+    no_drafts = bool(getattr(args, "no_drafts", False))
+    drafter_dir = getattr(args, "drafter", None)
+    if no_drafts and drafter_dir:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--no-drafts` cannot be combined with `--drafter`.",
+            fix="Omit `--drafter` when launching with `--no-drafts`.",
+        )
+    eff_ctx = int(getattr(args, "context", None) or model.get("default_context", 32768))
+    eff_slots = int(getattr(args, "parallel", None) or model.get("default_slots", 4))
+    drafter_gib = _estimate_drafter_vram_gib(model, drafter_dir, eff_slots)
+    if drafter_dir:
+        dp = Path(drafter_dir).expanduser()
+        opt_dr = (model.get("optional_drafters") or [None])[0] if isinstance(model.get("optional_drafters"), list) else None
+        if dp.exists() or not dry_run:
+            dval = validate_drafter_weights(dp, model, drafter_entry=opt_dr, verify_sha256=False)
+            checks.append({"check": "drafter", "status": "PASS", "detail": f"{dp} ({dval['total_gib']:.2f} GiB)"})
+        else:
+            checks.append({"check": "drafter", "status": "WARN", "detail": f"missing in dry-run ({dp})"})
+            warnings.append(f"Drafter directory not found: {dp}")
+
+    ple_gib = float(model.get("ple_gib") or 0.0)
+    active_weights_gib = round(float(model["total_gib"]) - ple_gib, 1)
+
+    resolved_ple: str
+    if is_mac:
+        mac = mac_probe_fn()
+        wired_mb = mac.get("wired_limit_mb")
+        # Fail closed in standalone mode when wired_limit_mb is None or != 0!
+        if wired_mb is None or int(wired_mb) != 0:
+            raise HybridAFDError(
+                "ERR_WIRED_LIMIT",
+                f"macOS iogpu.wired_limit_mb is {wired_mb!r} (must be 0 for 0.00 MB swap standalone Metal 4 serving).",
+                fix="Run `sudo sysctl iogpu.wired_limit_mb=0` on this Mac and retry.",
+                details={"mac": mac},
+            )
+        checks.append({"check": "wired_limit", "status": "PASS", "detail": "iogpu.wired_limit_mb = 0"})
+        mac_ram = float(mac.get("ram_gib") or 0.0)
+        wired_cap = mac_wired_cap_gib(mac_ram) if mac_ram > 0 else 0.0
+        min_mac = float(model.get("standalone_mac_min_gib") or active_weights_gib)
+        if wired_cap <= 0:
+            if not dry_run:
+                raise HybridAFDError(
+                    "ERR_MAC_MEMORY_CAP",
+                    "Unable to determine macOS unified memory size for standalone preflight.",
+                    details={"mac": mac},
+                )
+            warnings.append("Unable to determine macOS unified memory size (dry-run).")
+            checks.append({"check": "mac_memory", "status": "WARN", "detail": "unknown Mac RAM (dry-run)"})
+            resolved_ple = "rtx_ram" if ple_offload_req in ("ram", "rtx_ram") else (ple_offload_req or "nvme")
+        else:
+            if wired_cap < min_mac:
+                raise HybridAFDError(
+                    "ERR_MAC_MEMORY_CAP",
+                    f"Detected Mac wired cap ({wired_cap:.1f} GiB on {mac_ram:.0f} GiB Mac) is below {slug} standalone floor ({min_mac:.1f} GiB).",
+                    details={"mac_ram_gib": mac_ram, "mac_wired_cap_gib": wired_cap, "standalone_mac_min_gib": min_mac},
+                )
+            mem = compute_standalone_memory_budget(
+                model,
+                standalone_kind="mac",
+                total_mem_gib=mac_ram,
+                is_unified_cuda=False,
+                requested_ple=ple_offload_req,
+                eff_ctx=eff_ctx,
+                eff_slots=eff_slots,
+                drafter_gib=drafter_gib,
+            )
+            resolved_ple = mem["resolved_ple"]
+            est_mac_gib = mem["used_gib"]
+            if not mem["fits"]:
+                raise HybridAFDError(
+                    "ERR_MAC_MEMORY_CAP",
+                    f"Estimated standalone Mac memory ({est_mac_gib:.1f} GiB with ple={resolved_ple}, {eff_slots}x {eff_ctx // 1024}K KV) exceeds wired cap ({wired_cap:.1f} GiB on {mac_ram:.0f} GiB Mac).",
+                    fix="Use `--ple-offload nvme`, reduce `--context`/`--parallel`, or pair with a GPU in split mode.",
+                    details={"est_mac_gib": est_mac_gib, "mac_wired_cap_gib": wired_cap, "ple_offload": resolved_ple},
+                )
+            if drafter_dir and (wired_cap - est_mac_gib) < 1.5:
+                msg = f"Tight Mac wired headroom with --drafter ({est_mac_gib:.1f} / {wired_cap:.1f} GiB); engine will fail closed if drafter admission exceeds cap."
+                warnings.append(msg)
+                checks.append({"check": "drafter_headroom", "status": "WARN", "detail": msg})
+            checks.append({"check": "mac_memory", "status": "PASS", "detail": f"{est_mac_gib:.1f} / {wired_cap:.1f} GiB wired cap (ple={resolved_ple})"})
+    else:
+        gpu = gpu_probe_fn()
+        if not gpu.get("driver_ok"):
+            if not dry_run:
+                raise HybridAFDError("ERR_CUDA_ARCH", "NVIDIA CUDA driver not detected via `nvidia-smi`.", details={"gpu": gpu})
+            checks.append({"check": "cuda_driver", "status": "WARN", "detail": "nvidia-smi unavailable (dry-run)"})
+            warnings.append("CUDA driver not detected on this host.")
+            resolved_ple = "rtx_ram" if ple_offload_req in ("ram", "rtx_ram") else (ple_offload_req or "auto")
+        else:
+            arch = gpu.get("arch")
+            if arch not in ("sm_120", "sm_121"):
+                raise HybridAFDError(
+                    "ERR_CUDA_ARCH",
+                    f"Unsupported GPU compute capability '{arch}' (HybridAFD requires Blackwell sm_120 or sm_121).",
+                    details={"gpu": gpu},
+                )
+            checks.append({"check": "cuda_arch", "status": "PASS", "detail": f"{gpu['gpus']}x {', '.join(gpu['names'])} ({arch})"})
+            vram = float(gpu.get("total_vram_gib") or 0.0)
+            min_gpu = float(model.get("standalone_gpu_min_gib") or (active_weights_gib + 4.0))
+            if vram <= 0:
+                if not dry_run:
+                    raise HybridAFDError("ERR_VRAM_CAP", "Unable to determine GPU VRAM size for standalone preflight.", details={"gpu": gpu})
+                warnings.append("Unable to determine GPU VRAM size (dry-run).")
+                checks.append({"check": "vram", "status": "WARN", "detail": "unknown GPU VRAM (dry-run)"})
+                resolved_ple = "rtx_ram" if ple_offload_req in ("ram", "rtx_ram") else (ple_offload_req or "auto")
+            else:
+                if vram < min_gpu:
+                    raise HybridAFDError(
+                        "ERR_VRAM_CAP",
+                        f"Detected GPU VRAM ({vram:.1f} GiB) is below {slug} standalone floor ({min_gpu:.1f} GiB); use split HybridAFD with an Apple Silicon Mac.",
+                        details={"vram_gib": vram, "standalone_gpu_min_gib": min_gpu},
+                    )
+                cuda_target_meta = (cat.data.get("cuda_targets") or {}).get(str(arch)) or {}
+                is_unified_cuda = cuda_target_meta.get("memory_type") == "unified_cuda"
+                mem = compute_standalone_memory_budget(
+                    model,
+                    standalone_kind="gpu",
+                    total_mem_gib=vram,
+                    is_unified_cuda=is_unified_cuda,
+                    requested_ple=ple_offload_req,
+                    eff_ctx=eff_ctx,
+                    eff_slots=eff_slots,
+                    drafter_gib=drafter_gib,
+                )
+                resolved_ple = mem["resolved_ple"]
+                est_gpu_gib = mem["used_gib"]
+                usable_vram = mem["budget_gib"]
+                if not mem["fits"]:
+                    raise HybridAFDError(
+                        "ERR_VRAM_CAP",
+                        f"Estimated standalone GPU memory ({est_gpu_gib:.1f} GiB with ple={resolved_ple}, {eff_slots}x {eff_ctx // 1024}K KV) exceeds usable VRAM budget ({usable_vram:.1f} / {vram:.1f} GiB).",
+                        fix="Use `--ple-offload nvme`, reduce `--context`/`--parallel`, or pair with an Apple Silicon Mac in split mode.",
+                        details={
+                            "est_gpu_gib": est_gpu_gib,
+                            "usable_vram_gib": usable_vram,
+                            "vram_gib": vram,
+                            "host_rss_overhead_gib": mem["host_rss_overhead_gib"],
+                            "ple_offload": resolved_ple,
+                        },
+                    )
+                if drafter_dir and (usable_vram - est_gpu_gib) < 1.5:
+                    msg = f"Tight GPU VRAM headroom with --drafter ({est_gpu_gib:.1f} / {usable_vram:.1f} GiB usable); engine will fail closed if drafter admission exceeds cap."
+                    warnings.append(msg)
+                    checks.append({"check": "drafter_headroom", "status": "WARN", "detail": msg})
+                checks.append({"check": "vram", "status": "PASS", "detail": f"{est_gpu_gib:.1f} / {usable_vram:.1f} GiB usable (ple={resolved_ple})"})
+
+    if strict and warnings:
+        raise HybridAFDError(
+            "ERR_STRICT_WARNING",
+            f"--strict escalated {len(warnings)} warning(s) to failure: {warnings[0]}",
+            details={"warnings": warnings, "checks": checks},
+        )
+
+    argv = [
+        str(binary),
+        "serve",
+        str(weights_dir),
+        "--host", host,
+        "--port", str(port),
+        "--no-update-check",
+    ]
+    if no_drafts:
+        argv.append("--no-drafts")
+    elif drafter_dir:
+        argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
+    context_val = getattr(args, "context", None)
+    if context_val is not None:
+        argv.extend(["--context", str(int(context_val))])
+    parallel_val = getattr(args, "parallel", None)
+    if parallel_val is not None:
+        argv.extend(["--parallel", str(int(parallel_val))])
+
+    env_vars: dict[str, str] = {
+        "AFD_PLE_OFFLOAD": resolved_ple,
+    }
+    if not is_mac:
+        env_vars["AFD_LOCAL_LAYERS"] = str(backbone_layers)
+    if no_drafts:
+        env_vars["AFD_NO_MTP"] = "1"
+        env_vars["TF_AFD_NO_MTP"] = "1"
+    if api_key:
+        env_vars["HYBRIDAFD_API_KEY"] = api_key
+    if unsafe_no_auth:
+        env_vars["HYBRIDAFD_ALLOW_UNAUTHENTICATED_LAN"] = "1"
+        env_vars["HYBRIDAFD_UNSAFE_NO_AUTH"] = "1"
+
+    env_unset = [
+        "AFD_WORKER",
+        "TF_AFD_REMOTE",
+        "AFD_LOCAL_LAYER_MASK",
+        "TF_AFD_LOCAL_LAYERS",
+        "HYBRIDAFD_TOKEN",
+        "AFD_TOKEN",
+    ]
+    if not drafter_dir:
+        env_unset.append("AFD_DRAFTER")
+
+    def _redact_env(d: dict[str, str]) -> dict[str, str]:
+        return {k: ("<redacted>" if ("TOKEN" in k or "API_KEY" in k) else v) for k, v in d.items()}
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "mode": "dry_run" if dry_run else "running",
+        "execution_topology": execution_topology,
+        "model": slug,
+        "gpus": 0 if is_mac else 1,
+        "multi_rank": False,
+        "local_layers": backbone_layers,
+        "rank1_local_layers": None,
+        "local_moe_layers": backbone_layers,
+        "remote_moe_layers": 0,
+        "listen": f"http://{host}:{port}",
+        "stats_port": None,
+        "worker": None,
+        "worker_peer1": None,
+        "ple_offload": resolved_ple,
+        "drafter": str(Path(drafter_dir).expanduser()) if drafter_dir else None,
+        "auth": "api_key (env: HYBRIDAFD_API_KEY)" if api_key else ("loopback" if _is_loopback(host) else "none (unsafe)"),
+        "checks": checks,
+        "warnings": warnings,
+        "env": _redact_env(env_vars),
+        "env_unset": env_unset,
+        "inherited_overrides": _collect_inherited_overrides(),
+        "command": argv,
+    }
+    if dry_run:
+        return payload
+
+    if not getattr(args, "json", False):
+        print(format_serve_human(payload), flush=True)
+        payload["_banner_printed"] = True
+
+    run_env = os.environ.copy()
+    for k in env_unset:
+        run_env.pop(k, None)
+    run_env.update(env_vars)
+    if not is_mac:
+        lib_dir = str(REPO_ROOT / ".build" / "lib")
+        if Path(lib_dir).is_dir():
+            cur_ld = run_env.get("LD_LIBRARY_PATH", "")
+            run_env["LD_LIBRARY_PATH"] = f"{lib_dir}:{cur_ld}" if cur_ld else lib_dir
+
+    if run_fn is subprocess.run and not getattr(args, "json", False):
+        os.execvpe(argv[0], argv, run_env)
+    proc = run_fn(argv, env=run_env, check=False)
+    payload["returncode"] = getattr(proc, "returncode", 0)
+    return payload
+
+
+def _load_serve_lock_defaults(lock_path_raw: str) -> dict[str, Any]:
+    p = Path(lock_path_raw).expanduser()
+    if not p.is_file():
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Placement lockfile not found: {p}",
+            fix="Generate a lockfile with `./hybridafd tune --worker <mac-ip:port> --lock-out hybridafd.lock.json`.",
+        )
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Invalid lockfile JSON {p}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Lockfile {p} must contain a JSON object.")
+    schema = doc.get("schema")
+    if schema not in ("hybridafd.placement_plan.v1", "fabrictune.placement_plan.v1"):
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Lockfile {p} has unsupported or missing schema {schema!r} (expected 'hybridafd.placement_plan.v1' or 'fabrictune.placement_plan.v1').",
+            fix="Regenerate with `./hybridafd tune --worker <mac-ip:port> --lock-out hybridafd.lock.json`.",
+        )
+    ac = doc.get("adapter_config") if isinstance(doc.get("adapter_config"), dict) else {}
+    return {
+        "lock_path": str(p),
+        "model": ac.get("model_slug"),
+        "local_layers": ac.get("local_layers"),
+        "rank1_local_layers": ac.get("rank1_local_layers"),
+        "gpus": ac.get("tp"),
+        "link_topology": ac.get("link_topology"),
+        "offload_mode": ac.get("offload_mode"),
+        "context": ac.get("max_context"),
+        "parallel": ac.get("slots"),
+        "worker": ac.get("worker_addr"),
+    }
+
+
 def run_serve_cmd(
     args: Any,
     *,
     catalog: Catalog | None = None,
     gpu_probe_fn: Any = probe_gpu_local,
+    mac_probe_fn: Any = probe_mac_local,
+    platform_fn: Any = _detect_platform,
     worker_probe_fn: Any = probe_worker_tcp,
     run_fn: Any = subprocess.run,
 ) -> dict[str, Any]:
-    """Execute `./hybridafd serve` on the Linux GPU coordinator host."""
+    """Execute `./hybridafd serve` (split GPU coordinator or single-machine `--standalone`)."""
+    standalone = bool(getattr(args, "standalone", False))
+    lock_raw = getattr(args, "lock", None)
+    if standalone and lock_raw:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "Split-only option(s) cannot be combined with --standalone: --lock.",
+        )
+    lock_defaults: dict[str, Any] = _load_serve_lock_defaults(lock_raw) if lock_raw else {}
+
+    model_arg = getattr(args, "model", None) or lock_defaults.get("model")
+    if not model_arg:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "Missing required `--model <slug>` argument (or pass `--lock <hybridafd.lock.json>`).",
+        )
     cat = catalog or Catalog.load()
-    model = cat.get_model(args.model)
+    model = cat.get_model(model_arg)
+    if standalone:
+        return _run_standalone_serve(
+            args,
+            cat=cat,
+            model=model,
+            gpu_probe_fn=gpu_probe_fn,
+            mac_probe_fn=mac_probe_fn,
+            platform_fn=platform_fn,
+            run_fn=run_fn,
+        )
     slug = model["slug"]
     layers = int(model["layers"])
 
+    raw_local_layers = getattr(args, "local_layers", None)
+    if raw_local_layers is None and lock_defaults.get("local_layers") is not None:
+        raw_local_layers = lock_defaults["local_layers"]
     local_layers = int(
-        args.local_layers if args.local_layers is not None else model.get("default_local_layers", 0)
+        raw_local_layers if raw_local_layers is not None else model.get("default_local_layers", 0)
     )
     rank1_raw = getattr(args, "rank1_local_layers", None)
+    if rank1_raw is None and lock_defaults.get("rank1_local_layers") is not None:
+        lk_r1 = int(lock_defaults["rank1_local_layers"])
+        if lk_r1 > local_layers:
+            rank1_raw = lk_r1
     rank1_local_layers = int(rank1_raw) if rank1_raw is not None else None
     gpus_raw = getattr(args, "gpus", None)
+    if gpus_raw is None and lock_defaults.get("gpus") is not None:
+        gpus_raw = lock_defaults["gpus"]
     if gpus_raw is not None:
         requested_gpus = int(gpus_raw)
     elif rank1_local_layers is not None and rank1_local_layers > local_layers:
@@ -489,7 +1027,7 @@ def run_serve_cmd(
 
     if requested_gpus not in (1, 2):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--gpus must be 1 or 2 (got {requested_gpus}).")
-    if slug == "qwen35-122b-q8" and requested_gpus > 1:
+    if slug in ("qwen35-122b-q8", "qwen4-35b-fp8", "qwen4-35b-bf16") and requested_gpus > 1:
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"{slug} runs on 1 CUDA GPU (--gpus 1); tensor-parallel ranks are not supported for this model.",
@@ -567,7 +1105,7 @@ def run_serve_cmd(
             details={"host": host, "port": port},
         )
 
-    worker_raw = getattr(args, "worker", None)
+    worker_raw = getattr(args, "worker", None) or lock_defaults.get("worker")
     if not worker_raw:
         if is_multihost_tp2 and tp_rank == 1:
             worker_raw = f"127.0.0.1:{DEFAULT_WORKER_PORT}"
@@ -584,7 +1122,11 @@ def run_serve_cmd(
             fix="Export HYBRIDAFD_TOKEN='<shared-secret>' on both DGX Spark hosts and the Mac worker.",
         )
 
-    link_topology = str(getattr(args, "link_topology", "single_10gbe") or "single_10gbe")
+    link_topo_arg = getattr(args, "link_topology", None)
+    if link_topo_arg is None and lock_defaults.get("link_topology") in VALID_LINK_TOPOLOGIES:
+        link_topology = str(lock_defaults["link_topology"])
+    else:
+        link_topology = str(link_topo_arg or "single_10gbe")
     if link_topology not in VALID_LINK_TOPOLOGIES:
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
@@ -622,12 +1164,25 @@ def run_serve_cmd(
     if dspark_min_k is not None and not (1 <= dspark_min_k <= eff_block):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--dspark-min-k must be in 1..{eff_block} (got {dspark_min_k}).")
     engram_offload_raw = getattr(args, "engram_offload", None)
+    if engram_offload_raw is None and slug == "deepseek-v41-flash" and lock_defaults.get("offload_mode") in ("auto", "rtx_ram", "nvme", "l14_nvme"):
+        engram_offload_raw = lock_defaults["offload_mode"]
     engram_offload: str | None = str(engram_offload_raw) if engram_offload_raw is not None else None
     if engram_offload is not None and engram_offload not in ("auto", "rtx_ram", "nvme", "l14_nvme"):
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"--engram-offload must be auto, rtx_ram, nvme, or l14_nvme (got {engram_offload!r}).",
         )
+    ple_offload_raw = getattr(args, "ple_offload", None)
+    if ple_offload_raw is None and slug in ("qwen4-35b-fp8", "qwen4-35b-bf16") and lock_defaults.get("offload_mode") in ("auto", "rtx_ram", "nvme"):
+        ple_offload_raw = lock_defaults["offload_mode"]
+    ple_offload: str | None = str(ple_offload_raw) if ple_offload_raw is not None else None
+    if ple_offload is not None and ple_offload not in ("auto", "ram", "rtx_ram", "nvme"):
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--ple-offload must be auto, ram, rtx_ram, or nvme (got {ple_offload!r}).",
+        )
+    if ple_offload == "ram":
+        ple_offload = "rtx_ram"
 
     weights_raw = getattr(args, "weights", None)
     if not weights_raw:
@@ -677,8 +1232,18 @@ def run_serve_cmd(
 
     # 3. Local GPU driver, arch & VRAM check (exact MoE layer count!)
     gpu = gpu_probe_fn()
-    drafter = model.get("drafter")
-    drafter_gib = float(drafter["gib"]) if isinstance(drafter, dict) and getattr(args, "drafter", None) else 0.0
+    drafter_arg = getattr(args, "drafter", None)
+    eff_slots_split = int(getattr(args, "parallel", None) or model.get("default_slots", 4))
+    if drafter_arg and bool(model.get("optional_drafters")):
+        dp = Path(drafter_arg).expanduser()
+        opt_dr = model["optional_drafters"][0]
+        if dp.exists() or not dry_run:
+            dval = validate_drafter_weights(dp, model, drafter_entry=opt_dr, verify_sha256=False)
+            checks.append({"check": "drafter", "status": "PASS", "detail": f"{dp} ({dval['total_gib']:.2f} GiB)"})
+        else:
+            checks.append({"check": "drafter", "status": "WARN", "detail": f"missing in dry-run ({dp})"})
+            warnings.append(f"Drafter directory not found: {dp}")
+    drafter_gib = _estimate_drafter_vram_gib(model, drafter_arg, eff_slots_split)
     est_gpu_gib = round(float(model["base_coord_gib"]) + drafter_gib + stats["local_moe_layers"] * float(model["per_layer_gib"]), 1)
     if not gpu.get("driver_ok"):
         if not dry_run:
@@ -754,6 +1319,13 @@ def run_serve_cmd(
             "detail": f"AFD_OP_HELLO OK (v{worker_probe['wire_version']}), RTT={worker_probe['rtt_ms']:.2f} ms",
         })
         mi = worker_probe.get("model_info") or {}
+        if mi and (int(mi.get("cap_flags", 0)) & AFD_CAP_PROBE_ONLY):
+            raise HybridAFDError(
+                "ERR_WORKER_UNREACHABLE",
+                f"Mac worker at {worker_host}:{worker_port} advertises AFD_CAP_PROBE_ONLY (`--probe-only` daemon); refusing to launch `{slug}` coordinator.",
+                fix=f"Restart the Mac worker with `./hybridafd worker --model {slug} --weights <mac-weights-dir>` (without `--probe-only`).",
+                details={"worker": f"{worker_host}:{worker_port}", "probe_only": True, "cap_flags": int(mi.get("cap_flags", 0))},
+            )
         if mi.get("total_layers") and int(mi["total_layers"]) not in (layers, backbone_layers):
             raise HybridAFDError(
                 "ERR_WORKER_UNREACHABLE",
@@ -765,7 +1337,7 @@ def run_serve_cmd(
             warnings.append(msg)
             checks.append({"check": "worker_rtt", "status": "WARN", "detail": msg})
         if is_dual_striped and peer1_host and peer1_port:
-            if mi and (int(mi.get("cap_flags", 0)) & 0x20) == 0:
+            if mi and (int(mi.get("cap_flags", 0)) & AFD_CAP_DUAL_STRIPED) == 0:
                 raise HybridAFDError(
                     "ERR_WORKER_UNREACHABLE",
                     f"Rank 0 Mac worker {worker_host}:{worker_port} does not advertise AFD_CAP_DUAL_STRIPED (launch with --ep-world 2 --link-topology {link_topology}).",
@@ -777,7 +1349,14 @@ def run_serve_cmd(
                 "detail": f"Rank 1 AFD_OP_HELLO OK (v{worker_peer1_probe['wire_version']}), RTT={worker_peer1_probe['rtt_ms']:.2f} ms",
             })
             mi1 = worker_peer1_probe.get("model_info") or {}
-            if mi1 and (int(mi1.get("cap_flags", 0)) & 0x20) == 0:
+            if mi1 and (int(mi1.get("cap_flags", 0)) & AFD_CAP_PROBE_ONLY):
+                raise HybridAFDError(
+                    "ERR_WORKER_UNREACHABLE",
+                    f"Rank 1 Mac worker at {peer1_host}:{peer1_port} advertises AFD_CAP_PROBE_ONLY (`--probe-only` daemon); refusing to launch `{slug}` coordinator.",
+                    fix=f"Restart Rank 1 Mac worker with `./hybridafd worker --model {slug} --weights <mac-weights-dir> --ep-world 2 --ep-rank 1`.",
+                    details={"worker": f"{peer1_host}:{peer1_port}", "probe_only": True, "cap_flags": int(mi1.get("cap_flags", 0))},
+                )
+            if mi1 and (int(mi1.get("cap_flags", 0)) & AFD_CAP_DUAL_STRIPED) == 0:
                 raise HybridAFDError(
                     "ERR_WORKER_UNREACHABLE",
                     f"Rank 1 Mac worker {peer1_host}:{peer1_port} does not advertise AFD_CAP_DUAL_STRIPED (launch with --ep-world 2 --ep-rank 1 --link-topology {link_topology}).",
@@ -790,7 +1369,39 @@ def run_serve_cmd(
             details={"warnings": warnings, "checks": checks},
         )
 
+    strict_silicon = bool(getattr(args, "strict_silicon", False))
+    if strict_silicon and gpu.get("driver_ok") and run_fn is subprocess.run:
+        try:
+            import sys as _sys
+            _ft_src = REPO_ROOT / "packages" / "fabrictune" / "src"
+            if _ft_src.is_dir() and str(_ft_src) not in _sys.path:
+                _sys.path.insert(0, str(_ft_src))
+            from fabrictune.gut_check import check_silicon_health
+            from fabrictune.hw_probe import probe_cuda_silicon
+
+            _srec, _ = probe_cuda_silicon(skip_nvme=True)
+            _sgc = check_silicon_health(_srec, strict=True)
+            if _sgc.get("strict_fail"):
+                raise HybridAFDError(
+                    "ERR_STRICT_WARNING",
+                    f"--strict-silicon failed: {_sgc.get('summary', 'silicon degraded >15% below SKU floor')}",
+                    details={"silicon_gut_check": _sgc},
+                )
+            checks.append({"check": "silicon_gut_check", "status": _sgc.get("status", "OK"), "detail": _sgc.get("summary", "OK")})
+        except HybridAFDError:
+            raise
+        except Exception as exc:
+            checks.append({"check": "silicon_gut_check", "status": "WARN", "detail": f"probe skipped: {exc}"})
+
     # Assemble coordinator command & environment (API key & worker token strictly via env, never ps-visible argv!)
+    no_drafts = bool(getattr(args, "no_drafts", False))
+    drafter_dir = getattr(args, "drafter", None)
+    if no_drafts and drafter_dir:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--no-drafts` cannot be combined with `--drafter`.",
+            fix="Omit `--drafter` when launching with `--no-drafts`.",
+        )
     if is_multihost_tp2 and tp_rank == 1:
         argv = [str(binary)]
     else:
@@ -802,13 +1413,18 @@ def run_serve_cmd(
             "--port", str(port),
             "--no-update-check",
         ]
-        drafter_dir = getattr(args, "drafter", None)
-        if drafter_dir:
+        if no_drafts:
+            argv.append("--no-drafts")
+        elif drafter_dir:
             argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
         context_val = getattr(args, "context", None)
+        if context_val is None and lock_defaults.get("context") is not None:
+            context_val = lock_defaults["context"]
         if context_val is not None:
             argv.extend(["--context", str(int(context_val))])
         parallel_val = getattr(args, "parallel", None)
+        if parallel_val is None and lock_defaults.get("parallel") is not None:
+            parallel_val = lock_defaults["parallel"]
         if parallel_val is not None:
             argv.extend(["--parallel", str(int(parallel_val))])
 
@@ -824,8 +1440,8 @@ def run_serve_cmd(
         env_vars["HYBRIDAFD_ALLOW_UNAUTHENTICATED_LAN"] = "1"
         env_vars["HYBRIDAFD_UNSAFE_NO_AUTH"] = "1"
 
-    # C7: Wire shipped CUDA tuning table (sm_120 / sm_121) automatically unless user overrides HYBRIDAFD_TUNING_JSON
-    if slug == "deepseek-v41-flash" and not os.environ.get("HYBRIDAFD_TUNING_JSON"):
+    # C7 + PR 1.3 Rule 3: Wire shipped CUDA tuning table (sm_120 / sm_121) for DS41 and Qwen4 unless overridden
+    if slug in ("deepseek-v41-flash", "qwen4-35b-bf16", "qwen4-35b-fp8") and not os.environ.get("HYBRIDAFD_TUNING_JSON"):
         detected_arch = gpu.get("arch") if gpu.get("driver_ok") else None
         if detected_arch not in ("sm_120", "sm_121"):
             import platform as _plat
@@ -852,6 +1468,9 @@ def run_serve_cmd(
             "AFD_STATS_PORT": str(stats_port if stats_port is not None else default_stats_port(port)),
             "AFD_STATS_BIND_LAN": "1" if (not _is_loopback(host) and bool(api_key)) else "0",
         })
+        if no_drafts:
+            env_vars["AFD_NO_MTP"] = "1"
+            env_vars["TF_AFD_NO_MTP"] = "1"
         if is_multihost_tp2:
             env_vars["AFD_TP_RANK"] = str(tp_rank)
             env_vars["AFD_TP_MASTER"] = str(tp_master)
@@ -886,10 +1505,16 @@ def run_serve_cmd(
         })
         if rank1_local_layers is not None and rank1_local_layers > local_layers:
             env_vars["TF_AFD_RANK1_LOCAL_LAYERS"] = str(rank1_local_layers)
-        if slug == "nemotron-3-super-120b-nvfp4":
+        if no_drafts:
             env_vars["TF_AFD_NO_MTP"] = "1"
         if slug == "minimax-m3-nvfp4":
             env_vars["TF_MINIMAX_HOST_SNAPS"] = os.environ.get("TF_MINIMAX_HOST_SNAPS", "1")
+        if slug in ("qwen4-35b-fp8", "qwen4-35b-bf16"):
+            env_vars["AFD_WORKER"] = f"{worker_host}:{worker_port}"
+            env_vars["AFD_LOCAL_LAYERS"] = str(local_layers)
+            env_vars["AFD_PLE_OFFLOAD"] = ple_offload or "auto"
+            if no_drafts:
+                env_vars["AFD_NO_MTP"] = "1"
         if multi_rank:
             nccl_id = _pick_nccl_comm_id(dry_run)
             dev0, dev1 = _resolve_tp2_devices()
@@ -904,6 +1529,8 @@ def run_serve_cmd(
                 str(weights_dir),
                 "--no-update-check",
             ]
+            if no_drafts:
+                rank1_argv.append("--no-drafts")
             if context_val is not None:
                 rank1_argv.extend(["--context", str(int(context_val))])
             if parallel_val is not None:
@@ -912,9 +1539,14 @@ def run_serve_cmd(
     def _redact_env(d: dict[str, str]) -> dict[str, str]:
         return {k: ("<redacted>" if ("TOKEN" in k or "API_KEY" in k) else v) for k, v in d.items()}
 
+    split_env_unset = ["AFD_LOCAL_LAYER_MASK"]
+    if not getattr(args, "drafter", None):
+        split_env_unset.append("AFD_DRAFTER")
+
     payload: dict[str, Any] = {
         "ok": True,
         "mode": "dry_run" if dry_run else "running",
+        "execution_topology": "split",
         "model": slug,
         "gpus": requested_gpus,
         "multi_rank": multi_rank,
@@ -940,6 +1572,8 @@ def run_serve_cmd(
         "checks": checks,
         "warnings": warnings,
         "env": _redact_env(env_vars),
+        "env_unset": split_env_unset,
+        "inherited_overrides": _collect_inherited_overrides(),
         "command": argv,
     }
     if multi_rank and rank1_argv is not None:
@@ -956,6 +1590,8 @@ def run_serve_cmd(
         payload["_banner_printed"] = True
 
     run_env = os.environ.copy()
+    for k in split_env_unset:
+        run_env.pop(k, None)
     run_env.update(env_vars)
     lib_dir = str(REPO_ROOT / ".build" / "lib")
     if Path(lib_dir).is_dir():
@@ -982,6 +1618,19 @@ def run_serve_cmd(
 
 def format_serve_human(payload: dict[str, Any]) -> str:
     prefix = "[dry-run] " if payload.get("mode") == "dry_run" else ""
+    topo = payload.get("execution_topology", "split")
+    if topo in ("standalone_gpu", "standalone_mac"):
+        host_lbl = "Apple Silicon Metal 4 Standalone" if topo == "standalone_mac" else "Linux CUDA Standalone"
+        lines = [
+            f"{prefix}HybridAFD {host_lbl} — {payload['model']} (K={payload['local_layers']}/{payload['local_layers']} local, 0 remote)",
+            f"  API    : {payload['listen']} (auth={payload['auth']})",
+            f"  PLE    : {payload.get('ple_offload', 'auto')}",
+        ]
+        if payload.get("drafter"):
+            lines.append(f"  Drafter: {payload['drafter']}")
+        for c in payload.get("checks", []):
+            lines.append(f"  [{c['status']:4s}] {c['check']}: {c['detail']}")
+        return "\n".join(lines)
     k_str = (
         f"K0={payload['local_layers']}/K1={payload['rank1_local_layers']}"
         if payload.get("rank1_local_layers")

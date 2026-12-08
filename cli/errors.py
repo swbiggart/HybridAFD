@@ -21,6 +21,12 @@ ERROR_REGISTRY: dict[str, ErrorSpec] = {
         summary="Required CLI arguments are missing or invalid.",
         default_fix="Run `./hybridafd --help-json` or `./hybridafd <cmd> --help` to inspect required flags.",
     ),
+    "ERR_NON_INTERACTIVE_MISSING_ARG": ErrorSpec(
+        code="ERR_NON_INTERACTIVE_MISSING_ARG",
+        exit_code=2,
+        summary="Required non-interactive argument (such as `--intelligence-file` for BYO-eval IQ goals) was omitted.",
+        default_fix="Supply the required flag (e.g., `--intelligence-file <path>` for `--goal intelligence|balanced_iq|pareto`) or use an objective physics goal (`c1|prefill|batch|context|balanced`).",
+    ),
     "ERR_BINARY_MISSING": ErrorSpec(
         code="ERR_BINARY_MISSING",
         exit_code=10,
@@ -105,6 +111,30 @@ ERROR_REGISTRY: dict[str, ErrorSpec] = {
         summary="Live TCP handshake (`AFD_OP_HELLO` / `AFD_OP_MODEL_INFO` / `AFD_OP_PING`) with the Mac worker failed.",
         default_fix="Verify `./hybridafd worker` is running on the Mac, the LAN IP/port is reachable, and `--token` + `--model` + `--local-layers` match.",
     ),
+    "ERR_DISK_SPACE": ErrorSpec(
+        code="ERR_DISK_SPACE",
+        exit_code=24,
+        summary="Insufficient free disk space for model download or temporary shard/table preparation (< 1.10x required).",
+        default_fix="Free disk space or choose a target directory on a volume with at least 1.10x the required storage budget.",
+    ),
+    "ERR_SUBOPTIMAL_FABRIC": ErrorSpec(
+        code="ERR_SUBOPTIMAL_FABRIC",
+        exit_code=25,
+        summary="Interconnect fabric failed wired requirement (`--require-wired`) or fell below hard floor (< 100 Mb/s or RTT > 20 ms).",
+        default_fix="Bind both hosts explicitly to wired 10GbE / USB4 / Thunderbolt 5 interfaces and align MTU before retrying.",
+    ),
+    "ERR_NO_FEASIBLE_CANDIDATE": ErrorSpec(
+        code="ERR_NO_FEASIBLE_CANDIDATE",
+        exit_code=26,
+        summary="Models fit rig memory, but zero candidates cleared the requested `--min-tok-s` / `--min-ctx` / `--min-quality` floors.",
+        default_fix="Inspect `details.near_misses` and relax `--min-tok-s`, `--min-ctx`, `--min-quality`, or switch `--floor-mode point`.",
+    ),
+    "ERR_LIVE_VERIFY_FAILED": ErrorSpec(
+        code="ERR_LIVE_VERIFY_FAILED",
+        exit_code=27,
+        summary="Live verification failed a fail-closed guard (K mismatch, draft active, swap, or /afd_stats).",
+        default_fix="Verify /afd_stats reports matching local_layers, drafter_mode='none'|'off', and swap_used_mb=0.0.",
+    ),
 }
 
 
@@ -141,13 +171,20 @@ class HybridAFDError(Exception):
 
 
 def error_codes_schema() -> list[dict[str, Any]]:
-    """Return structured error code catalog for `--help-json`."""
-    return [
-        {
+    """Return structured error code catalog for `--help-json` (unique canonical exit codes)."""
+    by_exit: dict[int, dict[str, Any]] = {}
+    ordered: list[dict[str, Any]] = []
+    for spec in ERROR_REGISTRY.values():
+        existing = by_exit.get(spec.exit_code)
+        if existing is not None:
+            existing.setdefault("aliases", []).append(spec.code)
+            continue
+        entry: dict[str, Any] = {
             "code": spec.code,
             "exit_code": spec.exit_code,
             "summary": spec.summary,
             "default_fix": spec.default_fix,
         }
-        for spec in ERROR_REGISTRY.values()
-    ]
+        by_exit[spec.exit_code] = entry
+        ordered.append(entry)
+    return ordered

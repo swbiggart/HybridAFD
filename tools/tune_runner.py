@@ -18,28 +18,42 @@ import json
 import math
 import os
 import re
+import selectors
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-from cli.schemas import TUNING_SCHEMA  # noqa: E402
+_FABRICTUNE_SRC = REPO_ROOT / "packages" / "fabrictune" / "src"
+if _FABRICTUNE_SRC.is_dir() and str(_FABRICTUNE_SRC) not in sys.path:
+    sys.path.insert(0, str(_FABRICTUNE_SRC))
+from cli.schemas import TUNING_SCHEMA, TUNING_SWEEP_LOG_SCHEMA  # noqa: E402
+from fabrictune.hw_probe import detect_apple_gpu_cores  # noqa: E402
+from fabrictune.tournament import (  # noqa: E402
+    DEFAULT_EPSILON_US,
+    DEFAULT_HYSTERESIS_PCT,
+    beats_significantly,
+    canonical_cfg_key,
+    compare_stability_runs as _fabrictune_compare_stability_runs,
+    compute_sample_stats as _fabrictune_compute_sample_stats,
+    count_paired_wins,
+    min_paired_wins_for_rounds,
+    select_deterministic_winner,
+)
 
 DRIVER_SRC = REPO_ROOT / "metal" / "tune_metal.mm"
 DRIVER_BIN = REPO_ROOT / ".build" / "bin" / "hybridafd-tune-metal"
 TUNING_DIR = REPO_ROOT / "tuning"
 
 SCHEMA_VERSION = TUNING_SCHEMA
-QUANT_FAMILIES: tuple[str, ...] = ("affine4", "affine8", "mxfp4", "nvfp4")
+QUANT_FAMILIES: tuple[str, ...] = ("affine4", "affine8", "mxfp4", "nvfp4", "fp8", "bf16")
 DEFAULT_SHAPES = ("moe_d4096_i1024_g64", "moe_d3072_i1536_g64")
 DEFAULT_BATCHES = (1, 2, 4, 8, 16)
 DEFAULT_INTERLEAVED_ROUNDS = 15
-DEFAULT_HYSTERESIS_PCT = 1.5
-DEFAULT_EPSILON_US = 0.5
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 QUANT_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -68,6 +82,18 @@ QUANT_DEFAULTS: dict[str, dict[str, Any]] = {
         "baseline": REPO_ROOT / "metal" / "kernels" / "baselines" / "nvfp4_baseline.metal",
         "tier1": REPO_ROOT / "metal" / "kernels" / "nvfp4_moe.metal",
     },
+    "fp8": {
+        "tag": "fp8_b128",
+        "shapes": ("qwen4_35b",),
+        "baseline": REPO_ROOT / "metal" / "kernels" / "baselines" / "fp8_baseline.metal",
+        "tier1": REPO_ROOT / "metal" / "kernels" / "fp8_moe.metal",
+    },
+    "bf16": {
+        "tag": "bf16",
+        "shapes": ("qwen4_35b",),
+        "baseline": REPO_ROOT / "metal" / "kernels" / "baselines" / "bf16_baseline.metal",
+        "tier1": REPO_ROOT / "metal" / "kernels" / "bf16_moe.metal",
+    },
 }
 
 
@@ -92,6 +118,10 @@ def resolve_quant_spec(quant: str) -> dict[str, Any]:
         "mxfp4_g32": "mxfp4",
         "nvfp4": "nvfp4",
         "nvfp4_g16": "nvfp4",
+        "fp8": "fp8",
+        "fp8b128": "fp8",
+        "fp8_b128": "fp8",
+        "bf16": "bf16",
     }
     key = aliases.get(norm)
     if key is None:
@@ -120,6 +150,51 @@ def detect_apple_chip(run_fn: Any = subprocess.run) -> tuple[str, str]:
     return brand, sanitize_chip_slug(brand)
 
 
+def detect_host_gpu_cores(run_fn: Any = subprocess.run) -> int | None:
+    """Return Apple Silicon GPU core count via `fabrictune.hw_probe.detect_apple_gpu_cores`."""
+    try:
+        _, cores = detect_apple_gpu_cores(run_fn=run_fn)
+        return int(cores) if isinstance(cores, int) and cores > 0 else None
+    except Exception:
+        return None
+
+
+def resolve_tuning_table_path(
+    tuning_dir: Path,
+    chip_slug: str,
+    quant_name: str,
+    *,
+    gpu_cores: int | None = None,
+    for_write: bool = False,
+    core_keyed: bool = False,
+) -> Path:
+    """Resolve `tuning/{chip_slug}_{gpu_cores}c_{quant}.json` FIRST, falling back to `{chip_slug}_{quant}.json`."""
+    core_path = tuning_dir / f"{chip_slug}_{gpu_cores}c_{quant_name}.json" if gpu_cores else None
+    legacy_path = tuning_dir / f"{chip_slug}_{quant_name}.json"
+    if for_write:
+        if core_keyed and core_path is not None:
+            return core_path
+        if core_path is not None and core_path.is_file():
+            return core_path
+        return legacy_path
+    if core_path is not None and core_path.is_file():
+        return core_path
+    return legacy_path
+
+
+def verify_table_gpu_cores(doc: dict[str, Any], host_gpu_cores: int | None, path: Path) -> None:
+    """Fail closed if a loaded tuning table's optional `gpu_cores` field disagrees with host GPU cores."""
+    if host_gpu_cores is None or host_gpu_cores <= 0:
+        return
+    table_cores = doc.get("gpu_cores")
+    if table_cores is not None:
+        if not isinstance(table_cores, int) or isinstance(table_cores, bool) or table_cores != host_gpu_cores:
+            raise ValueError(
+                f"GPU core count mismatch in {path}: table gpu_cores={table_cores!r} "
+                f"disagrees with host gpu_cores={host_gpu_cores}"
+            )
+
+
 def ensure_driver_built(
     driver_src: Path = DRIVER_SRC,
     driver_bin: Path = DRIVER_BIN,
@@ -135,11 +210,14 @@ def ensure_driver_built(
     needs_build = force_rebuild or not (driver_bin.is_file() and os.access(driver_bin, os.X_OK))
     if not needs_build:
         return driver_bin
+    ver_file = REPO_ROOT / "VERSION"
+    ver_str = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.0.0-dev"
     cmd = [
         "/usr/bin/clang++",
         "-O3",
         "-std=c++17",
         "-fobjc-arc",
+        f'-DHYBRIDAFD_VERSION="{ver_str}"',
         "-framework",
         "Metal",
         "-framework",
@@ -197,255 +275,60 @@ def compute_shader_sha256(path: Path) -> str:
     return hashlib.sha256(expanded.encode("utf-8")).hexdigest()
 
 
-def canonical_cfg_key(cfg: dict[str, Any]) -> tuple[int, ...]:
-    """Permutation-invariant canonical tie-break key (simpler config sorts earlier)."""
-    if any(k in cfg for k in ("nw", "mt", "sk")):
-        return (
-            int(cfg.get("stages", 0)),
-            int(cfg.get("sk", 1)),
-            int(cfg.get("nw", 0)),
-            int(cfg.get("mt", 0)),
-            int(cfg.get("chunk_r", 0)),
-        )
-    return (
-        int(cfg["stage_x"]),
-        int(cfg["k_unroll"]),
-        int(cfg["sg_per_tg"]),
-        int(cfg["rps"]),
+def compute_sample_stats(samples_us: Sequence[float]) -> dict[str, float]:
+    """Compute sample stats via `fabrictune.tournament` plus extended quantiles."""
+    vals = sorted(float(v) for v in samples_us if isinstance(v, (int, float)) and math.isfinite(v) and v > 0.0)
+    base = _fabrictune_compute_sample_stats(vals)
+    if not vals:
+        return {**base, "min_us": 0.0, "p90_us": 0.0, "q1_us": 0.0, "q3_us": 0.0}
+
+    def _pct(q: float) -> float:
+        if len(vals) == 1:
+            return vals[0]
+        pos = q * (len(vals) - 1)
+        lo = int(math.floor(pos))
+        hi = min(len(vals) - 1, int(math.ceil(pos)))
+        frac = pos - lo
+        return vals[lo] * (1.0 - frac) + vals[hi] * frac
+
+    return {
+        **base,
+        "min_us": vals[0],
+        "p90_us": _pct(0.90),
+        "q1_us": _pct(0.25),
+        "q3_us": _pct(0.75),
+    }
+
+
+def select_stage2_winner(
+    baseline_cfg: dict[str, Any],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    hysteresis_pct: float = DEFAULT_HYSTERESIS_PCT,
+    min_paired_wins: int | None = None,
+) -> dict[str, Any]:
+    """Select the deterministic Stage-2 tournament winner via `fabrictune.tournament.select_deterministic_winner`."""
+    return select_deterministic_winner(
+        baseline_cfg,
+        candidates,
+        hysteresis_pct=hysteresis_pct,
+        min_paired_wins=min_paired_wins,
     )
 
 
-def _percentile(sorted_vals: Sequence[float], p: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
-    pos = p * (len(sorted_vals) - 1)
-    lo = int(math.floor(pos))
-    hi = min(len(sorted_vals) - 1, int(math.ceil(pos)))
-    frac = pos - lo
-    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
-
-
-def compute_sample_stats(samples_us: Sequence[float]) -> dict[str, float]:
-    """Compute median, min, p90, Q1, Q3, IQR, mean, and CV% matching `metal/tune_metal.mm`."""
-    vals = sorted(float(v) for v in samples_us if isinstance(v, (int, float)) and math.isfinite(v) and v > 0.0)
-    if not vals:
-        return {
-            "median_us": 0.0,
-            "min_us": 0.0,
-            "p90_us": 0.0,
-            "q1_us": 0.0,
-            "q3_us": 0.0,
-            "iqr_us": 0.0,
-            "mean_us": 0.0,
-            "cv_pct": 0.0,
-        }
-    q1 = _percentile(vals, 0.25)
-    q3 = _percentile(vals, 0.75)
-    mean_v = sum(vals) / len(vals)
-    cv_pct = 0.0
-    if len(vals) > 1 and mean_v > 0.0:
-        var = sum((v - mean_v) ** 2 for v in vals) / (len(vals) - 1)
-        cv_pct = 100.0 * math.sqrt(var) / mean_v
-    return {
-        "median_us": _percentile(vals, 0.50),
-        "min_us": vals[0],
-        "p90_us": _percentile(vals, 0.90),
-        "q1_us": q1,
-        "q3_us": q3,
-        "iqr_us": max(0.0, q3 - q1),
-        "mean_us": mean_v,
-        "cv_pct": cv_pct,
-    }
-
-
-def min_paired_wins_for_rounds(rounds: int) -> int:
-    if rounds <= 0:
-        return 0
-    return min(rounds, max(1, int(math.ceil(11.0 * float(rounds) / 15.0))))
-
-
-def count_paired_wins(cand_us: Sequence[float], inc_us: Sequence[float]) -> int:
-    n = min(len(cand_us), len(inc_us))
-    return sum(1 for r in range(n) if cand_us[r] > 0.0 and inc_us[r] > 0.0 and cand_us[r] < inc_us[r])
-
-
-def beats_significantly(
-    cand_us: Sequence[float],
-    cand_stats: dict[str, float],
-    inc_us: Sequence[float],
-    inc_stats: dict[str, float],
-    *,
-    epsilon_us: float = DEFAULT_EPSILON_US,
-    hysteresis_pct: float = DEFAULT_HYSTERESIS_PCT,
-) -> bool:
-    """Return True iff `cand` beats `inc` beyond paired-difference noise floor and paired win gate."""
-    diffs: list[float] = []
-    wins = 0
-    for c, i in zip(cand_us, inc_us):
-        if c > 0.0 and i > 0.0:
-            d = float(i) - float(c)
-            diffs.append(d)
-            if d > 0.0:
-                wins += 1
-    if not diffs or cand_stats["median_us"] <= 0.0 or inc_stats["median_us"] <= 0.0:
-        return False
-    diffs.sort()
-    paired_med_us = _percentile(diffs, 0.50)
-    paired_iqr_us = max(0.0, _percentile(diffs, 0.75) - _percentile(diffs, 0.25))
-    req_wins = min_paired_wins_for_rounds(len(diffs))
-    rel_floor_us = (hysteresis_pct / 100.0) * inc_stats["median_us"]
-    se_scale = math.sqrt(15.0 / max(15.0, float(len(diffs))))
-    iqr_floor_us = 1.5 * paired_iqr_us * se_scale
-    noise_floor_us = max(epsilon_us, rel_floor_us, iqr_floor_us)
-    return (paired_med_us > noise_floor_us) and (wins >= req_wins)
-
-
-def select_deterministic_winner(
-    candidates: Sequence[dict[str, Any]],
-    *,
-    default_cfg: dict[str, Any] | None = None,
-    epsilon_us: float = DEFAULT_EPSILON_US,
-    hysteresis_pct: float = DEFAULT_HYSTERESIS_PCT,
-) -> dict[str, Any]:
-    """Permutation-invariant winner selection mirroring `metal/tune_metal.mm` exactly.
-
-    Each item in `candidates` is `{"cfg": {...}, "round_us": [float, ...]}`.
-    """
-    if not candidates:
-        raise ValueError("candidates must be non-empty")
-
-    stats = [compute_sample_stats(c["round_us"]) for c in candidates]
-    def_idx: int | None = None
-    if default_cfg is not None:
-        def_key = canonical_cfg_key(default_cfg)
-        for i, c in enumerate(candidates):
-            if canonical_cfg_key(c["cfg"]) == def_key:
-                def_idx = i
-                break
-
-    def faster_key(idx: int) -> tuple[float, tuple[int, ...]]:
-        return (stats[idx]["median_us"], canonical_cfg_key(candidates[idx]["cfg"]))
-
-    def _is_faster(a: int, b: int) -> bool:
-        if abs(stats[a]["median_us"] - stats[b]["median_us"]) > 1e-12:
-            return stats[a]["median_us"] < stats[b]["median_us"]
-        return canonical_cfg_key(candidates[a]["cfg"]) < canonical_cfg_key(candidates[b]["cfg"])
-
-    if def_idx is not None:
-        pool = [
-            i
-            for i in range(len(candidates))
-            if i != def_idx
-            and beats_significantly(
-                candidates[i]["round_us"],
-                stats[i],
-                candidates[def_idx]["round_us"],
-                stats[def_idx],
-                epsilon_us=epsilon_us,
-                hysteresis_pct=hysteresis_pct,
-            )
-        ]
-        if not pool:
-            rounds = len(candidates[def_idx]["round_us"])
-            others = [i for i in range(len(candidates)) if i != def_idx]
-            if others:
-                best_other = min(others, key=faster_key)
-                paired_wins = count_paired_wins(candidates[def_idx]["round_us"], candidates[best_other]["round_us"])
-                reason = (
-                    "default_is_fastest"
-                    if stats[def_idx]["median_us"] <= stats[best_other]["median_us"] + 1e-12
-                    else "kept_default_within_hysteresis"
-                )
-            else:
-                paired_wins = rounds
-                reason = "default_is_fastest"
-            return {
-                "winner_idx": def_idx,
-                "cfg": dict(candidates[def_idx]["cfg"]),
-                "median_us": stats[def_idx]["median_us"],
-                "stats": {
-                    "iqr_us": round(stats[def_idx]["iqr_us"], 4),
-                    "cv_pct": round(stats[def_idx]["cv_pct"], 4),
-                    "paired_wins": paired_wins,
-                    "paired_rounds": rounds,
-                    "tie_break_reason": reason,
-                },
-            }
-    else:
-        pool = list(range(len(candidates)))
-
-    fast_idx = pool[0]
-    for idx in pool[1:]:
-        if _is_faster(idx, fast_idx):
-            fast_idx = idx
-
-    equiv_margin_us = max(epsilon_us, (hysteresis_pct / 100.0) * stats[fast_idx]["median_us"])
-    equiv = [
-        idx
-        for idx in pool
-        if (
-            idx == fast_idx
-            or (stats[idx]["median_us"] - stats[fast_idx]["median_us"]) <= equiv_margin_us
-        )
-    ]
-    win_idx = min(equiv, key=lambda idx: canonical_cfg_key(candidates[idx]["cfg"]))
-    rounds = len(candidates[win_idx]["round_us"])
-    if def_idx is not None:
-        paired_wins = count_paired_wins(candidates[win_idx]["round_us"], candidates[def_idx]["round_us"])
-    else:
-        others = [i for i in range(len(candidates)) if i != win_idx]
-        if others:
-            best_other = min(others, key=faster_key)
-            paired_wins = count_paired_wins(candidates[win_idx]["round_us"], candidates[best_other]["round_us"])
-        else:
-            paired_wins = rounds
-    reason = "canonical_tie_break" if len(equiv) > 1 else "clear_winner"
-    return {
-        "winner_idx": win_idx,
-        "cfg": dict(candidates[win_idx]["cfg"]),
-        "median_us": stats[win_idx]["median_us"],
-        "stats": {
-            "iqr_us": round(stats[win_idx]["iqr_us"], 4),
-            "cv_pct": round(stats[win_idx]["cv_pct"], 4),
-            "paired_wins": paired_wins,
-            "paired_rounds": rounds,
-            "tie_break_reason": reason,
-        },
-    }
-
-
 def compare_stability_runs(run_docs: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Check 100% identical winning `cfg` across N independent tuning documents."""
-    n_runs = len(run_docs)
-    if n_runs == 0:
-        return {"stability_verified": False, "stability_runs": 0, "mismatches": []}
-
-    per_run_maps: list[dict[tuple[str, str, int], dict[str, Any]]] = []
-    all_keys: set[tuple[str, str, int]] = set()
-    for doc in run_docs:
-        rmap: dict[tuple[str, str, int], dict[str, Any]] = {}
-        for ent in doc.get("entries") or []:
-            key = (str(ent["shape"]), str(ent["op"]), int(ent["batch"]))
-            rmap[key] = dict(ent["cfg"])
-            all_keys.add(key)
-        per_run_maps.append(rmap)
-
-    mismatches: list[dict[str, Any]] = []
-    for key in sorted(all_keys):
-        cfgs = [rmap.get(key) for rmap in per_run_maps]
-        first = cfgs[0]
-        if any(c != first for c in cfgs[1:]):
-            mismatches.append(
-                {
-                    "shape": key[0],
-                    "op": key[1],
-                    "batch": key[2],
-                    "cfgs_by_run": cfgs,
-                }
-            )
-
+    """Check 100% identical winning `cfg` across N independent tuning documents via `fabrictune.tournament`."""
+    res = _fabrictune_compare_stability_runs(run_docs)
+    n_runs = int(res["stability_runs"])
+    mismatches = [
+        {
+            "shape": m["shape_key"],
+            "op": m["op"],
+            "batch": m["batch"],
+            "cfgs_by_run": m["cfgs"],
+        }
+        for m in res["mismatches"]
+    ]
     return {
         "stability_verified": (n_runs >= 2 and len(mismatches) == 0),
         "stability_runs": n_runs,
@@ -473,6 +356,16 @@ def validate_tuning_schema(doc: dict[str, Any]) -> list[str]:
     ):
         errors.append("memcpy_floor_gbps must be a positive number")
 
+    if "gpu_cores" in doc and (
+        not isinstance(doc["gpu_cores"], int)
+        or isinstance(doc["gpu_cores"], bool)
+        or doc["gpu_cores"] < 1
+    ):
+        errors.append("gpu_cores must be a positive integer")
+    if "memcpy_floor_cv_pct" in doc and not _is_nonneg_finite_num(doc["memcpy_floor_cv_pct"]):
+        errors.append("memcpy_floor_cv_pct must be a non-negative finite number")
+    if "memcpy_floor_cb_ms" in doc and not _is_nonneg_finite_num(doc["memcpy_floor_cb_ms"]):
+        errors.append("memcpy_floor_cb_ms must be a non-negative finite number")
     if "stability_verified" in doc and not isinstance(doc["stability_verified"], bool):
         errors.append("stability_verified must be a boolean")
     if "stability_runs" in doc and (
@@ -539,6 +432,18 @@ def validate_tuning_schema(doc: dict[str, Any]) -> list[str]:
                 for ck in req_keys:
                     if not isinstance(cfg.get(ck), int) or isinstance(cfg.get(ck), bool):
                         errors.append(f"entries[{idx}].cfg.{ck} must be an integer")
+            if "n_uniq" in ent and (
+                not isinstance(ent["n_uniq"], int)
+                or isinstance(ent["n_uniq"], bool)
+                or ent["n_uniq"] < 1
+            ):
+                errors.append(f"entries[{idx}].n_uniq must be a positive integer")
+            if "pairs" in ent and (
+                not isinstance(ent["pairs"], int)
+                or isinstance(ent["pairs"], bool)
+                or ent["pairs"] < 1
+            ):
+                errors.append(f"entries[{idx}].pairs must be a positive integer")
             if "stats" in ent:
                 st = ent["stats"]
                 if not isinstance(st, dict):
@@ -557,6 +462,137 @@ def validate_tuning_schema(doc: dict[str, Any]) -> list[str]:
     return errors
 
 
+def compact_tuning_document(doc: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a `hybridafd.tuning.v1` document with verbose per-candidate sweep logs stripped."""
+    cleaned = dict(doc)
+    raw_entries = doc.get("entries")
+    if isinstance(raw_entries, list):
+        cleaned["entries"] = [
+            ({k: v for k, v in ent.items() if k != "candidates"} if isinstance(ent, dict) else ent)
+            for ent in raw_entries
+        ]
+    return cleaned
+
+
+def format_compact_tuning_json(doc: dict[str, Any]) -> str:
+    """Serialize a winner-only `hybridafd.tuning.v1` document in compact 1-line-per-entry JSON.
+
+    Strips verbose `entries[].candidates` sweep logs so committed `tuning/*.json` files stay
+    small and diff-friendly while preserving every winning entry, shape, provenance field, and
+    `zero_overhead_verified` flag identically for all Zig/C++/Python loaders.
+    """
+    cleaned = compact_tuning_document(doc)
+    lines = ["{"]
+    items = list(cleaned.items())
+    for idx, (k, v) in enumerate(items):
+        comma = "," if idx + 1 < len(items) else ""
+        if k == "entries" and isinstance(v, list):
+            lines.append('"entries":[')
+            for ei, ent in enumerate(v):
+                ec = "," if ei + 1 < len(v) else ""
+                lines.append(json.dumps(ent, separators=(",", ":")) + ec)
+            lines.append("]" + comma)
+        else:
+            lines.append(f'{json.dumps(k)}:{json.dumps(v, separators=(",", ":"))}{comma}')
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _norm_path_for_compare(path: Path) -> Path:
+    """Normalize path case for containment/equality comparisons on case-insensitive hosts."""
+    s = os.path.normcase(str(path))
+    if sys.platform == "darwin":
+        s = s.lower()
+    return Path(s)
+
+
+def validate_sweep_log_path(
+    sweep_log_path: Path | None,
+    *,
+    out_paths: Sequence[Path] = (),
+    repo_root: Path = REPO_ROOT,
+) -> Path | None:
+    """Validate an optional `--sweep-log` path: must resolve outside git repo root and != any `--out` path."""
+    if sweep_log_path is None:
+        return None
+    resolved_sweep = sweep_log_path.expanduser().resolve()
+    resolved_root = repo_root.resolve()
+    norm_sweep = _norm_path_for_compare(resolved_sweep)
+    norm_root = _norm_path_for_compare(resolved_root)
+    try:
+        norm_sweep.relative_to(norm_root)
+        inside_repo = True
+    except ValueError:
+        inside_repo = False
+    if inside_repo:
+        raise ValueError(
+            f"--sweep-log path {sweep_log_path} resolves inside the git repository ({resolved_root}); "
+            "sweep logs must be written outside git (e.g. /tmp or an external artifact directory)."
+        )
+    for op in out_paths:
+        if norm_sweep == _norm_path_for_compare(op.expanduser().resolve()):
+            raise ValueError(
+                f"--sweep-log path {sweep_log_path} must not resolve equal to --out path {op}."
+            )
+    return resolved_sweep
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `path` via a same-directory temp file + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def build_sweep_log_document(
+    *,
+    chip: str,
+    chip_slug: str,
+    quant: str,
+    tune_reports: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Assemble an optional external candidate sweep log artifact (`hybridafd.tuning_sweep_log.v1`)."""
+    qspec = resolve_quant_spec(quant)
+    shapes_log: dict[str, list[dict[str, Any]]] = {}
+    for shape_name, rep in tune_reports.items():
+        actual_shape = str(rep.get("shape") or shape_name)
+        rows_out: list[dict[str, Any]] = []
+        for row in rep.get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            rows_out.append(
+                {
+                    "op": row.get("op"),
+                    "batch": row.get("batch"),
+                    "tuned_cfg": row.get("tuned_cfg"),
+                    "tuned_us": row.get("tuned_us"),
+                    "stats": row.get("stats"),
+                    "candidates": row.get("candidates") or [],
+                }
+            )
+        shapes_log[actual_shape] = rows_out
+    return {
+        "schema": TUNING_SWEEP_LOG_SCHEMA,
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "chip": chip,
+        "chip_slug": chip_slug,
+        "quant": qspec["tag"],
+        "shapes": shapes_log,
+    }
+
+
 def build_tuning_document(
     *,
     chip: str,
@@ -567,6 +603,7 @@ def build_tuning_document(
     shader_path: Path | None = None,
     stability_runs: int | None = None,
     stability_verified: bool | None = None,
+    gpu_cores: int | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical `hybridafd.tuning.v1` document from driver tune outputs."""
     qspec = resolve_quant_spec(quant)
@@ -576,6 +613,16 @@ def build_tuning_document(
         if isinstance(rep.get("memcpy_floor_gbps"), (int, float)) and rep["memcpy_floor_gbps"] > 0
     ]
     memcpy_floor_gbps = round(max(memcpy_samples), 4) if memcpy_samples else 0.0
+    cv_samples = [
+        float(rep["memcpy_floor_cv_pct"])
+        for rep in tune_reports.values()
+        if _is_nonneg_finite_num(rep.get("memcpy_floor_cv_pct"))
+    ]
+    cb_ms_samples = [
+        float(rep["memcpy_floor_cb_ms"])
+        for rep in tune_reports.values()
+        if isinstance(rep.get("memcpy_floor_cb_ms"), (int, float)) and not isinstance(rep.get("memcpy_floor_cb_ms"), bool) and rep["memcpy_floor_cb_ms"] > 0
+    ]
 
     shapes_obj: dict[str, Any] = {}
     entries: list[dict[str, Any]] = []
@@ -583,11 +630,18 @@ def build_tuning_document(
     prov_sample: dict[str, Any] = {}
 
     for shape_name, rep in tune_reports.items():
-        shapes_obj[shape_name] = {
-            **(rep.get("shape_spec") or {}),
+        actual_shape = str(rep.get("shape") or shape_name)
+        shape_spec = dict(rep.get("shape_spec") or {})
+        shape_topk = int(shape_spec.get("topk") or 0)
+        shapes_obj[actual_shape] = {
+            **shape_spec,
             "memcpy_floor_gbps": round(float(rep.get("memcpy_floor_gbps", 0.0)), 4),
             "gpu_footprint_mib": round(float(rep.get("gpu_footprint_mib", 0.0)), 2),
         }
+        if _is_nonneg_finite_num(rep.get("memcpy_floor_cv_pct")):
+            shapes_obj[actual_shape]["memcpy_floor_cv_pct"] = round(float(rep["memcpy_floor_cv_pct"]), 4)
+        if _is_nonneg_finite_num(rep.get("memcpy_floor_cb_ms")) and float(rep.get("memcpy_floor_cb_ms", 0.0)) > 0:
+            shapes_obj[actual_shape]["memcpy_floor_cb_ms"] = round(float(rep["memcpy_floor_cb_ms"]), 4)
         rep_prov = rep.get("provenance")
         if isinstance(rep_prov, dict):
             if not prov_sample:
@@ -597,28 +651,39 @@ def build_tuning_document(
                 warmup_cvs.append(float(wcv))
         for row in rep.get("results") or []:
             cfg = row["tuned_cfg"]
+            b_val = int(row["batch"])
             ent: dict[str, Any] = {
-                "shape": shape_name,
+                "shape": actual_shape,
                 "op": row["op"],
-                "batch": int(row["batch"]),
-                "cfg": {
-                    "sg_per_tg": int(cfg["sg_per_tg"]),
-                    "rps": int(cfg["rps"]),
-                    "k_unroll": int(cfg["k_unroll"]),
-                    "stage_x": int(cfg["stage_x"]),
-                },
-                "baseline_us": round(float(row["baseline_us"]), 4),
-                "tuned_us": round(float(row["tuned_us"]), 4),
-                "baseline_gbps": round(float(row["baseline_gbps"]), 2),
-                "tuned_gbps": round(float(row["tuned_gbps"]), 2),
-                "baseline_pct_memcpy": round(float(row["baseline_pct_memcpy"]), 2),
-                "tuned_pct_memcpy": round(float(row["tuned_pct_memcpy"]), 2),
-                "speedup_vs_baseline": round(float(row["speedup_vs_baseline"]), 4),
-                "parity_ok": bool(row["parity_ok"]),
-                "exact_bf16_pct": round(float(row["exact_bf16_pct"]), 4),
-                "max_ulp": int(row["max_ulp"]),
-                "mismatches": int(row["mismatches"]),
+                "batch": b_val,
             }
+            if isinstance(row.get("n_uniq"), int) and not isinstance(row.get("n_uniq"), bool) and row["n_uniq"] > 0:
+                ent["n_uniq"] = int(row["n_uniq"])
+            if isinstance(row.get("pairs"), int) and not isinstance(row.get("pairs"), bool) and row["pairs"] > 0:
+                ent["pairs"] = int(row["pairs"])
+            elif shape_topk > 0:
+                ent["pairs"] = b_val * shape_topk
+            ent.update(
+                {
+                    "cfg": {
+                        "sg_per_tg": int(cfg["sg_per_tg"]),
+                        "rps": int(cfg["rps"]),
+                        "k_unroll": int(cfg["k_unroll"]),
+                        "stage_x": int(cfg["stage_x"]),
+                    },
+                    "baseline_us": round(float(row["baseline_us"]), 4),
+                    "tuned_us": round(float(row["tuned_us"]), 4),
+                    "baseline_gbps": round(float(row["baseline_gbps"]), 2),
+                    "tuned_gbps": round(float(row["tuned_gbps"]), 2),
+                    "baseline_pct_memcpy": round(float(row["baseline_pct_memcpy"]), 2),
+                    "tuned_pct_memcpy": round(float(row["tuned_pct_memcpy"]), 2),
+                    "speedup_vs_baseline": round(float(row["speedup_vs_baseline"]), 4),
+                    "parity_ok": bool(row["parity_ok"]),
+                    "exact_bf16_pct": round(float(row["exact_bf16_pct"]), 4),
+                    "max_ulp": int(row["max_ulp"]),
+                    "mismatches": int(row["mismatches"]),
+                }
+            )
             raw_stats = row.get("stats")
             if isinstance(raw_stats, dict):
                 st_out: dict[str, Any] = {
@@ -632,21 +697,8 @@ def build_tuning_document(
                 if "guided_16_regret_us" in raw_stats:
                     st_out["guided_16_regret_us"] = round(float(raw_stats["guided_16_regret_us"]), 4)
                 ent["stats"] = st_out
-            raw_cands = row.get("candidates")
-            if isinstance(raw_cands, list) and raw_cands:
-                ent["candidates"] = [
-                    {
-                        "sg_per_tg": int(c["sg_per_tg"]),
-                        "rps": int(c["rps"]),
-                        "k_unroll": int(c["k_unroll"]),
-                        "stage_x": int(c["stage_x"]),
-                        "median_us": round(float(c["median_us"]), 4),
-                        "stage2": bool(c.get("stage2", False)),
-                        "guided_16": bool(c.get("guided_16", False)),
-                    }
-                    for c in raw_cands
-                    if isinstance(c, dict)
-                ]
+            # Winner-only compact tables never embed verbose `candidates[]` sweep logs
+            # (write external sweep artifacts via `--sweep-log <path>` instead).
             entries.append(ent)
 
     resolved_shader = shader_path if shader_path is not None else qspec["tier1"]
@@ -682,10 +734,16 @@ def build_tuning_document(
         "source": "live_tuned",
         "chip": chip,
         "chip_slug": chip_slug,
-        "quant": qspec["tag"],
-        "memcpy_floor_gbps": memcpy_floor_gbps,
-        "shapes": shapes_obj,
     }
+    if isinstance(gpu_cores, int) and gpu_cores > 0:
+        doc["gpu_cores"] = gpu_cores
+    doc["quant"] = qspec["tag"]
+    doc["memcpy_floor_gbps"] = memcpy_floor_gbps
+    if cv_samples:
+        doc["memcpy_floor_cv_pct"] = round(max(cv_samples), 4)
+    if cb_ms_samples:
+        doc["memcpy_floor_cb_ms"] = round(min(cb_ms_samples), 4)
+    doc["shapes"] = shapes_obj
     if zero_overhead_reports:
         doc["zero_overhead_verified"] = all(
             bool(r.get("all_parity_ok")) for r in zero_overhead_reports.values()
@@ -700,12 +758,134 @@ def build_tuning_document(
     return doc
 
 
-def _run_driver_json(cmd: Sequence[str], run_fn: Any = subprocess.run) -> dict[str, Any]:
-    proc = run_fn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+def _emit_jsonl_line(raw_line: str, on_event: Callable[[dict[str, Any]], None]) -> None:
+    s = raw_line.strip()
+    if not s.startswith("{"):
+        return
+    try:
+        evt = json.loads(s)
+    except ValueError:
+        return
+    if isinstance(evt, dict) and "event" in evt:
+        on_event(evt)
+
+
+def run_streaming_subprocess(
+    cmd: Sequence[str],
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    run_fn: Any = subprocess.run,
+    add_progress_flag: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run a tuner command, streaming stderr `--progress-jsonl` events live via Popen+selectors when `on_event` is set."""
+    if on_event is None:
+        return run_fn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    eff_cmd = list(cmd)
+    added_progress = False
+    if add_progress_flag and "--progress-jsonl" not in eff_cmd:
+        eff_cmd.append("--progress-jsonl")
+        added_progress = True
+    if run_fn is not subprocess.run:
+        proc = run_fn(eff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        if not (added_progress and proc.returncode == 2 and "Unknown argument: --progress-jsonl" in (proc.stderr or "")):
+            for line in (proc.stderr or "").splitlines():
+                _emit_jsonl_line(line, on_event)
+            return proc
+        return run_streaming_subprocess(
+            [a for a in eff_cmd if a != "--progress-jsonl"],
+            on_event=on_event,
+            run_fn=run_fn,
+            add_progress_flag=False,
+        )
+    proc_p = subprocess.Popen(eff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
+    assert proc_p.stdout is not None and proc_p.stderr is not None
+    sel = selectors.DefaultSelector()
+    sel.register(proc_p.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc_p.stderr, selectors.EVENT_READ, "stderr")
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    err_buf = bytearray()
+    try:
+        while sel.get_map():
+            for key, _ in sel.select():
+                chunk = os.read(key.fd, 8192)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                if key.data == "stdout":
+                    out_chunks.append(chunk)
+                else:
+                    err_chunks.append(chunk)
+                    err_buf.extend(chunk)
+                    while True:
+                        nl = err_buf.find(b"\n")
+                        if nl < 0:
+                            break
+                        line_b = bytes(err_buf[:nl])
+                        del err_buf[: nl + 1]
+                        _emit_jsonl_line(line_b.decode("utf-8", errors="replace"), on_event)
+        if err_buf:
+            _emit_jsonl_line(bytes(err_buf).decode("utf-8", errors="replace"), on_event)
+        rc = proc_p.wait()
+    except BaseException:
+        try:
+            proc_p.kill()
+            proc_p.wait(timeout=2.0)
+        except Exception:
+            pass
+        raise
+    finally:
+        sel.close()
+        for pipe in (proc_p.stdout, proc_p.stderr):
+            try:
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+            except Exception:
+                pass
+    proc = subprocess.CompletedProcess(
+        eff_cmd,
+        rc,
+        b"".join(out_chunks).decode("utf-8", errors="replace"),
+        b"".join(err_chunks).decode("utf-8", errors="replace"),
+    )
+    if added_progress and rc == 2 and "Unknown argument: --progress-jsonl" in proc.stderr:
+        return run_streaming_subprocess(
+            [a for a in eff_cmd if a != "--progress-jsonl"],
+            on_event=on_event,
+            run_fn=run_fn,
+            add_progress_flag=False,
+        )
+    return proc
+
+
+def _filter_non_progress_stderr(stderr_text: str) -> str:
+    """Drop streaming `--progress-jsonl` event lines from stderr before formatting a RuntimeError."""
+    kept: list[str] = []
+    for ln in (stderr_text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"event"' in s:
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict) and isinstance(ev.get("event"), str):
+                    continue
+            except Exception:
+                pass
+        kept.append(ln)
+    return "\n".join(kept)
+
+
+def _run_driver_json(
+    cmd: Sequence[str],
+    run_fn: Any = subprocess.run,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    proc = run_streaming_subprocess(cmd, on_event=on_event, run_fn=run_fn)
     if proc.returncode != 0:
+        clean_err = _filter_non_progress_stderr(proc.stderr)
         raise RuntimeError(
             f"tune_metal failed (exit {proc.returncode}): {' '.join(cmd)}\n"
-            f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout[:1000]}"
+            f"stderr:\n{clean_err}\nstdout:\n{proc.stdout[:1000]}"
         )
     return json.loads(proc.stdout)
 
@@ -721,9 +901,13 @@ def run_tune(
     *,
     quant: str = "all",
     shapes: Sequence[str] | None = None,
+    config_path: str | Path | None = None,
+    dims_spec: str | None = None,
     batches: Sequence[int] = DEFAULT_BATCHES,
     out_path: Path | None = None,
+    sweep_log_path: Path | None = None,
     tuning_dir: Path = TUNING_DIR,
+    core_keyed: bool = False,
     verify_only: bool = False,
     replay_only: bool = False,
     restamp_shader_sha: bool = False,
@@ -741,6 +925,7 @@ def run_tune(
     hysteresis_pct: float = DEFAULT_HYSTERESIS_PCT,
     driver_bin: Path | None = None,
     run_fn: Any = subprocess.run,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run verification, autotuning, and/or replay across one or all Metal 4 quant families."""
     if align_offset not in (0, 8):
@@ -749,11 +934,12 @@ def run_tune(
         raise ValueError(f"stability_runs must be >= 1, got {stability_runs!r}")
     if restamp_shader_sha and (verify_only or replay_only or verify_controls):
         raise ValueError("--restamp-shader-sha cannot be combined with --verify-only, --replay-only, or --verify-controls")
-    if restamp_shader_sha and shapes:
-        raise ValueError("--restamp-shader-sha cannot narrow --shapes (must verify all default shapes for the quant)")
+    if restamp_shader_sha and (shapes or config_path or dims_spec):
+        raise ValueError("--restamp-shader-sha cannot narrow --shapes/--config/--dims (must verify all default shapes for the quant)")
     effective_stability_runs = max(int(stability_runs), 2) if strict_stability else int(stability_runs)
 
     chip, chip_slug = detect_apple_chip(run_fn=run_fn)
+    gpu_cores = detect_host_gpu_cores(run_fn=run_fn)
     if verify_controls:
         drv = driver_bin or ensure_driver_built(force_rebuild=rebuild, run_fn=run_fn)
         ctrl_report = _run_driver_json([str(drv), "--mode", "verify-controls"], run_fn=run_fn)
@@ -767,6 +953,7 @@ def run_tune(
             "ok": ctrl_ok,
             "chip": chip,
             "chip_slug": chip_slug,
+            "gpu_cores": gpu_cores,
             "mode": "verify-controls",
             "verify_controls": ctrl_report,
             "results": {},
@@ -796,9 +983,33 @@ def run_tune(
     if out_path is not None and len(quants) > 1:
         raise ValueError("--out can only be used with a single --quant (not --quant all)")
 
+    if sweep_log_path is not None:
+        planned_out_paths = [
+            out_path
+            if out_path is not None
+            else resolve_tuning_table_path(
+                tuning_dir,
+                chip_slug,
+                qn,
+                gpu_cores=gpu_cores,
+                for_write=not (replay_only or restamp_shader_sha),
+                core_keyed=core_keyed,
+            )
+            for qn in quants
+        ]
+        validate_sweep_log_path(sweep_log_path, out_paths=planned_out_paths)
+        if len(quants) > 1:
+            for qn in quants:
+                q_sw = sweep_log_path.with_name(f"{sweep_log_path.stem}_{qn}{sweep_log_path.suffix or '.json'}")
+                validate_sweep_log_path(q_sw, out_paths=planned_out_paths)
+
     if replay_only or restamp_shader_sha:
         for qname in quants:
-            q_out = out_path if out_path is not None else (tuning_dir / f"{chip_slug}_{qname}.json")
+            q_out = (
+                out_path
+                if out_path is not None
+                else resolve_tuning_table_path(tuning_dir, chip_slug, qname, gpu_cores=gpu_cores, for_write=False)
+            )
             if not q_out.is_file():
                 raise FileNotFoundError(f"Tuning table not found for replay: {q_out}")
             try:
@@ -810,6 +1021,7 @@ def run_tune(
                     f"Unsupported or missing schema in {q_out}: "
                     f"expected {SCHEMA_VERSION!r}, got {replay_doc.get('schema') if isinstance(replay_doc, dict) else None!r}"
                 )
+            verify_table_gpu_cores(replay_doc, gpu_cores, q_out)
             if restamp_shader_sha and replay_doc.get("chip_slug") != chip_slug:
                 raise ValueError(
                     f"Cannot restamp {q_out}: table chip_slug={replay_doc.get('chip_slug')!r} "
@@ -823,11 +1035,33 @@ def run_tune(
 
     for qname in quants:
         qspec = resolve_quant_spec(qname)
-        qshapes = list(shapes) if shapes else list(qspec["shapes"])
-        vshapes = list(shapes) if shapes else list(qspec.get("verify_shapes") or qspec["shapes"])
+        use_dynamic_selector = bool(config_path) or bool(dims_spec)
+        qshapes = ["__dynamic__"] if use_dynamic_selector else (list(shapes) if shapes else list(qspec["shapes"]))
+        vshapes = ["__dynamic__"] if use_dynamic_selector else (
+            list(shapes) if shapes else list(qspec.get("verify_shapes") or qspec["shapes"])
+        )
         baseline = qspec["baseline"]
         tier1 = qspec["tier1"]
-        q_out = out_path if out_path is not None else (tuning_dir / f"{chip_slug}_{qname}.json")
+        q_out = (
+            out_path
+            if out_path is not None
+            else resolve_tuning_table_path(
+                tuning_dir,
+                chip_slug,
+                qname,
+                gpu_cores=gpu_cores,
+                for_write=not (replay_only or restamp_shader_sha),
+                core_keyed=core_keyed,
+            )
+        )
+
+        def _shape_selector_flags(sh: str) -> list[str]:
+            if sh == "__dynamic__":
+                if config_path:
+                    return ["--config", str(config_path)]
+                if dims_spec:
+                    return ["--dims", str(dims_spec)]
+            return ["--shape", sh]
 
         if replay_only or restamp_shader_sha:
             if not q_out.is_file():
@@ -851,7 +1085,7 @@ def run_tune(
             ]
             if align_offset:
                 replay_cmd.extend(["--align-offset", str(align_offset)])
-            replay_report = _run_driver_json(replay_cmd, run_fn=run_fn)
+            replay_report = _run_driver_json(replay_cmd, run_fn=run_fn, on_event=on_event)
             replay_report["tuning_file"] = _rel_or_abs(q_out)
             replayed_entries = replay_report.get("replayed") or []
             replay_zero_ulp = (
@@ -886,7 +1120,7 @@ def run_tune(
                     ]
                     if align_offset:
                         zcmd.extend(["--align-offset", str(align_offset)])
-                    zero_reports[sh] = _run_driver_json(zcmd, run_fn=run_fn)
+                    zero_reports[sh] = _run_driver_json(zcmd, run_fn=run_fn, on_event=on_event)
                 zero_ok = bool(zero_reports) and all(
                     bool(r.get("all_parity_ok"))
                     and bool(r.get("results"))
@@ -914,7 +1148,7 @@ def run_tune(
                         raise RuntimeError(
                             f"Restamped {qname} tuning JSON failed schema check: {schema_errors}"
                         )
-                    q_out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                    q_out.write_text(format_compact_tuning_json(doc), encoding="utf-8")
                     restamped = True
                 else:
                     all_ok = False
@@ -955,8 +1189,7 @@ def run_tune(
                 str(baseline),
                 "--tier1",
                 str(tier1),
-                "--shape",
-                sh,
+                *_shape_selector_flags(sh),
                 "--batches",
                 batches_str,
                 "--warmup",
@@ -966,7 +1199,9 @@ def run_tune(
             ]
             if align_offset:
                 zcmd.extend(["--align-offset", str(align_offset)])
-            zero_reports[sh] = _run_driver_json(zcmd, run_fn=run_fn)
+            zrep = _run_driver_json(zcmd, run_fn=run_fn, on_event=on_event)
+            zkey = str(zrep.get("shape") or sh) if sh == "__dynamic__" else sh
+            zero_reports[zkey] = zrep
 
         if verify_only:
             q_ok = all(bool(r.get("all_parity_ok")) for r in zero_reports.values())
@@ -982,8 +1217,11 @@ def run_tune(
 
         pass_docs: list[dict[str, Any]] = []
         last_tune_reports: dict[str, dict[str, Any]] = {}
-        for _pass_idx in range(effective_stability_runs):
+        sweep_log_written: str | None = None
+        sweep_log_errors: list[str] = []
+        for pass_idx in range(effective_stability_runs):
             tune_reports: dict[str, dict[str, Any]] = {}
+            is_last_pass = pass_idx + 1 == effective_stability_runs
             for sh in qshapes:
                 tcmd = [
                     str(drv),
@@ -995,8 +1233,7 @@ def run_tune(
                     str(baseline),
                     "--tier1",
                     str(tier1),
-                    "--shape",
-                    sh,
+                    *_shape_selector_flags(sh),
                     "--batches",
                     batches_str,
                     "--warmup",
@@ -1012,7 +1249,50 @@ def run_tune(
                     "--align-offset",
                     str(align_offset),
                 ]
-                tune_reports[sh] = _run_driver_json(tcmd, run_fn=run_fn)
+                shape_sweep_tmp: Path | None = None
+                if sweep_log_path is not None and is_last_pass:
+                    shape_sweep_tmp = sweep_log_path.parent / f".{sweep_log_path.name}.{qname}.{sh}.tmp.{os.getpid()}"
+                    shape_sweep_tmp.parent.mkdir(parents=True, exist_ok=True)
+                    tcmd.extend(["--sweep-log", str(shape_sweep_tmp)])
+                trep = _run_driver_json(tcmd, run_fn=run_fn, on_event=on_event)
+                if shape_sweep_tmp is not None:
+                    try:
+                        if not shape_sweep_tmp.is_file():
+                            sweep_log_errors.append(
+                                f"--sweep-log requested for {qname}/{sh} but driver did not write {shape_sweep_tmp}"
+                            )
+                        else:
+                            try:
+                                sw_data = json.loads(shape_sweep_tmp.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError) as exc:
+                                sweep_log_errors.append(
+                                    f"--sweep-log temp artifact {shape_sweep_tmp} is unreadable/malformed JSON: {exc}"
+                                )
+                                sw_data = None
+                            if sw_data is not None:
+                                if not isinstance(sw_data, dict) or not isinstance(sw_data.get("results"), list):
+                                    sweep_log_errors.append(
+                                        f"--sweep-log temp artifact {shape_sweep_tmp} missing 'results' list"
+                                    )
+                                else:
+                                    by_key = {
+                                        (r.get("op"), r.get("batch")): r.get("candidates")
+                                        for r in sw_data["results"]
+                                        if isinstance(r, dict) and isinstance(r.get("candidates"), list)
+                                    }
+                                    for row in trep.get("results") or []:
+                                        if isinstance(row, dict):
+                                            key = (row.get("op"), row.get("batch"))
+                                            if key in by_key and not row.get("candidates"):
+                                                row["candidates"] = by_key[key]
+                    finally:
+                        try:
+                            if shape_sweep_tmp.exists():
+                                shape_sweep_tmp.unlink()
+                        except OSError:
+                            pass
+                tkey = str(trep.get("shape") or sh) if sh == "__dynamic__" else sh
+                tune_reports[tkey] = trep
             last_tune_reports = tune_reports
             pass_docs.append(
                 build_tuning_document(
@@ -1021,6 +1301,7 @@ def run_tune(
                     quant=qname,
                     tune_reports=tune_reports,
                     zero_overhead_reports=zero_reports,
+                    gpu_cores=gpu_cores,
                 )
             )
 
@@ -1039,16 +1320,44 @@ def run_tune(
             zero_overhead_reports=zero_reports,
             stability_runs=recorded_runs,
             stability_verified=stability_verified,
+            gpu_cores=gpu_cores,
         )
         schema_errors = validate_tuning_schema(tuning_doc)
         if schema_errors:
             raise RuntimeError(f"Generated {qname} tuning JSON failed schema check: {schema_errors}")
 
+        # Always persist the winning tuning table atomically BEFORE handling optional sweep-log output
+        # so sweep-log I/O or format failures never lose a valid tuned winner table.
         wrote_table = False
         if not (strict_stability and not stability_ok):
-            q_out.parent.mkdir(parents=True, exist_ok=True)
-            q_out.write_text(json.dumps(tuning_doc, indent=2) + "\n", encoding="utf-8")
+            write_text_atomic(q_out, format_compact_tuning_json(tuning_doc))
             wrote_table = True
+
+        if sweep_log_path is not None:
+            if sweep_log_errors:
+                table_note = (
+                    f"winning tuning table safely written to {q_out}"
+                    if wrote_table
+                    else f"winning tuning table write skipped due to strict stability failure ({q_out} unchanged)"
+                )
+                raise RuntimeError(
+                    f"Sweep log capture failed ({table_note}): "
+                    + "; ".join(sweep_log_errors)
+                )
+            q_sweep_out = (
+                sweep_log_path
+                if len(quants) == 1
+                else sweep_log_path.with_name(f"{sweep_log_path.stem}_{qname}{sweep_log_path.suffix or '.json'}")
+            )
+            validate_sweep_log_path(q_sweep_out, out_paths=[q_out])
+            sweep_doc = build_sweep_log_document(
+                chip=chip,
+                chip_slug=chip_slug,
+                quant=qname,
+                tune_reports=last_tune_reports,
+            )
+            write_text_atomic(q_sweep_out, json.dumps(sweep_doc, indent=2) + "\n")
+            sweep_log_written = str(q_sweep_out)
 
         replay_report: dict[str, Any] | None = None
         if not skip_replay and wrote_table:
@@ -1071,8 +1380,16 @@ def run_tune(
             ]
             if align_offset:
                 rcmd.extend(["--align-offset", str(align_offset)])
-            replay_report = _run_driver_json(rcmd, run_fn=run_fn)
+            replay_report = _run_driver_json(rcmd, run_fn=run_fn, on_event=on_event)
             replay_report["tuning_file"] = _rel_or_abs(q_out)
+            if on_event is not None:
+                on_event({
+                    "event": "replay_done",
+                    "quant": qname,
+                    "replay_ms": float(replay_report.get("winning_pso_wall_ms") or 0.0),
+                    "digest": str((tuning_doc.get("provenance") or {}).get("shader_sha256") or "")[:12],
+                    "all_parity_ok": bool(replay_report.get("all_parity_ok")),
+                })
 
         q_ok = (
             bool(tuning_doc.get("zero_overhead_verified", True))
@@ -1102,6 +1419,8 @@ def run_tune(
             per_quant[qname]["tuning_file"] = _rel_or_abs(q_out)
         else:
             per_quant[qname]["target_tuning_file"] = _rel_or_abs(q_out)
+        if sweep_log_written is not None:
+            per_quant[qname]["sweep_log"] = sweep_log_written
 
     return {
         "ok": all_ok,
@@ -1135,6 +1454,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Comma-separated model shapes to tune (default: auto per quant family).",
     )
     parser.add_argument(
+        "--config",
+        default="",
+        help="Optional Hugging Face config.json path for shape-agnostic tuning.",
+    )
+    parser.add_argument(
+        "--dims",
+        default="",
+        help="Optional dynamic dimensions <H>:<I>:<topk>:<E>[:act_mode[:no_gate[:use_ptrs]]].",
+    )
+    parser.add_argument(
+        "--core-keyed",
+        action="store_true",
+        help="Write core-count keyed filename tuning/<chip_slug>_<gpu_cores>c_<quant>.json.",
+    )
+    parser.add_argument(
         "--batches",
         default=",".join(str(b) for b in DEFAULT_BATCHES),
         help="Comma-separated batch buckets (default: 1,2,4,8,16).",
@@ -1143,6 +1477,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--out",
         default="",
         help="Output path for single-quant tuning JSON (default: tuning/<chip_slug>_<quant>.json).",
+    )
+    parser.add_argument(
+        "--sweep-log",
+        default="",
+        help="Optional external artifact path (outside git) to write full per-candidate sweep logs.",
     )
     parser.add_argument(
         "--summary-out",
@@ -1230,13 +1569,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     shapes = [s.strip() for s in args.shapes.split(",") if s.strip()] if args.shapes else None
     batches = [int(b.strip()) for b in args.batches.split(",") if b.strip()]
     out_path = Path(args.out) if args.out else None
+    sweep_log_path = Path(args.sweep_log).expanduser() if args.sweep_log else None
 
     try:
         summary = run_tune(
             quant=args.quant,
             shapes=shapes,
+            config_path=args.config or None,
+            dims_spec=args.dims or None,
             batches=batches,
             out_path=out_path,
+            sweep_log_path=sweep_log_path,
+            core_keyed=args.core_keyed,
             verify_only=args.verify_only,
             replay_only=args.replay_only,
             restamp_shader_sha=args.restamp_shader_sha,

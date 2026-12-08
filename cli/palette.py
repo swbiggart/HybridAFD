@@ -340,12 +340,12 @@ def detect_theme_with_confidence(
     """Detect terminal background theme and whether it was positively confirmed.
 
     Returns `(theme, confirmed)` where `confirmed=True` only when the user passed
-    `--theme dark|light` explicitly or live OSC 11 returned actual background RGB.
-    When `confirmed=False`, callers should use `'adaptive'` (default foreground SGR 39)
-    so a stale `COLORFGBG` or silent multiplexer can never render invisible text.
+    `--theme dark|light|adaptive` explicitly or live OSC 11 returned actual background RGB.
+    When `confirmed=False`, callers default to crisp `'dark'` (while `--theme adaptive`
+    remains explicitly selectable for default foreground SGR 39).
     """
     req = (requested or "auto").strip().lower()
-    if req in ("dark", "light"):
+    if req in ("dark", "light", "adaptive"):
         return req, True
     if probe_osc11 and env is None:
         is_light = _probe_osc11_light(stdin=stdin, stdout=stream)

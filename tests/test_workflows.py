@@ -701,11 +701,8 @@ class TestWorkflowsAndBuildScripts(unittest.TestCase):
             detect_lane([REPO_ROOT / "patches" / "0001-tensorfold-afd-core.patch"], REPO_ROOT),
             "kernel",
         )
-        if (REPO_ROOT / "patches" / "0002-tensorfold-afd-families.patch").is_file():
-            self.assertEqual(
-                detect_lane([REPO_ROOT / "patches" / "0002-tensorfold-afd-families.patch"], REPO_ROOT),
-                "kernel",
-            )
+        self.assertFalse((REPO_ROOT / "patches" / "0002-tensorfold-qwen4-moe-afd.patch").exists())
+        self.assertFalse((REPO_ROOT / "patches" / "0099-lab-afd-families.patch").exists())
 
         # 2. Diff-scoped run touching shared_wire enforces kernel_receipt_staleness even with --lane profile
         res_unwaived = run_preflight(
@@ -742,6 +739,64 @@ class TestWorkflowsAndBuildScripts(unittest.TestCase):
             missing_gl = check_tensorfold_pin(root)
             self.assertEqual(missing_gl["status"], "fail")
             self.assertIn("missing gitlink", missing_gl["message"])
+
+    def test_preflight_detect_lane_test_zig_vs_kernel_and_traversal(self) -> None:
+        # Pure-CPU Zig unit tests under tests/ stay in code lane
+        self.assertEqual(
+            detect_lane([REPO_ROOT / "tests" / "lab" / "test_synthetic_hf_loader.zig"], REPO_ROOT),
+            "code",
+        )
+        # Shared Metal Zig sources, GPU/ObjC++ invariance tests, and traversal paths MUST route to kernel lane
+        self.assertEqual(
+            detect_lane([REPO_ROOT / "metal" / "common" / "wire.zig"], REPO_ROOT),
+            "kernel",
+        )
+        self.assertEqual(
+            detect_lane([REPO_ROOT / "tests" / "test_qwen4_prefill_gemm_invariance.mm"], REPO_ROOT),
+            "kernel",
+        )
+        self.assertEqual(
+            detect_lane([REPO_ROOT / "tests" / ".." / "metal" / "foo.zig"], REPO_ROOT),
+            "kernel",
+        )
+        self.assertEqual(
+            detect_lane([Path("tests/../metal/foo.zig")], REPO_ROOT),
+            "kernel",
+        )
+
+    def test_publish_public_roadmap_gate_and_version_decoupling(self) -> None:
+        import json
+
+        # Root VERSION and metal/common/version.zig must exist and stay excluded from kernel fingerprints
+        ver_file = REPO_ROOT / "VERSION"
+        self.assertTrue(ver_file.is_file(), "Missing root VERSION file")
+        ver = ver_file.read_text(encoding="utf-8").strip()
+        self.assertRegex(ver, r"^\d+\.\d+\.\d+$")
+
+        vz_file = REPO_ROOT / "metal" / "common" / "version.zig"
+        self.assertTrue(vz_file.is_file(), "Missing metal/common/version.zig")
+        self.assertIn(f'"{ver}"', vz_file.read_text(encoding="utf-8"))
+
+        ab_proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "affected_benchmarks.py"), "--fingerprints", "--json"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        fps = json.loads(ab_proc.stdout)
+        for qname, qinfo in fps.items():
+            files = qinfo.get("files") or {}
+            self.assertNotIn("VERSION", files, f"VERSION must not be in {qname} kernel fingerprint")
+            self.assertNotIn("metal/common/version.zig", files, f"metal/common/version.zig must not be in {qname} kernel fingerprint")
+
+        pub = REPO_ROOT / "scripts" / "publish_public.sh"
+        if pub.is_file():
+            ptxt = pub.read_text(encoding="utf-8")
+            self.assertIn('"ROADMAP.md"', ptxt)
+            self.assertIn('"docs/ROADMAP.md"', ptxt)
+            self.assertIn("ROADMAP_LINK_RX", ptxt)
+            self.assertIn("qwen4", ptxt)
 
 
 if __name__ == "__main__":

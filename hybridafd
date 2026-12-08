@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+FABRICTUNE_SRC = ROOT / "packages" / "fabrictune" / "src"
+if FABRICTUNE_SRC.is_dir() and str(FABRICTUNE_SRC) not in sys.path:
+    sys.path.insert(0, str(FABRICTUNE_SRC))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

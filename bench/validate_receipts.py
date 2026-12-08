@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Public CI verifier for HybridAFD benchmark receipts (`hybridafd.benchmark.v1`).
+"""Tier 0 fail-closed CI verifier for HybridAFD benchmark receipts & standalone baselines.
 
-Pure Python 3.9+ stdlib validator run by GitHub Actions on every PR and push.
-Validates:
-  1. `hybridafd.benchmark.v1` schema structure and required telemetry fields
+Pure Python 3.9+ stdlib validator run by GitHub Actions and `tools/preflight.py`.
+Validates both hybrid (`hybridafd.benchmark.v1`) and standalone (`hybridafd.standalone_baseline.v1`)
+receipts through one shared fail-closed pipeline:
+  1. Schema structure, provenance (`timestamp_utc`, `kernel_fingerprint`, floor/engine metadata)
   2. Zero-swap (`swap_mb == 0`), zero Metal reserve overflows, zero mid-pass growth
-  3. Non-waivable simulated hardware cap enforcement (`max(peak, used) <= cap_gib`, plus per-GPU caps)
-  4. Exact parity integrity (`parity.status == "exact"` with zero contradictory flags across C1/context/rewrite)
-  5. Empirical roofline bounds, concurrency scaling, warm-prefix cache, and waiver hygiene
-  6. Privacy & leak scrub (no RFC1918 LAN IPs, `.lan` hostnames, or local home paths)
+  3. Non-waivable simulated hardware cap enforcement + explicit SIM host real-BW upper bound
+  4. Explicit thinking mode (`thinking_mode`: 'on' | 'off' | 'budget:<N>' | bool)
+  5. Required `metrics.breakdown` and `step_anatomy` with arithmetic checks (never silent-skip)
+  6. Unified context accessor across `metrics.context{}` and `metrics.long_context[]`
+  7. `drafter_net` across legacy (`drafter_on_tok_s`/`drafter_off_tok_s`) and Qwen4/standalone
+     (`pooled_tok_s`/`undrafted_pooled_tok_s` + `opt_in_drafter`) fields
+  8. Exact parity integrity (`parity.status == "exact"`, recursive scan, SHA cross-check)
+  9. Strict numeric expiring waivers (numeric `max_gap_ratio <= 2.0`, expiry <= 30d, unexpired,
+     performance waivers strictly disallowed on anchor receipts)
+ 10. Privacy & leak scrub (no RFC1918 LAN IPs, `.lan` hostnames, or local home paths)
 
 Exit codes:
-  0 — All receipts passed (0 hard fails)
+  0 — All receipts passed (0 hard fails, 0 soft warnings)
   1 — One or more hard failures detected
+  2 — Zero hard failures, one or more soft warnings detected (blocks preflight on anchors)
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
+import os
 import math
 import re
 import sys
@@ -28,21 +38,80 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-from cli.schemas import BENCHMARK_SCHEMA  # noqa: E402
+from cli.schemas import BENCHMARK_SCHEMA, STANDALONE_BASELINE_SCHEMA  # noqa: E402
+from tools.affected_benchmarks import (  # noqa: E402
+    check_receipt_fingerprint_consistency,
+    verify_receipt_fingerprint,
+)
 
 NON_WAIVABLE_CHECKS = frozenset({
     "simulated_cap_gib",
+    "sim_host_bw_upper_bound",
+    "thinking_mode",
     "swap_mb",
     "reserve_overflows",
     "parity_integrity",
     "privacy_hygiene",
     "schema",
+    "provenance",
+    "breakdown",
+    "step_anatomy",
+    "context_policy",
+    "floor_provenance",
+    "tuning_binding",
+    "waiver_policy",
+    "waiver_evidence",
+    "anchor_registry_mismatch",
+    "anchor_registry_missing",
+    "kernel_fingerprint",
+    "numerics_fingerprint",
+    "kernel_fingerprint_perf_drift",
 })
+
+PERFORMANCE_WAIVER_CHECKS = frozenset({
+    "dram_efficiency_pct",
+    "live_dram_eff",
+    "parity_tax_pct",
+    "host_wire_slack",
+    "rpc_wire_ratio",
+    "wire_coalescing_ratio",
+    "worker_host_us",
+    "dvfs_droop_ratio",
+    "regression_pct",
+    "concurrency_scaling",
+    "prefill_roofline",
+    "prefill_wire",
+    "drafter_net",
+    "coord_unused_gib",
+    "per_gpu_vram",
+    "prefill_utilization",
+    "decode_utilization",
+    "external_ratio",
+    "gate5_roofline",
+})
+
+KNOWN_WAIVER_CHECKS = PERFORMANCE_WAIVER_CHECKS
 
 HARD_DVFS_DROOP_MAX = 1.35
 HARD_WIRE_COALESCE_MAX = 2.5
 HARD_LIVE_DRAM_EFF_MIN_PCT = 30.0
+SOFT_DRAM_EFF_MIN_PCT = 50.0
+HARD_TIER1_DECODE_UTIL_MIN_PCT = 40.0
+HARD_TIER1_PREFILL_UTIL_MIN_PCT = 15.0
+HARD_TIER4_EXTERNAL_RATIO_MIN = 0.50
 HARD_WARM_TTFT_MAX_FRAC = 0.50
+HARD_WARM_CACHE_MIN_FRAC = 0.50
+HARD_DRAFTER_SLOWDOWN_MAX = 0.95
+SOFT_DRAFTER_SLOWDOWN_MAX = 0.99
+
+WAIVER_MAX_GAP_RATIO = 2.0
+WAIVER_MAX_EXPIRY_DAYS = 30
+MAX_FUTURE_CLOCK_SKEW = timedelta(minutes=5)
+
+_DRAFTER_DISABLED_RX = re.compile(
+    r"^(?:none|off|disabled|no\s+drafter|undrafted|false|0)(?:\s*\([^)]*\))?\s*$",
+    re.IGNORECASE,
+)
 
 PRIVACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private_ip_192", re.compile(r"(?<!\d)192\.168\.\d+\.\d+(?!\d)")),
@@ -53,8 +122,11 @@ PRIVACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 PARITY_KEY_RX = re.compile(r"(?:^|_)exact(?:_|$)|_parity$|_matched$|_enforced$")
+PARITY_RATIO_ALLOWED_RX = re.compile(r"_on_vs_off_exact$")
 PARITY_ALLOW_FALSE = frozenset({"matches_tp2_k20_reference"})
 MATCHED_RX = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\b")
+THINKING_BUDGET_RX = re.compile(r"^budget:[1-9]\d*$")
+HEX_FINGERPRINT_RX = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -82,6 +154,254 @@ def _f(val: Any) -> float | None:
     return out
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 UTC date (`YYYY-MM-DD`) or timestamp (`...Z` / `+00:00`)."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return dt
+        except ValueError:
+            return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def extract_gate_name(message: str) -> str:
+    """Extract canonical gate identifier prefix from a hard_fail or soft_warn message."""
+    head = str(message or "").split(":", 1)[0].strip()
+    if "(" in head:
+        head = head.split("(", 1)[0].strip()
+    return head or "unknown"
+
+
+def extract_context_rows(metrics: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    """Unified context accessor reading BOTH `metrics.context{}` and `metrics.long_context[]`.
+
+    Returns `(rows, errors)`. Fails closed if neither contains valid context row objects,
+    or if either field is present with a malformed container/element type.
+    """
+    errors: list[str] = []
+    rows: list[dict[str, Any]] = []
+    if not isinstance(metrics, dict):
+        return rows, ["context_policy: metrics must be a JSON object"]
+
+    raw_ctx = metrics.get("context")
+    if raw_ctx is not None:
+        if not isinstance(raw_ctx, dict):
+            errors.append(f"context_policy: metrics.context must be an object (got {type(raw_ctx).__name__})")
+        else:
+            for ck, cv in raw_ctx.items():
+                if not isinstance(cv, dict):
+                    errors.append(f"context_policy: metrics.context.{ck} must be an object (got {type(cv).__name__})")
+                    continue
+                rows.append({
+                    "label": str(ck),
+                    "row": cv,
+                    "path": f"metrics.context.{ck}",
+                    "source": "context",
+                })
+
+    raw_lc = metrics.get("long_context")
+    if raw_lc is not None:
+        if not isinstance(raw_lc, list):
+            errors.append(f"context_policy: metrics.long_context must be a list (got {type(raw_lc).__name__})")
+        else:
+            for idx, row in enumerate(raw_lc):
+                if not isinstance(row, dict):
+                    errors.append(f"context_policy: metrics.long_context[{idx}] must be an object (got {type(row).__name__})")
+                    continue
+                lbl = str(row.get("label") or row.get("actual_tokens_label") or f"row_{idx}")
+                rows.append({
+                    "label": lbl,
+                    "row": row,
+                    "path": f"metrics.long_context[{idx}]",
+                    "source": "long_context",
+                })
+
+    if not rows and not errors:
+        errors.append("context_policy: missing required context rows in metrics.context / metrics.long_context")
+
+    return rows, errors
+
+
+def load_authoritative_anchor_registry(
+    repo_root: Path | None,
+    *,
+    include_lab: bool = True,
+) -> tuple[set[str] | None, str | None]:
+    """Load the operator-owned top-level `anchor_receipts` registry from `models/catalog.json`.
+
+    Returns `(anchor_paths_set, error_message)`. Fails closed whenever `repo_root` is provided
+    and `models/catalog.json` is missing, unreadable, or lacks a valid non-empty `anchor_receipts`
+    mapping. When `include_lab=True` (default), also unions optional `lab_anchor_receipts` so
+    `lab_only` pre-release anchors (e.g. `0.3.0` models kept in-tree during `0.2.0`) remain
+    under full Tier 0 anchor enforcement without weakening any public `anchor_receipts` guard.
+    """
+    if repo_root is None:
+        return None, None
+    cat_path = repo_root / "models" / "catalog.json"
+    if not cat_path.is_file():
+        return None, "models/catalog.json missing"
+    try:
+        cat = json.loads(cat_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, f"models/catalog.json unreadable ({exc})"
+    if not isinstance(cat, dict):
+        return None, "models/catalog.json root must be a JSON object"
+    raw = cat.get("anchor_receipts")
+    if raw is None:
+        return None, "models/catalog.json missing required anchor_receipts registry"
+
+    anchors: set[str] = set()
+    if isinstance(raw, dict):
+        if not raw:
+            return None, "models/catalog.json anchor_receipts registry is empty"
+        for fam, paths in raw.items():
+            if not isinstance(fam, str) or not fam.strip():
+                return None, "models/catalog.json anchor_receipts family key must be a non-empty string"
+            if not isinstance(paths, list) or not paths:
+                return None, f"models/catalog.json anchor_receipts.{fam} must be a non-empty list"
+            for p in paths:
+                if not isinstance(p, str) or not p.strip():
+                    return None, f"models/catalog.json anchor_receipts.{fam} contains non-string/empty path"
+                anchors.add(p.strip().replace("\\", "/").lstrip("./"))
+    elif isinstance(raw, list):
+        if not raw:
+            return None, "models/catalog.json anchor_receipts list is empty"
+        for p in raw:
+            if not isinstance(p, str) or not p.strip():
+                return None, "models/catalog.json anchor_receipts contains non-string/empty path"
+            anchors.add(p.strip().replace("\\", "/").lstrip("./"))
+    else:
+        return None, f"models/catalog.json anchor_receipts must be an object or list (got {type(raw).__name__})"
+
+    if not anchors:
+        return None, "models/catalog.json anchor_receipts resolved to zero anchors"
+
+    if include_lab and "lab_anchor_receipts" in cat and cat.get("lab_anchor_receipts") is not None:
+        raw_lab = cat.get("lab_anchor_receipts")
+        if not isinstance(raw_lab, dict):
+            return None, f"models/catalog.json lab_anchor_receipts must be an object (got {type(raw_lab).__name__})"
+        for fam, paths in raw_lab.items():
+            if not isinstance(fam, str) or not fam.strip():
+                return None, "models/catalog.json lab_anchor_receipts family key must be a non-empty string"
+            if not isinstance(paths, list) or not paths:
+                return None, f"models/catalog.json lab_anchor_receipts.{fam} must be a non-empty list"
+            for p in paths:
+                if not isinstance(p, str) or not p.strip():
+                    return None, f"models/catalog.json lab_anchor_receipts.{fam} contains non-string/empty path"
+                anchors.add(p.strip().replace("\\", "/").lstrip("./"))
+
+    return anchors, None
+
+
+def _relative_to_repo(rp: Path, root: Path) -> str | None:
+    """Return POSIX relative path of `rp` under `root`, handling case-insensitive macOS/Windows paths."""
+    try:
+        return rp.relative_to(root).as_posix()
+    except ValueError:
+        pass
+    if sys.platform in ("darwin", "win32"):
+        rp_parts = rp.parts
+        root_parts = root.parts
+        if len(rp_parts) >= len(root_parts) and all(
+            os.path.normcase(a).lower() == os.path.normcase(b).lower()
+            for a, b in zip(rp_parts[: len(root_parts)], root_parts)
+        ):
+            return Path(*rp_parts[len(root_parts) :]).as_posix() if len(rp_parts) > len(root_parts) else "."
+    return None
+
+
+def resolve_anchor_status(
+    data: Any,
+    *,
+    rel_path: str | None = None,
+    repo_root: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Resolve authoritative anchor status and detect self-attested disagreement.
+
+    Precedence (Operator Decision D7):
+      1. Authoritative top-level `models/catalog.json["anchor_receipts"]` registry ALWAYS wins
+         when validating an in-repo path (`rel_path` inside `repo_root`). A receipt's
+         `"anchor": false` can NEVER opt out a registered anchor.
+      2. If validating an in-repo path and `models/catalog.json` is missing, unreadable, or lacks
+         a valid non-empty `anchor_receipts` mapping, fail closed with `anchor_registry_missing`
+         (and treat as `anchor=True`) rather than falling back to receipt self-attestation.
+      3. If the receipt's self-attested boolean `"anchor"` disagrees with the authoritative
+         registry, return `(authoritative_bool, "anchor_registry_mismatch: ...")` so Tier 0
+         hard-fails without weakening anchor enforcement.
+      4. Fallback for genuinely out-of-repo or synthetic in-memory receipts without a repo catalog:
+         explicit boolean `"anchor"`, else fail-closed `True`.
+    """
+    if rel_path and repo_root is not None:
+        raw_rel = str(rel_path).replace("\\", "/")
+        is_abs = raw_rel.startswith("/") or bool(re.match(r"^[A-Za-z]:/", raw_rel))
+        norm_rel: str | None = None
+        if is_abs:
+            norm_rel = _relative_to_repo(Path(rel_path).resolve(), repo_root.resolve())
+        else:
+            norm_rel = raw_rel.lstrip("./")
+
+        if norm_rel is not None:
+            registry, reg_err = load_authoritative_anchor_registry(repo_root)
+            if reg_err is not None:
+                return True, f"anchor_registry_missing: authoritative anchor registry unavailable ({reg_err})"
+            if registry is not None:
+                auth_anchor = norm_rel in registry
+                if isinstance(data, dict) and isinstance(data.get("anchor"), bool):
+                    declared = bool(data["anchor"])
+                    if declared != auth_anchor:
+                        return (
+                            auth_anchor,
+                            f"anchor_registry_mismatch: receipt declares anchor={declared!r} but authoritative "
+                            f"models/catalog.json anchor_receipts classifies {norm_rel!r} as anchor={auth_anchor!r}",
+                        )
+                return auth_anchor, None
+
+    if isinstance(data, dict) and isinstance(data.get("anchor"), bool):
+        return bool(data["anchor"]), None
+    return True, None
+
+
+def resolve_is_anchor(
+    data: Any,
+    *,
+    rel_path: str | None = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Resolve whether a receipt or standalone baseline is an anchor (authoritative catalog wins)."""
+    is_anchor, _ = resolve_anchor_status(data, rel_path=rel_path, repo_root=repo_root)
+    return is_anchor
+
+
+def _is_simulated_receipt_data(data: dict[str, Any]) -> bool:
+    rig = data.get("rig")
+    if isinstance(rig, dict):
+        sim = rig.get("simulated")
+        if (isinstance(sim, bool) and sim) or (isinstance(sim, dict) and len(sim) > 0):
+            return True
+    topo = data.get("topology")
+    if isinstance(topo, dict):
+        for node in topo.get("nodes") or []:
+            if isinstance(node, dict):
+                nsim = node.get("simulated")
+                if (isinstance(nsim, bool) and nsim) or (isinstance(nsim, dict) and len(nsim) > 0):
+                    return True
+    return False
+
+
 def _scan_parity(obj: Any, path: str, hard_fails: list[str]) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -91,8 +411,13 @@ def _scan_parity(obj: Any, path: str, hard_fails: list[str]) -> None:
             elif ks in PARITY_ALLOW_FALSE:
                 continue
             elif PARITY_KEY_RX.search(ks):
-                if v is not True:
-                    hard_fails.append(f"parity_integrity: {p} must be True when status=='exact' (got {v!r})")
+                if v is True:
+                    continue
+                if PARITY_RATIO_ALLOWED_RX.search(ks) and isinstance(v, str):
+                    m = MATCHED_RX.match(v)
+                    if m and m.group(1) == m.group(2) and int(m.group(2)) > 0:
+                        continue
+                hard_fails.append(f"parity_integrity: {p} must be True when status=='exact' (got {v!r})")
             elif ks == "matched":
                 m = MATCHED_RX.match(str(v)) if isinstance(v, str) else None
                 if not m or m.group(1) != m.group(2) or int(m.group(2)) == 0:
@@ -102,29 +427,175 @@ def _scan_parity(obj: Any, path: str, hard_fails: list[str]) -> None:
             _scan_parity(v, f"{path}[{i}]", hard_fails)
 
 
-def _waived_checks(roofline: dict[str, Any]) -> tuple[set[str], list[str]]:
-    waived: set[str] = set()
+def _validate_waivers(
+    raw_waivers: Any,
+    *,
+    is_anchor: bool,
+    receipt_ts: datetime | None,
+    now_utc: datetime,
+) -> tuple[dict[str, float], list[str]]:
+    """Validate strict Tier 0 numeric expiring waivers.
+
+    Rules:
+      - Non-waivable checks are always rejected.
+      - Performance waivers are strictly disallowed on anchor receipts.
+      - Every waiver must declare a finite numeric `max_gap_ratio` (1.0 <= bound <= 2.0).
+      - Every waiver must carry an ISO-8601 `expires_utc` (or `expires`) at most 30 days
+        from `issued_utc` (or receipt `timestamp_utc`), and must not be expired vs `now_utc`.
+      - Optional `measured_gap_ratio` must be numeric, <= `max_gap_ratio`, and <= 2.0.
+
+    Returns `(waived_bounds_by_check, errors)`.
+    """
+    waived: dict[str, float] = {}
     errors: list[str] = []
-    raw = roofline.get("waivers") or []
-    if not isinstance(raw, list):
-        return waived, ["metrics.roofline.waivers must be a list"]
-    for idx, w in enumerate(raw):
+    if raw_waivers is None:
+        return waived, errors
+    if not isinstance(raw_waivers, list):
+        return waived, ["waiver_policy: waivers must be a list"]
+
+    seen_checks: set[str] = set()
+    for idx, w in enumerate(raw_waivers):
         if not isinstance(w, dict):
-            errors.append(f"waiver[{idx}] must be an object")
+            errors.append(f"waiver_policy: waiver[{idx}] must be an object")
             continue
         chk = str(w.get("check") or w.get("id") or "").strip()
         reason = str(w.get("reason") or w.get("evidence") or w.get("note") or "").strip()
         if not chk:
-            errors.append(f"waiver[{idx}] missing 'check' name")
+            errors.append(f"waiver_policy: waiver[{idx}] missing 'check' name")
             continue
         if chk in NON_WAIVABLE_CHECKS:
-            errors.append(f"waiver_evidence: cannot waive non-waivable check '{chk}'")
+            errors.append(f"waiver_policy: cannot waive non-waivable check '{chk}'")
             continue
+        if chk not in KNOWN_WAIVER_CHECKS:
+            errors.append(f"waiver_policy: unknown waiver check name '{chk}' is forbidden")
+            continue
+        if chk in seen_checks:
+            errors.append(f"waiver_policy: duplicate waiver for check '{chk}' is forbidden")
+            continue
+        seen_checks.add(chk)
         if len(reason) < 10:
-            errors.append(f"waiver_evidence: waiver for '{chk}' needs concrete measured evidence (>=10 chars)")
+            errors.append(f"waiver_policy: waiver for '{chk}' needs concrete measured evidence (>=10 chars)")
             continue
-        waived.add(chk)
+
+        # Rule: performance waivers disallowed on anchors
+        if is_anchor:
+            errors.append(f"waiver_policy: performance waiver for '{chk}' is disallowed on anchor receipts")
+            continue
+
+        # Rule: numeric bound required and <= 2.0x
+        raw_bound = None
+        for bkey in ("max_gap_ratio", "gap_ratio", "max_ratio", "bound"):
+            if bkey in w and w.get(bkey) is not None:
+                raw_bound = w.get(bkey)
+                break
+        if raw_bound is None:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' must specify a numeric bound (e.g. max_gap_ratio <= {WAIVER_MAX_GAP_RATIO:.1f})"
+            )
+            continue
+        bound = _f(raw_bound)
+        if bound is None:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' max_gap_ratio must be a finite number (got {raw_bound!r})"
+            )
+            continue
+        if bound < 1.0 or bound > WAIVER_MAX_GAP_RATIO + 1e-9:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' max_gap_ratio={bound:.3f} must be in [1.0, {WAIVER_MAX_GAP_RATIO:.1f}] (waivers never cover gaps > 2.0x)"
+            )
+            continue
+
+        # Optional measured_gap_ratio check on the waiver object itself
+        if "measured_gap_ratio" in w and w.get("measured_gap_ratio") is not None:
+            mg = _f(w.get("measured_gap_ratio"))
+            if mg is None or mg < 0.0:
+                errors.append(
+                    f"waiver_policy: waiver for '{chk}' has invalid measured_gap_ratio ({w.get('measured_gap_ratio')!r})"
+                )
+                continue
+            if mg > WAIVER_MAX_GAP_RATIO + 1e-9:
+                errors.append(
+                    f"waiver_policy: waiver for '{chk}' measured_gap_ratio={mg:.3f}x exceeds 2.0x hard ceiling"
+                )
+                continue
+            if mg > bound + 1e-9:
+                errors.append(
+                    f"waiver_policy: waiver for '{chk}' measured_gap_ratio={mg:.3f}x exceeds bound max_gap_ratio={bound:.3f}x"
+                )
+                continue
+
+        # Rule: expiry date required, issued_utc <= now (+5m skew), expires_utc <= issued+30d AND <= now+30d, unexpired
+        raw_exp = w.get("expires_utc") if w.get("expires_utc") is not None else w.get("expires")
+        exp_dt = _parse_iso_utc(raw_exp)
+        if exp_dt is None:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' must carry a valid ISO-8601 expires_utc/expires date (got {raw_exp!r})"
+            )
+            continue
+        raw_issued = w.get("issued_utc") if w.get("issued_utc") is not None else w.get("created_utc")
+        if raw_issued is not None:
+            issued_dt = _parse_iso_utc(raw_issued)
+            if issued_dt is None:
+                errors.append(
+                    f"waiver_policy: waiver for '{chk}' has invalid ISO-8601 issued_utc ({raw_issued!r})"
+                )
+                continue
+        else:
+            issued_dt = receipt_ts
+        if issued_dt is None:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' requires valid issued_utc (or receipt timestamp_utc) to bound 30-day expiry"
+            )
+            continue
+        if issued_dt > now_utc + MAX_FUTURE_CLOCK_SKEW:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' issued_utc ({issued_dt.isoformat()}) is in the future vs now ({now_utc.isoformat()})"
+            )
+            continue
+        if exp_dt < issued_dt:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' expires_utc ({exp_dt.date()}) precedes issued_utc ({issued_dt.date()})"
+            )
+            continue
+        span = exp_dt - issued_dt
+        if span > timedelta(days=WAIVER_MAX_EXPIRY_DAYS):
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' expiry window ({span.total_seconds() / 86400.0:.1f}d) exceeds {WAIVER_MAX_EXPIRY_DAYS}-day maximum"
+            )
+            continue
+        future_span = exp_dt - now_utc
+        if future_span > timedelta(days=WAIVER_MAX_EXPIRY_DAYS):
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' expires_utc ({exp_dt.isoformat()}) exceeds {WAIVER_MAX_EXPIRY_DAYS}-day maximum from now ({now_utc.isoformat()})"
+            )
+            continue
+        if exp_dt <= now_utc:
+            errors.append(
+                f"waiver_policy: waiver for '{chk}' is EXPIRED (expires_utc={exp_dt.isoformat()} <= now={now_utc.isoformat()})"
+            )
+            continue
+
+        waived[chk] = min(bound, WAIVER_MAX_GAP_RATIO)
+
     return waived, errors
+
+
+def _waiver_covers(waived: dict[str, float], check_names: tuple[str, ...], gap_ratio: float) -> bool:
+    """Return True iff a valid waiver exists for any name in `check_names` AND `1.0 <= gap_ratio <= bound <= 2.0`."""
+    bounds = [waived[c] for c in check_names if c in waived]
+    if not bounds:
+        return False
+    allowed_bound = min(min(bounds), WAIVER_MAX_GAP_RATIO)
+    if (
+        gap_ratio is None
+        or isinstance(gap_ratio, bool)
+        or not isinstance(gap_ratio, (int, float))
+        or not math.isfinite(gap_ratio)
+        or gap_ratio < 1.0
+        or gap_ratio > WAIVER_MAX_GAP_RATIO + 1e-9
+    ):
+        return False
+    return gap_ratio <= allowed_bound + 1e-9
 
 
 def _check_sim_cap(
@@ -200,19 +671,642 @@ def _check_sim_cap(
                     )
 
 
-def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str = "<receipt>") -> dict[str, Any]:
+def _check_sim_host_bw_upper_bound(data: dict[str, Any], hard_fails: list[str]) -> None:
+    """Require every SIM receipt to explicitly record host real memory bandwidth upper bound (GB/s)."""
+    if not _is_simulated_receipt_data(data):
+        return
+
+    rig = data.get("rig") if isinstance(data.get("rig"), dict) else {}
+    hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
+    topo = data.get("topology") if isinstance(data.get("topology"), dict) else {}
+    nodes = topo.get("nodes") if isinstance(topo.get("nodes"), list) else []
+
+    candidates: list[tuple[str, Any]] = []
+    if "sim_host_bw_upper_bound_gbps" in data:
+        candidates.append(("sim_host_bw_upper_bound_gbps", data.get("sim_host_bw_upper_bound_gbps")))
+    if "sim_host_bw_upper_bound_gbps" in hw:
+        candidates.append(("hardware.sim_host_bw_upper_bound_gbps", hw.get("sim_host_bw_upper_bound_gbps")))
+    rig_sim = rig.get("simulated")
+    if isinstance(rig_sim, dict) and "sim_host_bw_upper_bound_gbps" in rig_sim:
+        candidates.append(("rig.simulated.sim_host_bw_upper_bound_gbps", rig_sim.get("sim_host_bw_upper_bound_gbps")))
+    for idx, tn in enumerate(nodes):
+        if isinstance(tn, dict) and isinstance(tn.get("simulated"), dict):
+            nsim = tn["simulated"]
+            if "sim_host_bw_upper_bound_gbps" in nsim:
+                candidates.append(
+                    (f"topology.nodes[{idx}].simulated.sim_host_bw_upper_bound_gbps", nsim.get("sim_host_bw_upper_bound_gbps"))
+                )
+
+    if not candidates:
+        hard_fails.append(
+            "sim_host_bw_upper_bound: SIM receipt must explicitly record positive numeric sim_host_bw_upper_bound_gbps (host real memory bandwidth upper bound)"
+        )
+        return
+
+    valid_found = False
+    for path, raw_v in candidates:
+        fv = _f(raw_v)
+        if fv is None or fv <= 0.0:
+            hard_fails.append(
+                f"sim_host_bw_upper_bound: {path} must be a finite positive number (got {raw_v!r})"
+            )
+        else:
+            valid_found = True
+    if not valid_found:
+        hard_fails.append(
+            "sim_host_bw_upper_bound: SIM receipt lacks a valid positive numeric sim_host_bw_upper_bound_gbps"
+        )
+
+
+def _check_thinking_mode(data: dict[str, Any], hard_fails: list[str]) -> None:
+    """Require explicit `thinking_mode` (`'on'`, `'off'`, `'budget:<N>'`, or bool)."""
+    cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+    eng = data.get("engine") if isinstance(data.get("engine"), dict) else {}
+
+    found_path: str | None = None
+    found_val: Any = None
+    for path, container in (("config.thinking_mode", cfg), ("engine.thinking_mode", eng), ("thinking_mode", data)):
+        if "thinking_mode" in container and container.get("thinking_mode") is not None:
+            found_path = path
+            found_val = container.get("thinking_mode")
+            break
+
+    if found_path is None:
+        hard_fails.append(
+            "thinking_mode: receipt must explicitly record thinking_mode ('on', 'off', 'budget:<N>', or bool)"
+        )
+        return
+
+    if isinstance(found_val, bool):
+        return
+    if isinstance(found_val, str):
+        norm = found_val.strip().lower()
+        if norm in ("on", "off") or THINKING_BUDGET_RX.fullmatch(norm):
+            return
+    hard_fails.append(
+        f"thinking_mode: {found_path} must be 'on', 'off', 'budget:<positive_int>', or bool (got {found_val!r})"
+    )
+
+
+def _check_provenance(
+    data: dict[str, Any],
+    *,
+    mode: str,
+    now_utc: datetime,
+    hard_fails: list[str],
+) -> datetime | None:
+    """Fail-closed provenance check returning parsed receipt `timestamp_utc` if valid."""
+    prov = data.get("provenance") if isinstance(data.get("provenance"), dict) else {}
+    raw_ts = data.get("timestamp_utc") if data.get("timestamp_utc") is not None else prov.get("timestamp_utc")
+    ts_dt = _parse_iso_utc(raw_ts)
+    if ts_dt is None:
+        hard_fails.append(f"provenance: missing or invalid ISO-8601 timestamp_utc ({raw_ts!r})")
+    elif ts_dt > now_utc + MAX_FUTURE_CLOCK_SKEW:
+        hard_fails.append(
+            f"provenance: future timestamp_utc ({ts_dt.isoformat()}) exceeds now ({now_utc.isoformat()})"
+        )
+
+    raw_fp = data.get("kernel_fingerprint") if data.get("kernel_fingerprint") is not None else prov.get("kernel_fingerprint")
+    if not isinstance(raw_fp, str) or not HEX_FINGERPRINT_RX.fullmatch(raw_fp.strip()):
+        hard_fails.append(f"provenance: missing or invalid hex kernel_fingerprint ({raw_fp!r})")
+
+    cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+    split_present: dict[str, bool] = {}
+    for split_key in ("numerics_fingerprint", "performance_fingerprint"):
+        raw_split = (
+            data.get(split_key)
+            if data.get(split_key) is not None
+            else (prov.get(split_key) if prov.get(split_key) is not None else cfg.get(split_key))
+        )
+        split_present[split_key] = raw_split is not None
+        if raw_split is not None:
+            if not isinstance(raw_split, str) or not HEX_FINGERPRINT_RX.fullmatch(raw_split.strip()):
+                hard_fails.append(f"provenance: invalid hex {split_key} ({raw_split!r})")
+    if split_present["numerics_fingerprint"] != split_present["performance_fingerprint"]:
+        hard_fails.append(
+            "provenance: numerics_fingerprint and performance_fingerprint must be recorded together when split fingerprints are present"
+        )
+
+    if mode == "standalone":
+        eng = data.get("engine") if isinstance(data.get("engine"), dict) else {}
+        mdl = data.get("model") if isinstance(data.get("model"), dict) else {}
+        if not (isinstance(eng.get("runner"), str) and eng["runner"].strip()) and not (
+            isinstance(eng.get("version"), str) and eng["version"].strip()
+        ):
+            hard_fails.append("provenance: standalone baseline must record engine.runner or engine.version")
+        tuning_ref = eng.get("metal_tuning_table") or eng.get("tuning_table") or prov.get("tuning_table")
+        if not isinstance(tuning_ref, str) or not tuning_ref.strip():
+            hard_fails.append("provenance: standalone baseline must record engine.metal_tuning_table or engine.tuning_table")
+        if not isinstance(mdl.get("slug"), str) or not mdl["slug"].strip():
+            hard_fails.append("provenance: standalone baseline must record model.slug")
+        if not isinstance(mdl.get("hf_repo"), str) or not mdl["hf_repo"].strip():
+            hard_fails.append("provenance: standalone baseline must record model.hf_repo")
+        qf = mdl.get("quant_family") or data.get("quant_family")
+        if not isinstance(qf, str) or not qf.strip():
+            hard_fails.append("provenance: standalone baseline must record model.quant_family")
+    else:
+        mt = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+        rf = mt.get("roofline") if isinstance(mt.get("roofline"), dict) else {}
+        ef = rf.get("empirical_floors") if isinstance(rf.get("empirical_floors"), dict) else {}
+        if not ef:
+            hard_fails.append("provenance: missing required metrics.roofline.empirical_floors")
+        else:
+            bps = ef.get("batch_points")
+            if not isinstance(bps, list) or not bps:
+                hard_fails.append("provenance: metrics.roofline.empirical_floors.batch_points must be a non-empty list")
+            else:
+                for bidx, bp in enumerate(bps):
+                    if not isinstance(bp, dict) or not bp:
+                        hard_fails.append(
+                            f"provenance: metrics.roofline.empirical_floors.batch_points[{bidx}] must be a non-empty object"
+                        )
+                        continue
+                    raw_b = bp.get("batch")
+                    bf = _f(raw_b)
+                    if bf is None or bf < 1.0 or float(int(bf)) != bf:
+                        hard_fails.append(
+                            f"provenance: metrics.roofline.empirical_floors.batch_points[{bidx}].batch must be an integer >= 1 (got {raw_b!r})"
+                        )
+                    for tk in ("t_mem_copy_us", "t_relaxed_us", "t_exact_us"):
+                        tv = _f(bp.get(tk))
+                        if tv is None or tv <= 0.0:
+                            hard_fails.append(
+                                f"provenance: metrics.roofline.empirical_floors.batch_points[{bidx}].{tk} must be finite > 0 (got {bp.get(tk)!r})"
+                            )
+            missing_ef = []
+            if not (isinstance(ef.get("chip_slug"), str) and ef["chip_slug"].strip()):
+                missing_ef.append("chip_slug")
+            if not (
+                (isinstance(ef.get("model_id"), str) and ef["model_id"].strip())
+                or (isinstance(ef.get("shape"), str) and ef["shape"].strip())
+            ):
+                missing_ef.append("model_id/shape")
+            if not (isinstance(ef.get("quant_family"), str) and ef["quant_family"].strip()):
+                missing_ef.append("quant_family")
+            if not (isinstance(ef.get("source"), str) and ef["source"].strip()):
+                missing_ef.append("source")
+            if missing_ef:
+                hard_fails.append(
+                    f"provenance: metrics.roofline.empirical_floors missing required provenance field(s): {', '.join(missing_ef)}"
+                )
+    return ts_dt
+
+
+def _check_breakdown_and_step_anatomy(
+    mt: dict[str, Any],
+    *,
+    mode: str,
+    waived: dict[str, float],
+    hard_fails: list[str],
+    soft_warns: list[str],
+) -> None:
+    """Fail closed when `metrics.breakdown` or `step_anatomy` is missing or arithmetically impossible."""
+    bd = mt.get("breakdown")
+    if not isinstance(bd, dict) or not bd:
+        hard_fails.append("breakdown: missing required non-empty metrics.breakdown timing object")
+        sa = mt.get("step_anatomy") if isinstance(mt.get("step_anatomy"), dict) else None
+    else:
+        if mode == "standalone":
+            timing_keys = ("step_ms", "c1_step_ms", "avg_gpu_us", "avg_wall_us", "decode_step_ms", "prefill_ms")
+            valid_timings = 0
+            for k in timing_keys:
+                if k in bd and bd.get(k) is not None:
+                    fv = _f(bd.get(k))
+                    if fv is None or fv <= 0.0:
+                        hard_fails.append(
+                            f"breakdown: standalone metrics.breakdown.{k} must be finite > 0 (got {bd.get(k)!r})"
+                        )
+                    else:
+                        valid_timings += 1
+            valid_phases = False
+            if "phases" in bd and bd.get("phases") is not None:
+                phases = bd.get("phases")
+                if not isinstance(phases, dict) or not phases:
+                    hard_fails.append("breakdown: standalone metrics.breakdown.phases must be a non-empty object")
+                else:
+                    bad_phase = False
+                    for pk, pv in phases.items():
+                        pfv = _f(pv)
+                        if pfv is None or pfv <= 0.0:
+                            hard_fails.append(
+                                f"breakdown: standalone metrics.breakdown.phases.{pk} must be finite > 0 (got {pv!r})"
+                            )
+                            bad_phase = True
+                    valid_phases = not bad_phase
+            if valid_timings == 0 and not valid_phases:
+                hard_fails.append(
+                    "breakdown: standalone metrics.breakdown must contain finite > 0 numeric timing fields or phases"
+                )
+        else:
+            kind = bd.get("kind")
+            has_worker_rpc = kind == "worker_rpc" and isinstance(bd.get("workers"), list) and len(bd["workers"]) > 0
+            has_step_ms = kind == "step_ms" and ("gpu_us_per_rpc" in bd and bd.get("gpu_us_per_rpc") is not None)
+            has_flat_mac = (
+                "avg_mac_gpu_us" in bd and bd.get("avg_mac_gpu_us") is not None
+                and "avg_mac_wall_us" in bd and bd.get("avg_mac_wall_us") is not None
+            )
+            if not (has_worker_rpc or has_step_ms or has_flat_mac):
+                hard_fails.append(
+                    "breakdown: hybrid metrics.breakdown must provide worker_rpc workers[], step_ms, or avg_mac_gpu_us/avg_mac_wall_us timings"
+                )
+            elif has_worker_rpc:
+                for idx, w in enumerate(bd["workers"]):
+                    if not isinstance(w, dict) or not w:
+                        hard_fails.append(f"breakdown: metrics.breakdown.workers[{idx}] must be a non-empty object")
+                        continue
+                    nid = w.get("node_id") if w.get("node_id") is not None else w.get("id")
+                    if not isinstance(nid, str) or not nid.strip():
+                        hard_fails.append(
+                            f"breakdown: metrics.breakdown.workers[{idx}] missing non-empty node_id"
+                        )
+                    for fk in ("avg_gpu_us", "avg_wall_us", "avg_rtt_us"):
+                        fv = _f(w.get(fk))
+                        if fv is None or fv <= 0.0:
+                            hard_fails.append(
+                                f"breakdown: metrics.breakdown.workers[{idx}].{fk} must be finite > 0 (got {w.get(fk)!r})"
+                            )
+            elif has_step_ms:
+                gp = _f(bd.get("gpu_us_per_rpc"))
+                if gp is None or gp <= 0.0:
+                    hard_fails.append(
+                        f"breakdown: metrics.breakdown.gpu_us_per_rpc must be finite > 0 (got {bd.get('gpu_us_per_rpc')!r})"
+                    )
+            elif has_flat_mac:
+                for fk in ("avg_mac_gpu_us", "avg_mac_wall_us"):
+                    fv = _f(bd.get(fk))
+                    if fv is None or fv <= 0.0:
+                        hard_fails.append(
+                            f"breakdown: metrics.breakdown.{fk} must be finite > 0 (got {bd.get(fk)!r})"
+                        )
+        sa = bd.get("step_anatomy") if isinstance(bd.get("step_anatomy"), dict) else (
+            mt.get("step_anatomy") if isinstance(mt.get("step_anatomy"), dict) else None
+        )
+
+    if not isinstance(sa, dict) or not sa:
+        hard_fails.append("step_anatomy: missing required metrics.breakdown.step_anatomy")
+        return
+
+    c1_step_ms = _f(sa.get("c1_step_ms"))
+    if c1_step_ms is None:
+        c1_step_ms = _f(sa.get("step_ms"))
+    if c1_step_ms is None or c1_step_ms <= 0.0:
+        hard_fails.append(f"step_anatomy: step_anatomy.c1_step_ms (or step_ms) must be finite > 0 (got {sa.get('c1_step_ms', sa.get('step_ms'))!r})")
+
+    # Validate every *_ms field in step_anatomy is finite >= 0
+    for sk, sv in sa.items():
+        if str(sk).endswith("_ms") or "_ms_" in str(sk):
+            fv = _f(sv)
+            if fv is None or fv < 0.0:
+                hard_fails.append(f"step_anatomy: step_anatomy.{sk} must be finite >= 0 (got {sv!r})")
+
+    loc_ms = next(
+        (_f(v) for k, v in sa.items() if (k.endswith("_local_ms") or k in ("cuda_ms", "coord_local_ms", "local_ms")) and _f(v) is not None),
+        None,
+    )
+    rpc_ms = next(
+        (_f(v) for k, v in sa.items() if ("rpc_ms" in k or k in ("mac_ms", "worker_ms", "remote_ms")) and _f(v) is not None),
+        None,
+    )
+    gpu_ms = next(
+        (_f(v) for k, v in sa.items() if ("gpu_ms" in k or k in ("worker_gpu_ms",)) and _f(v) is not None),
+        None,
+    )
+
+    if mode == "hybrid":
+        if loc_ms is None:
+            hard_fails.append("step_anatomy: hybrid step_anatomy missing required local timing (*_local_ms / cuda_ms)")
+        if rpc_ms is None:
+            hard_fails.append("step_anatomy: hybrid step_anatomy missing required remote RPC timing (*rpc_ms / worker_ms)")
+        if gpu_ms is None:
+            hard_fails.append("step_anatomy: hybrid step_anatomy missing required worker GPU timing (*gpu_ms)")
+        if (
+            c1_step_ms is not None
+            and c1_step_ms > 0.0
+            and loc_ms is not None
+            and rpc_ms is not None
+            and (loc_ms + rpc_ms) <= 0.0
+        ):
+            hard_fails.append(
+                f"step_anatomy: hybrid step_anatomy local({loc_ms:.2f}) + rpc({rpc_ms:.2f}) <= 0.0 ms while c1_step_ms={c1_step_ms:.2f} ms (impossible zero sum)"
+            )
+    else:
+        comp_vals = [
+            float(fv)
+            for k, v in sa.items()
+            if (str(k) not in ("c1_step_ms", "step_ms"))
+            and (str(k).endswith("_ms") or "_ms_" in str(k))
+            for fv in (_f(v),)
+            if fv is not None and fv >= 0.0
+        ]
+        if not comp_vals:
+            hard_fails.append("step_anatomy: standalone step_anatomy missing required component timing (*_ms)")
+        elif c1_step_ms is not None and c1_step_ms > 0.0:
+            standalone_sum = sum(comp_vals)
+            if standalone_sum <= 0.0:
+                hard_fails.append(
+                    f"step_anatomy: standalone step_anatomy component timings sum to 0.0 ms while step_ms={c1_step_ms:.2f} ms (impossible zero sum)"
+                )
+            elif abs(standalone_sum - c1_step_ms) / c1_step_ms > 0.20:
+                soft_warns.append(
+                    f"step_anatomy: standalone component sum ({standalone_sum:.2f} ms) diverges >20% from step_ms={c1_step_ms:.2f} ms"
+                )
+
+    if loc_ms is not None and loc_ms < 0.0:
+        hard_fails.append(f"step_anatomy: local_ms={loc_ms:.2f} < 0 (impossible arithmetic)")
+    if gpu_ms is not None and rpc_ms is not None and rpc_ms >= 0.0 and gpu_ms > rpc_ms * 1.05:
+        hard_fails.append(f"step_anatomy: gpu_ms={gpu_ms:.2f} > rpc_ms={rpc_ms:.2f} * 1.05")
+    if c1_step_ms is not None and c1_step_ms > 0.0 and loc_ms is not None and rpc_ms is not None:
+        comp_sum = loc_ms + rpc_ms
+        if comp_sum > 0.0 and abs(comp_sum - c1_step_ms) / c1_step_ms > 0.20:
+            soft_warns.append(
+                f"step_anatomy: local({loc_ms:.2f}) + rpc({rpc_ms:.2f}) = {comp_sum:.2f} ms diverges >20% from c1_step_ms={c1_step_ms:.2f} ms"
+            )
+
+
+def _spec_str_enabled(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    s = raw.strip()
+    if not s:
+        return False
+    if _DRAFTER_DISABLED_RX.match(s):
+        return False
+    return True
+
+
+def _drafter_field_declared(raw: Any) -> bool:
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return True
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    if isinstance(raw, dict):
+        return bool(raw)
+    return False
+
+
+def _drafter_field_enabled(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return _spec_str_enabled(raw)
+    if isinstance(raw, dict):
+        if "enabled" in raw and isinstance(raw.get("enabled"), bool):
+            return bool(raw["enabled"])
+        if "name" in raw and isinstance(raw.get("name"), str):
+            return _spec_str_enabled(raw["name"])
+        return bool(raw)
+    return False
+
+
+def inspect_drafter_config(data: dict[str, Any]) -> dict[str, Any]:
+    """Inspect drafter declarations and extract ON/OFF comparisons across all receipt schemas.
+
+    Recognizes:
+      - Legacy hybrid: `c1.drafter_on_tok_s` / `c1.drafter_off_tok_s`, `metrics.drafter.{on_tok_s,off_tok_s}`,
+        `parity.undrafted_tok_s`
+      - Qwen4 & standalone baselines: `c1.pooled_tok_s` vs `c1.undrafted_pooled_tok_s` (bundled MTP/Copy-Drafter),
+        plus `metrics.opt_in_drafter.c1.pooled_tok_s` vs `undrafted_pooled_tok_s` AND vs bundled `c1.pooled_tok_s`.
+    """
+    mt = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+    cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+    eng = data.get("engine") if isinstance(data.get("engine"), dict) else {}
+    c1 = mt.get("c1") if isinstance(mt.get("c1"), dict) else {}
+    par = mt.get("parity") if isinstance(mt.get("parity"), dict) else {}
+    raw_mt_drafter = mt.get("drafter")
+    drafter_obj = raw_mt_drafter if isinstance(raw_mt_drafter, dict) else {}
+    raw_opt_in = mt.get("opt_in_drafter")
+    opt_in_schema_error: str | None = None
+    if raw_opt_in is not None and not isinstance(raw_opt_in, dict):
+        opt_in_schema_error = (
+            f"schema: metrics.opt_in_drafter must be a JSON object when present (got {type(raw_opt_in).__name__})"
+        )
+    opt_in = raw_opt_in if isinstance(raw_opt_in, dict) else {}
+
+    decl_sources = (
+        cfg.get("copy_drafter"),
+        cfg.get("speculative_decoding"),
+        cfg.get("drafter"),
+        eng.get("speculative_decoding"),
+        eng.get("drafter"),
+        raw_mt_drafter,
+        data.get("drafter"),
+    )
+    has_explicit_decl = any(_drafter_field_declared(v) for v in decl_sources)
+
+    bundled_claimed = bool(
+        any(_drafter_field_enabled(v) for v in decl_sources)
+        or ("drafter_on_tok_s" in c1)
+        or ("drafter_off_tok_s" in c1)
+        or ("undrafted_pooled_tok_s" in c1)
+        or ("mtp_on_vs_off_exact" in par)
+        or ("copy_drafter_on_vs_off_exact" in par)
+        or (par.get("exact_vs_undrafted") is True)
+        or (c1.get("exact_vs_undrafted") is True)
+    )
+    opt_in_claimed = (raw_opt_in is not None) or ("dflash2_on_vs_off_exact" in par)
+    drafter_claimed = bundled_claimed or opt_in_claimed
+    drafter_declared = has_explicit_decl or drafter_claimed
+
+    pairs: list[dict[str, Any]] = []
+
+    # 1a. Legacy explicit c1.drafter_on_tok_s / c1.drafter_off_tok_s (or parity.undrafted_tok_s)
+    c1_d_on = _f(c1.get("drafter_on_tok_s"))
+    c1_d_off = _f(c1.get("drafter_off_tok_s"))
+    if c1_d_off is None:
+        c1_d_off = _f(par.get("undrafted_tok_s"))
+    if c1_d_on is not None and c1_d_off is not None:
+        pairs.append({"label": "bundled_drafter", "kind": "on_vs_off", "on_tok_s": c1_d_on, "off_tok_s": c1_d_off})
+
+    # 1b. Explicit metrics.drafter.{on_tok_s, off_tok_s} (checked independently; NEVER suppresses other pairs)
+    mt_d_on = _f(drafter_obj.get("on_tok_s"))
+    mt_d_off = _f(drafter_obj.get("off_tok_s"))
+    if mt_d_off is None and mt_d_on is not None:
+        mt_d_off = _f(par.get("undrafted_tok_s"))
+    if mt_d_on is not None and mt_d_off is not None:
+        pairs.append({
+            "label": "bundled_drafter:metrics.drafter",
+            "kind": "on_vs_off",
+            "on_tok_s": mt_d_on,
+            "off_tok_s": mt_d_off,
+        })
+
+    # 2. Qwen4 & standalone baseline fields: c1.pooled_tok_s (ON) vs c1.undrafted_pooled_tok_s (OFF)
+    #    ALWAYS checked when present — NEVER suppressed by metrics.drafter or legacy drafter_on/off!
+    q_on = _f(c1.get("pooled_tok_s"))
+    q_off = _f(c1.get("undrafted_pooled_tok_s"))
+    if q_on is not None and q_off is not None:
+        pairs.append({
+            "label": "bundled_drafter:pooled" if pairs else "bundled_drafter",
+            "kind": "on_vs_off",
+            "on_tok_s": q_on,
+            "off_tok_s": q_off,
+        })
+
+    leg_on = c1_d_on if c1_d_on is not None else mt_d_on
+    leg_off = c1_d_off if c1_d_off is not None else mt_d_off
+
+    # 3. Opt-in drafter (e.g. Qwen4 DFlash2)
+    if opt_in:
+        opt_name = str(opt_in.get("id") or opt_in.get("name") or "opt_in_drafter")
+        opt_c1 = opt_in.get("c1") if isinstance(opt_in.get("c1"), dict) else {}
+        opt_on = _f(opt_c1.get("pooled_tok_s"))
+        if opt_on is None:
+            opt_on = _f(opt_c1.get("drafter_on_tok_s"))
+        opt_off = _f(opt_c1.get("undrafted_pooled_tok_s"))
+        if opt_off is None:
+            opt_off = _f(c1.get("undrafted_pooled_tok_s"))
+        if opt_off is None:
+            opt_off = leg_off
+        if opt_on is not None and opt_off is not None:
+            pairs.append({"label": f"opt_in:{opt_name}", "kind": "on_vs_off", "on_tok_s": opt_on, "off_tok_s": opt_off})
+        bundled_on = leg_on if leg_on is not None else _f(c1.get("pooled_tok_s"))
+        if opt_on is not None and bundled_on is not None:
+            pairs.append({
+                "label": f"opt_in:{opt_name}_vs_bundled",
+                "kind": "opt_in_vs_bundled",
+                "on_tok_s": opt_on,
+                "off_tok_s": bundled_on,
+            })
+
+    return {
+        "pairs": pairs,
+        "drafter_claimed": drafter_claimed,
+        "drafter_declared": drafter_declared,
+        "bundled_claimed": bundled_claimed,
+        "opt_in_claimed": opt_in_claimed,
+        "opt_in_schema_error": opt_in_schema_error,
+    }
+
+
+def extract_drafter_comparisons(data: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Compatibility wrapper returning `(pairs, drafter_claimed)`."""
+    info = inspect_drafter_config(data)
+    return info["pairs"], bool(info["drafter_claimed"])
+
+
+def _check_drafter_net(
+    data: dict[str, Any],
+    *,
+    waived: dict[str, float],
+    hard_fails: list[str],
+    soft_warns: list[str],
+) -> None:
+    info = inspect_drafter_config(data)
+    pairs = info["pairs"]
+    drafter_claimed = info["drafter_claimed"]
+    drafter_declared = info["drafter_declared"]
+    bundled_claimed = info["bundled_claimed"]
+    if info.get("opt_in_schema_error"):
+        hard_fails.append(str(info["opt_in_schema_error"]))
+
+    if not drafter_declared:
+        hard_fails.append(
+            "drafter_net: receipt must explicitly declare drafter status (e.g. config.speculative_decoding='none'|'off', config.copy_drafter=false, engine.speculative_decoding, or metrics.drafter)"
+        )
+        return
+
+    on_vs_off_pairs = [p for p in pairs if p["kind"] == "on_vs_off"]
+    if drafter_claimed and not on_vs_off_pairs:
+        hard_fails.append(
+            "drafter_net: drafter is enabled/claimed but missing ON/OFF throughput pair (drafter_on_tok_s/drafter_off_tok_s or pooled_tok_s/undrafted_pooled_tok_s)"
+        )
+        return
+    if bundled_claimed and not any(
+        p["label"].startswith("bundled_drafter") and p["kind"] == "on_vs_off" for p in pairs
+    ):
+        hard_fails.append(
+            "drafter_net: bundled drafter is enabled/claimed but missing bundled ON/OFF throughput pair (drafter_on_tok_s/drafter_off_tok_s or pooled_tok_s/undrafted_pooled_tok_s)"
+        )
+    mt = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+    if isinstance(mt.get("opt_in_drafter"), dict):
+        if not mt["opt_in_drafter"]:
+            hard_fails.append("drafter_net: metrics.opt_in_drafter must not be empty when present")
+        else:
+            has_opt_on_off = any(p["kind"] == "on_vs_off" and p["label"].startswith("opt_in:") for p in pairs)
+            if not has_opt_on_off:
+                hard_fails.append(
+                    "drafter_net: metrics.opt_in_drafter is present but missing opt_in_drafter.c1.pooled_tok_s / undrafted_pooled_tok_s"
+                )
+
+    for p in pairs:
+        on_v = float(p["on_tok_s"])
+        off_v = float(p["off_tok_s"])
+        lbl = str(p["label"])
+        if on_v <= 0.0 or off_v <= 0.0:
+            hard_fails.append(f"drafter_net: {lbl} has non-positive throughput (on={on_v}, off={off_v})")
+            continue
+        ratio = on_v / off_v
+        gap_ratio = off_v / on_v
+        if p["kind"] == "opt_in_vs_bundled":
+            if on_v < off_v:
+                if not _waiver_covers(waived, ("drafter_net",), gap_ratio=gap_ratio):
+                    hard_fails.append(
+                        f"drafter_net: {lbl} opt-in ({on_v:.2f} tok/s) is slower than bundled ({off_v:.2f} tok/s, {(ratio - 1.0) * 100.0:+.1f}%)"
+                    )
+        else:
+            if ratio < HARD_DRAFTER_SLOWDOWN_MAX:
+                if not _waiver_covers(waived, ("drafter_net",), gap_ratio=gap_ratio):
+                    hard_fails.append(
+                        f"drafter_net: {lbl} ON {on_v:.2f} vs OFF {off_v:.2f} tok/s ({(ratio - 1.0) * 100.0:+.1f}%, gap={gap_ratio:.2f}x)"
+                    )
+            elif ratio < SOFT_DRAFTER_SLOWDOWN_MAX:
+                if not _waiver_covers(waived, ("drafter_net",), gap_ratio=gap_ratio):
+                    soft_warns.append(
+                        f"drafter_net: {lbl} ON {on_v:.2f} vs OFF {off_v:.2f} tok/s ({(ratio - 1.0) * 100.0:+.1f}%)"
+                    )
+
+
+def validate_receipt_data(
+    data: Any,
+    *,
+    raw_text: str | None = None,
+    name: str = "<receipt>",
+    mode: str = "auto",
+    now_utc: datetime | None = None,
+    is_anchor: bool | None = None,
+    rel_path: str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
     hard_fails: list[str] = []
     soft_warns: list[str] = []
+    now = now_utc or datetime.now(timezone.utc)
 
     if not isinstance(data, dict):
         return {
             "name": name,
             "id": None,
+            "mode": mode,
+            "anchor": True if is_anchor is None else bool(is_anchor),
             "ok": False,
+            "exit_code": 1,
             "hard_fails": [f"schema: receipt root must be a JSON object (got {type(data).__name__})"],
             "soft_warns": [],
             "waivers": [],
+            "failing_gates": ["schema"],
+            "warning_gates": [],
         }
+
+    # Resolve hybrid vs standalone mode
+    rig_raw = data.get("rig") if isinstance(data.get("rig"), dict) else {}
+    if mode == "auto":
+        if data.get("schema") == STANDALONE_BASELINE_SCHEMA or str(rig_raw.get("mode") or "").lower().startswith("standalone"):
+            resolved_mode = "standalone"
+        else:
+            resolved_mode = "hybrid"
+    elif mode in ("hybrid", "standalone"):
+        resolved_mode = mode
+    else:
+        raise ValueError(f"Unsupported validation mode {mode!r}; expected 'auto', 'hybrid', or 'standalone'")
+
+    if is_anchor is not None:
+        anchor_flag = bool(is_anchor)
+        anchor_err = None
+    else:
+        anchor_flag, anchor_err = resolve_anchor_status(data, rel_path=rel_path, repo_root=repo_root)
+    if anchor_err:
+        hard_fails.append(anchor_err)
 
     # 1. Privacy scrub on BOTH raw text and decoded JSON representation (catches \u-escaped literals)
     blobs = [json.dumps(data, ensure_ascii=False)]
@@ -229,19 +1323,32 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
                     hard_fails.append(f"privacy_hygiene ({label}): forbidden literal {m.group(0)!r}")
 
     # 2. Core schema checks
-    if data.get("schema") != BENCHMARK_SCHEMA:
-        hard_fails.append(f"schema: expected {BENCHMARK_SCHEMA!r}, got {data.get('schema')!r}")
-    for key in ("id", "rig", "topology", "config", "metrics"):
+    expected_schema = STANDALONE_BASELINE_SCHEMA if resolved_mode == "standalone" else BENCHMARK_SCHEMA
+    if data.get("schema") != expected_schema:
+        hard_fails.append(f"schema: expected {expected_schema!r}, got {data.get('schema')!r}")
+    req_top = ("id", "rig", "model", "engine", "metrics") if resolved_mode == "standalone" else ("id", "rig", "topology", "config", "metrics")
+    for key in req_top:
         if not isinstance(data.get(key), (dict, str)) or not data.get(key):
             hard_fails.append(f"schema: missing required top-level field '{key}'")
+    if "anchor" in data and not isinstance(data.get("anchor"), bool):
+        hard_fails.append(f"schema: 'anchor' must be bool (got {type(data.get('anchor')).__name__})")
+    for fp_err in check_receipt_fingerprint_consistency(data):
+        hard_fails.append(f"kernel_fingerprint: {fp_err}")
 
     rig = data.get("rig") if isinstance(data.get("rig"), dict) else {}
     topo = data.get("topology") if isinstance(data.get("topology"), dict) else {}
     cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+    eng = data.get("engine") if isinstance(data.get("engine"), dict) else {}
     mt = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+
     nodes = topo.get("nodes") if isinstance(topo.get("nodes"), list) else []
-    if not nodes:
-        hard_fails.append("schema: topology.nodes must be a non-empty list")
+    if resolved_mode == "hybrid":
+        if not nodes:
+            hard_fails.append("schema: topology.nodes must be a non-empty list")
+    else:
+        rig_nodes = rig.get("nodes") if isinstance(rig.get("nodes"), list) else []
+        if not rig_nodes:
+            hard_fails.append("schema: standalone baseline rig.nodes must be a non-empty list")
 
     c1 = mt.get("c1") if isinstance(mt.get("c1"), dict) else {}
     c1_tps = _f(c1.get("pooled_tok_s"))
@@ -250,32 +1357,144 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
     if c1_tps is None or c1_tps <= 0.0:
         hard_fails.append("schema: metrics.c1.pooled_tok_s must be a finite positive number")
 
-    # 3. Zero swap & zero Metal reserve overflows (non-waivable, rejects NaN/Inf/negative)
+    # 2b. Fail-closed provenance, thinking mode, and SIM host real-BW upper bound
+    receipt_ts = _check_provenance(data, mode=resolved_mode, now_utc=now, hard_fails=hard_fails)
+    _check_thinking_mode(data, hard_fails)
+    _check_sim_host_bw_upper_bound(data, hard_fails)
+
+    # 3. Zero swap growth & zero Metal reserve overflows (non-waivable, rejects NaN/Inf/negative)
     mem = mt.get("memory") if isinstance(mt.get("memory"), dict) else {}
     mem_nodes = mem.get("nodes") if isinstance(mem.get("nodes"), list) else []
-    if not mem_nodes:
-        hard_fails.append("schema: metrics.memory.nodes must be a non-empty list")
-
-    if "swap_mb" not in mem or mem.get("swap_mb") is None:
-        hard_fails.append("swap_mb: metrics.memory.swap_mb is required")
+    if resolved_mode == "hybrid":
+        if not mem_nodes:
+            hard_fails.append("schema: metrics.memory.nodes must be a non-empty list")
+        if "swap_mb" not in mem or mem.get("swap_mb") is None:
+            hard_fails.append("swap_mb: metrics.memory.swap_mb is required")
+        else:
+            swap_val = _f(mem.get("swap_mb"))
+            if swap_val is None or swap_val < 0.0 or swap_val > 0.0:
+                hard_fails.append(f"swap_mb: metrics.memory.swap_mb must be finite 0.0 (got {mem.get('swap_mb')!r})")
     else:
-        swap_val = _f(mem.get("swap_mb"))
-        if swap_val is None or swap_val < 0.0 or swap_val > 0.0:
-            hard_fails.append(f"swap_mb: metrics.memory.swap_mb must be finite 0.0 (got {mem.get('swap_mb')!r})")
+        # Standalone mode: require explicit swap_mb or mac_swap_used_mb == 0.0 and valid memory telemetry
+        if "swap_mb" in mem and mem.get("swap_mb") is not None:
+            swap_val = _f(mem.get("swap_mb"))
+            if swap_val is None or swap_val != 0.0:
+                hard_fails.append(f"swap_mb: metrics.memory.swap_mb must be finite 0.0 (got {mem.get('swap_mb')!r})")
+        elif "mac_swap_used_mb" in mem and mem.get("mac_swap_used_mb") is not None:
+            swap_val = _f(mem.get("mac_swap_used_mb"))
+            if swap_val is None or swap_val != 0.0:
+                hard_fails.append(f"swap_mb: metrics.memory.mac_swap_used_mb must be finite 0.0 (got {mem.get('mac_swap_used_mb')!r})")
+        else:
+            hard_fails.append("swap_mb: standalone baseline must record metrics.memory.swap_mb or mac_swap_used_mb == 0.0")
+
+        # Validate standalone flat peak vs cap_gib when nodes[] is absent
+        if not mem_nodes:
+            flat_peak = next(
+                (_f(mem.get(k)) for k in ("mac_wired_peak_gib", "mac_total_approx_gib", "mac_phys_footprint_peak_gb") if mem.get(k) is not None),
+                None,
+            )
+            flat_cap = _f(mem.get("cap_gib"))
+            if flat_peak is None or flat_peak <= 0.0:
+                hard_fails.append("schema: standalone baseline metrics.memory must record peak memory or memory.nodes[]")
+            elif flat_cap is not None and flat_cap > 0.0 and flat_peak > flat_cap + 1e-6:
+                hard_fails.append(f"memory_cap_gib: standalone peak={flat_peak:.2f} GiB > cap_gib={flat_cap:.2f} GiB")
+
+    sys_swap_val: float | None = None
+    if "system_swap_used_mb" in mem and mem.get("system_swap_used_mb") is not None:
+        sys_swap_val = _f(mem.get("system_swap_used_mb"))
+        if sys_swap_val is None or sys_swap_val < 0.0:
+            hard_fails.append(
+                f"swap_mb: metrics.memory.system_swap_used_mb must be finite >= 0.0 (got {mem.get('system_swap_used_mb')!r})"
+            )
+
+    swap_delta_val: float | None = None
+    if "swap_delta_mb" in mem and mem.get("swap_delta_mb") is not None:
+        swap_delta_val = _f(mem.get("swap_delta_mb"))
+        if swap_delta_val is None or swap_delta_val < 0.0 or swap_delta_val > 0.0:
+            hard_fails.append(
+                f"swap_mb: metrics.memory.swap_delta_mb must be finite 0.0 (got {mem.get('swap_delta_mb')!r})"
+            )
 
     for skey, raw_sv in mem.items():
-        if skey == "swap_mb" or "swap" not in str(skey).lower() or raw_sv is None:
+        if skey in ("swap_mb", "swap_delta_mb", "system_swap_used_mb") or "swap" not in str(skey).lower() or raw_sv is None:
+            continue
+        if resolved_mode == "standalone" and skey == "mac_swap_used_mb":
             continue
         sv = _f(raw_sv)
         if sv is None or sv < 0.0 or sv > 0.0:
             hard_fails.append(f"swap_mb: metrics.memory.{skey} must be finite 0.0 (got {raw_sv!r})")
 
+    # Cross-check afd_stats*.worker_info.swap_used_mb against metrics.memory
+    wi_swaps: list[tuple[str, float]] = []
+    for mk, mv in mt.items():
+        if not (str(mk) == "afd_stats" or str(mk).startswith("afd_stats_")):
+            continue
+        if not isinstance(mv, dict):
+            continue
+        wi = mv.get("worker_info")
+        if not isinstance(wi, dict) or "swap_used_mb" not in wi or wi.get("swap_used_mb") is None:
+            continue
+        wsv = _f(wi.get("swap_used_mb"))
+        if wsv is None or wsv < 0.0:
+            hard_fails.append(f"swap_mb: metrics.{mk}.worker_info.swap_used_mb must be finite >= 0.0 (got {wi.get('swap_used_mb')!r})")
+        else:
+            wi_swaps.append((str(mk), wsv))
+
+    if wi_swaps:
+        wi_vals = [v for _, v in wi_swaps]
+        wi_min, wi_max = min(wi_vals), max(wi_vals)
+        if wi_max - wi_min > 0.1:
+            hard_fails.append(
+                f"swap_mb: worker_info.swap_used_mb grew during benchmark ({wi_min:.2f} -> {wi_max:.2f} MB across {[k for k, _ in wi_swaps]})"
+            )
+        if wi_max > 0.0:
+            if swap_delta_val is None or swap_delta_val != 0.0:
+                hard_fails.append(
+                    f"swap_mb: non-zero worker_info.swap_used_mb ({wi_max:.2f} MB) requires explicit metrics.memory.swap_delta_mb == 0.0"
+                )
+            if sys_swap_val is None:
+                hard_fails.append(
+                    f"swap_mb: non-zero worker_info.swap_used_mb ({wi_max:.2f} MB) requires truthful metrics.memory.system_swap_used_mb matching worker_info"
+                )
+            elif abs(sys_swap_val - wi_max) > 0.1:
+                hard_fails.append(
+                    f"swap_mb: metrics.memory.system_swap_used_mb ({sys_swap_val:.2f} MB) != worker_info.swap_used_mb ({wi_max:.2f} MB)"
+                )
+    elif sys_swap_val is not None and sys_swap_val > 0.0:
+        if swap_delta_val is None or swap_delta_val != 0.0:
+            hard_fails.append(
+                f"swap_mb: non-zero system_swap_used_mb ({sys_swap_val:.2f} MB) requires explicit metrics.memory.swap_delta_mb == 0.0"
+            )
+
+    topo_by_id = {
+        str(tn.get("id") or ""): tn for tn in nodes if isinstance(tn, dict) and tn.get("id")
+    }
+    topo_by_kind: dict[str, list[dict[str, Any]]] = {}
+    for tn in nodes:
+        if isinstance(tn, dict):
+            tk = str(tn.get("kind") or "").lower()
+            topo_by_kind.setdefault(tk, []).append(tn)
+
     for mn in mem_nodes:
         if not isinstance(mn, dict):
             continue
         nid = str(mn.get("node_id") or mn.get("kind") or "node")
+        tn_match = topo_by_id.get(str(mn.get("node_id") or ""))
+        if tn_match is None:
+            mk = str(mn.get("kind") or "").lower()
+            same_kind = topo_by_kind.get(mk, [])
+            if len(same_kind) == 1:
+                tn_match = same_kind[0]
+        raw_gpus = tn_match.get("gpus") if isinstance(tn_match, dict) else None
+        gpus_f = _f(raw_gpus)
+        node_gpus = int(gpus_f) if (gpus_f is not None and gpus_f >= 1 and float(int(gpus_f)) == gpus_f) else None
         for skey, raw_sv in mn.items():
             if "swap" in str(skey).lower() and raw_sv is not None:
+                if skey == "system_swap_used_mb":
+                    sv = _f(raw_sv)
+                    if sv is None or sv < 0.0:
+                        hard_fails.append(f"swap_mb: node {nid}.{skey} must be finite >= 0.0 (got {raw_sv!r})")
+                    continue
                 sv = _f(raw_sv)
                 if sv is None or sv < 0.0 or sv > 0.0:
                     hard_fails.append(f"swap_mb: node {nid}.{skey} must be finite 0.0 (got {raw_sv!r})")
@@ -284,22 +1503,91 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
                 mv = _f(mn.get(mkey))
                 if mv is None or mv < 0.0:
                     hard_fails.append(f"schema: node {nid}.{mkey} must be finite >= 0 (got {mn.get(mkey)!r})")
-
-    if "reserve_overflows" not in mem or mem.get("reserve_overflows") is None:
-        hard_fails.append("reserve_overflows: metrics.memory.reserve_overflows is required")
-    else:
-        overflows = _f(mem.get("reserve_overflows"))
-        if overflows is None or overflows < 0.0 or overflows > 0.0:
-            hard_fails.append(f"reserve_overflows: must be finite 0 (got {mem.get('reserve_overflows')!r})")
-
-    if "max_mid_pass_growth_bytes" not in mem or mem.get("max_mid_pass_growth_bytes") is None:
-        hard_fails.append("reserve_overflows: metrics.memory.max_mid_pass_growth_bytes is required")
-    else:
-        growth = _f(mem.get("max_mid_pass_growth_bytes"))
-        if growth is None or growth < 0.0 or growth > 0.0:
+        peak_v = _f(mn.get("peak_gib"))
+        cap_v = _f(mn.get("cap_gib"))
+        lim_v = _f(mn.get("limit_gib"))
+        if peak_v is not None and cap_v is not None and cap_v > 0.0 and peak_v > cap_v + 1e-6:
             hard_fails.append(
-                f"reserve_overflows: max_mid_pass_growth_bytes must be finite 0 (got {mem.get('max_mid_pass_growth_bytes')!r})"
+                f"memory_cap_gib: node {nid} peak_gib={peak_v:.2f} GiB > cap_gib={cap_v:.2f} GiB"
             )
+        if peak_v is not None and lim_v is not None and lim_v > 0.0 and peak_v > lim_v + 1e-6:
+            hard_fails.append(
+                f"memory_cap_gib: node {nid} peak_gib={peak_v:.2f} GiB > limit_gib={lim_v:.2f} GiB"
+            )
+        has_per_gpu = "per_gpu_peak_gib" in mn and mn.get("per_gpu_peak_gib") is not None
+        per_gpu_peaks = mn.get("per_gpu_peak_gib")
+        if not has_per_gpu:
+            if node_gpus is not None and node_gpus > 1:
+                hard_fails.append(
+                    f"schema: multi-GPU node {nid} ({node_gpus} GPUs) must record per_gpu_peak_gib list"
+                )
+        elif not isinstance(per_gpu_peaks, list) or not per_gpu_peaks:
+            hard_fails.append(
+                f"schema: node {nid}.per_gpu_peak_gib must be a non-empty list (got {per_gpu_peaks!r})"
+            )
+        else:
+            if node_gpus is not None and node_gpus >= 1 and len(per_gpu_peaks) != node_gpus:
+                hard_fails.append(
+                    f"schema: node {nid}.per_gpu_peak_gib length {len(per_gpu_peaks)} != gpus={node_gpus}"
+                )
+            rank_vals: list[float] = []
+            for ridx, raw_rp in enumerate(per_gpu_peaks):
+                rpv = _f(raw_rp)
+                if rpv is None or rpv < 0.0:
+                    hard_fails.append(
+                        f"schema: node {nid}.per_gpu_peak_gib[{ridx}] must be finite >= 0 (got {raw_rp!r})"
+                    )
+                else:
+                    rank_vals.append(rpv)
+            if rank_vals:
+                if len(rank_vals) == len(per_gpu_peaks) and peak_v is not None:
+                    rank_sum = sum(rank_vals)
+                    sum_tol = max(0.5, 0.02 * peak_v)
+                    if abs(rank_sum - peak_v) > sum_tol:
+                        hard_fails.append(
+                            f"memory_cap_gib: node {nid} sum(per_gpu_peak_gib)={rank_sum:.2f} GiB disagrees with peak_gib={peak_v:.2f} GiB (tol {sum_tol:.2f} GiB)"
+                        )
+                max_rank_v = max(rank_vals)
+                n_ranks = node_gpus if (node_gpus is not None and node_gpus >= 1) else len(per_gpu_peaks)
+                if cap_v is not None and cap_v > 0.0:
+                    per_rank_cap = cap_v / float(n_ranks)
+                    if max_rank_v > per_rank_cap + 1e-6:
+                        hard_fails.append(
+                            f"memory_cap_gib: node {nid} max(per_gpu_peak_gib)={max_rank_v:.2f} GiB > cap_gib/{n_ranks}={per_rank_cap:.2f} GiB"
+                        )
+                if lim_v is not None and lim_v > 0.0:
+                    per_rank_lim = lim_v / float(n_ranks)
+                    if max_rank_v > per_rank_lim + 1e-6:
+                        hard_fails.append(
+                            f"memory_cap_gib: node {nid} max(per_gpu_peak_gib)={max_rank_v:.2f} GiB > limit_gib/{n_ranks}={per_rank_lim:.2f} GiB"
+                        )
+
+    if resolved_mode == "hybrid":
+        if "reserve_overflows" not in mem or mem.get("reserve_overflows") is None:
+            hard_fails.append("reserve_overflows: metrics.memory.reserve_overflows is required")
+        else:
+            overflows = _f(mem.get("reserve_overflows"))
+            if overflows is None or overflows < 0.0 or overflows > 0.0:
+                hard_fails.append(f"reserve_overflows: must be finite 0 (got {mem.get('reserve_overflows')!r})")
+
+        if "max_mid_pass_growth_bytes" not in mem or mem.get("max_mid_pass_growth_bytes") is None:
+            hard_fails.append("reserve_overflows: metrics.memory.max_mid_pass_growth_bytes is required")
+        else:
+            growth = _f(mem.get("max_mid_pass_growth_bytes"))
+            if growth is None or growth < 0.0 or growth > 0.0:
+                hard_fails.append(
+                    f"reserve_overflows: max_mid_pass_growth_bytes must be finite 0 (got {mem.get('max_mid_pass_growth_bytes')!r})"
+                )
+    else:
+        # Standalone mode: check reserve_overflows/max_mid_pass_growth_bytes if present (must be 0)
+        if "reserve_overflows" in mem and mem.get("reserve_overflows") is not None:
+            overflows = _f(mem.get("reserve_overflows"))
+            if overflows is None or overflows != 0.0:
+                hard_fails.append(f"reserve_overflows: must be finite 0 (got {mem.get('reserve_overflows')!r})")
+        if "max_mid_pass_growth_bytes" in mem and mem.get("max_mid_pass_growth_bytes") is not None:
+            growth = _f(mem.get("max_mid_pass_growth_bytes"))
+            if growth is None or growth != 0.0:
+                hard_fails.append(f"reserve_overflows: max_mid_pass_growth_bytes must be finite 0 (got {mem.get('max_mid_pass_growth_bytes')!r})")
 
     # 4. Simulated hardware cap enforcement (non-waivable; checks BOTH topology.nodes[].simulated AND rig.simulated)
     mem_by_id = {
@@ -355,13 +1643,13 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
                 f"simulated_cap_gib: rig.simulated={rig_sim!r} declared without cap_gib on rig or topology.nodes[]"
             )
 
-    # 5. Exact parity integrity (non-waivable; deny-by-default recursive scan across c1/parity/context/long_context)
+    # 5. Exact parity integrity (non-waivable; deny-by-default recursive scan across c1/parity/context/long_context/opt_in_drafter)
     par = mt.get("parity") if isinstance(mt.get("parity"), dict) else {}
     pstatus = str(par.get("status") or "").strip().lower()
     if pstatus != "exact":
         hard_fails.append(f"parity_integrity: metrics.parity.status must be 'exact' (got {pstatus!r})")
 
-    for section in ("c1", "parity", "context", "long_context"):
+    for section in ("c1", "parity", "context", "long_context", "opt_in_drafter"):
         if section in mt and mt[section] is not None:
             _scan_parity(mt[section], f"metrics.{section}", hard_fails)
 
@@ -413,25 +1701,9 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
                             f"parity_integrity: copy_rewrite SHA ({rw_sha}) != metrics.parity.undrafted_shas['{rw_key}'] ({rw_ref})"
                         )
 
-    # 5c. Non-waivable Fast Context Policy (§2):
-    #   - No 512K or 1M cold prefill sweeps in standard release certification.
-    #   - Every full Gate 5 receipt must include >= 2 measured context rows across
-    #     metrics.context or metrics.long_context[], including real measured rows for
-    #     ^8k\b (prompt_tokens >= 7500, cold_ttft_s > 0, warm_ttft_s >= 0) and
-    #     ^32k\b (prompt_tokens >= 30000, cold_ttft_s > 0, warm_ttft_s >= 0).
-    #   - Require non-waivable metrics.capacity_proof ONLY when config.max_context >= 262144
-    #     or explicit claims_long_context: true is set, with context_tokens >= max(262144, max_context).
-    ctx_map = mt.get("context") if isinstance(mt.get("context"), dict) else {}
-    lc_list = mt.get("long_context") if isinstance(mt.get("long_context"), list) else []
-
-    ctx_rows_all: list[tuple[str, dict[str, Any], str]] = []
-    for ck, cv in ctx_map.items():
-        if isinstance(cv, dict):
-            ctx_rows_all.append((str(ck), cv, f"metrics.context.{ck}"))
-    for idx, row in enumerate(lc_list):
-        if isinstance(row, dict):
-            lbl = str(row.get("label") or row.get("actual_tokens_label") or f"row_{idx}")
-            ctx_rows_all.append((lbl, row, f"metrics.long_context[{idx}]"))
+    # 5c. Unified Context Accessor & Non-waivable Fast Context Policy
+    ctx_entries, ctx_errs = extract_context_rows(mt)
+    hard_fails.extend(ctx_errs)
 
     def _is_measured_ctx_row(cv: dict[str, Any], min_tokens: int) -> bool:
         pt = _f(cv.get("prompt_tokens"))
@@ -443,45 +1715,68 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
             and wt is not None and wt >= 0.0
         )
 
-    for lbl, cv, path_prefix in ctx_rows_all:
+    for entry in ctx_entries:
+        lbl = entry["label"]
+        cv = entry["row"]
+        path_prefix = entry["path"]
         pt_v = _f(cv.get("prompt_tokens"))
         ct_v = _f(cv.get("cold_ttft_s"))
+        wt_v = _f(cv.get("warm_ttft_s"))
         if pt_v is None or pt_v <= 0.0:
             hard_fails.append(f"context_policy: {path_prefix}.prompt_tokens must be a finite number > 0 (got {cv.get('prompt_tokens')!r})")
-        if ct_v is not None and ct_v > 0.0 and (
-            (pt_v is not None and pt_v >= 500000.0)
-            or re.match(r"^(512k|1m)\b", lbl.strip(), re.IGNORECASE)
-        ):
-            hard_fails.append(
-                f"context_policy: {path_prefix} ({lbl}) violates 512K/1M cold prefill ban (prompt_tokens={pt_v}, cold_ttft_s={ct_v})"
-            )
-
-    if len(ctx_rows_all) < 2:
-        hard_fails.append(
-            f"context_policy: at least 2 measured context rows required across metrics.context/long_context (got {len(ctx_rows_all)})"
+        is_512k_plus = (pt_v is not None and pt_v >= 500000.0) or bool(
+            re.match(r"^(512k|1m)\b", lbl.strip(), re.IGNORECASE)
         )
+        if is_512k_plus:
+            if ct_v is not None and ct_v > 0.0:
+                hard_fails.append(
+                    f"context_policy: {path_prefix} ({lbl}) violates 512K/1M cold prefill ban (prompt_tokens={pt_v}, cold_ttft_s={ct_v})"
+                )
+        else:
+            # Validate EVERY context row (not only 8K/32K!) carries valid positive latency/throughput fields
+            if ct_v is None or ct_v <= 0.0:
+                hard_fails.append(
+                    f"context_policy: {path_prefix} ({lbl}).cold_ttft_s must be finite > 0 (got {cv.get('cold_ttft_s')!r})"
+                )
+            if wt_v is None or wt_v < 0.0:
+                hard_fails.append(
+                    f"context_policy: {path_prefix} ({lbl}).warm_ttft_s must be finite >= 0 (got {cv.get('warm_ttft_s')!r})"
+                )
+            for pf_key in ("cold_prefill_tok_s", "prefill_tok_s"):
+                if pf_key in cv and cv.get(pf_key) is not None:
+                    pf_v = _f(cv.get(pf_key))
+                    if pf_v is None or pf_v <= 0.0:
+                        hard_fails.append(
+                            f"context_policy: {path_prefix} ({lbl}).{pf_key} must be finite > 0 (got {cv.get(pf_key)!r})"
+                        )
+
+    if len(ctx_entries) < 2:
+        if not ctx_errs:
+            hard_fails.append(
+                f"context_policy: at least 2 measured context rows required across metrics.context/long_context (got {len(ctx_entries)})"
+            )
     else:
         has_8k = any(
-            re.match(r"^8k\b", lb.strip(), re.IGNORECASE) and _is_measured_ctx_row(cv, 7500)
-            for lb, cv, _ in ctx_rows_all
+            re.match(r"^8k\b", e["label"].strip(), re.IGNORECASE) and _is_measured_ctx_row(e["row"], 7500)
+            for e in ctx_entries
         )
         has_32k = any(
-            re.match(r"^32k\b", lb.strip(), re.IGNORECASE) and _is_measured_ctx_row(cv, 30000)
-            for lb, cv, _ in ctx_rows_all
+            re.match(r"^32k\b", e["label"].strip(), re.IGNORECASE) and _is_measured_ctx_row(e["row"], 30000)
+            for e in ctx_entries
         )
         if not has_8k or not has_32k:
-            norm_labels = [lb.strip() for lb, _, _ in ctx_rows_all]
+            norm_labels = [e["label"].strip() for e in ctx_entries]
             hard_fails.append(
                 f"context_policy: measured context rows must include real ^8k\\b (>=7500 tok) and ^32k\\b (>=30000 tok) cold+warm measurements (got {norm_labels})"
             )
 
-    raw_max_ctx = cfg.get("max_context")
+    raw_max_ctx = cfg.get("max_context") if resolved_mode == "hybrid" else eng.get("max_context_verified", eng.get("context_len"))
     max_ctx_val: float | None = None
     if raw_max_ctx is not None:
         max_ctx_val = _f(raw_max_ctx)
         if max_ctx_val is None or max_ctx_val <= 0.0:
             hard_fails.append(
-                f"context_policy: config.max_context must be a finite positive number when present (got {raw_max_ctx!r})"
+                f"context_policy: max_context must be a finite positive number when present (got {raw_max_ctx!r})"
             )
     claims_lc = bool(data.get("claims_long_context") is True or cfg.get("claims_long_context") is True)
     if (max_ctx_val is not None and max_ctx_val >= 262144) or claims_lc:
@@ -489,7 +1784,7 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
         cp = mt.get("capacity_proof")
         if not isinstance(cp, dict):
             hard_fails.append(
-                "context_policy: metrics.capacity_proof is required when config.max_context >= 262144 or claims_long_context is true"
+                "context_policy: metrics.capacity_proof is required when max_context >= 262144 or claims_long_context is true"
             )
         else:
             cp_tok = cp.get("context_tokens")
@@ -508,116 +1803,422 @@ def validate_receipt_data(data: Any, *, raw_text: str | None = None, name: str =
                     f"context_policy: metrics.capacity_proof.swap_mb must be 0.0 (got {cp.get('swap_mb')!r})"
                 )
 
-    # 6. Gate 5 empirical roofline & scaling bounds
+    # 6. Waivers & Gate 5 empirical roofline / breakdown / step_anatomy / drafter_net / concurrency
     rf = mt.get("roofline") if isinstance(mt.get("roofline"), dict) else {}
     if not rf:
-        hard_fails.append("schema: metrics.roofline object is required")
-    waived, w_errs = _waived_checks(rf)
+        hard_fails.append("roofline: metrics.roofline object is required")
+
+    combined_raw_waivers: list[Any] = []
+    if isinstance(rf.get("waivers"), list):
+        combined_raw_waivers.extend(rf["waivers"])
+    elif rf.get("waivers") is not None:
+        hard_fails.append("waiver_policy: metrics.roofline.waivers must be a list")
+    if isinstance(data.get("waivers"), list):
+        combined_raw_waivers.extend(data["waivers"])
+    elif data.get("waivers") is not None:
+        hard_fails.append("waiver_policy: top-level waivers must be a list")
+
+    waived, w_errs = _validate_waivers(
+        combined_raw_waivers,
+        is_anchor=anchor_flag,
+        receipt_ts=receipt_ts,
+        now_utc=now,
+    )
     hard_fails.extend(w_errs)
 
-    rf_status = str(rf.get("status") or "").strip().lower()
-    if rf_status not in ("pass", "warn", "waived"):
-        hard_fails.append(f"gate5_roofline: metrics.roofline.status must be pass/warn/waived (got {rf.get('status')!r})")
+    if rf:
+        rf_status = str(rf.get("status") or "").strip().lower()
+        if rf_status not in ("pass", "warn", "waived"):
+            hard_fails.append(f"gate5_roofline: metrics.roofline.status must be pass/warn/waived (got {rf.get('status')!r})")
+        elif rf_status == "waived":
+            if anchor_flag:
+                hard_fails.append("waiver_policy: metrics.roofline.status='waived' is disallowed on anchor receipts")
+            elif not waived:
+                hard_fails.append(
+                    "waiver_policy: metrics.roofline.status='waived' requires at least one valid, unexpired, policy-compliant waiver"
+                )
+
+    # Fail-closed breakdown & step_anatomy
+    _check_breakdown_and_step_anatomy(mt, mode=resolved_mode, waived=waived, hard_fails=hard_fails, soft_warns=soft_warns)
+
+    # Fail-closed drafter_net (legacy + Qwen4 + standalone + opt_in_drafter)
+    _check_drafter_net(data, waived=waived, hard_fails=hard_fails, soft_warns=soft_warns)
 
     floors = rf.get("empirical_floors") if isinstance(rf.get("empirical_floors"), dict) else {}
     pathologies = rf.get("pathologies") if isinstance(rf.get("pathologies"), dict) else {}
 
-    def _first_numeric(candidates: list[tuple[dict[str, Any], str, str]]) -> float | None:
+    def _first_numeric(candidates: list[tuple[dict[str, Any], str, str]]) -> tuple[float | None, bool]:
+        """Return `(value, present_flag)` — detects both missing and malformed numeric fields."""
         for container, key, path in candidates:
             if key in container and container[key] is not None:
                 val = _f(container[key])
                 if val is None:
                     hard_fails.append(f"gate5_roofline: {path} must be a finite number (got {container[key]!r})")
-                    return None
-                return val
-        return None
+                    return None, True
+                return val, True
+        return None, False
 
-    dvfs = _first_numeric([
+    dvfs, dvfs_present = _first_numeric([
         (floors, "dvfs_droop_ratio", "metrics.roofline.empirical_floors.dvfs_droop_ratio"),
         (pathologies, "dvfs_droop_ratio", "metrics.roofline.pathologies.dvfs_droop_ratio"),
     ])
-    if dvfs is not None and dvfs > HARD_DVFS_DROOP_MAX and "dvfs_droop_ratio" not in waived:
-        hard_fails.append(f"dvfs_droop_ratio: {dvfs:.2f}x > {HARD_DVFS_DROOP_MAX}x")
+    if rf and resolved_mode == "hybrid" and not dvfs_present:
+        hard_fails.append(
+            "dvfs_droop_ratio: hybrid receipt missing required dvfs_droop_ratio in metrics.roofline.empirical_floors / pathologies"
+        )
+    elif dvfs is not None:
+        if dvfs <= 0.0:
+            hard_fails.append(f"dvfs_droop_ratio: must be finite > 0 (got {dvfs!r})")
+        elif dvfs > HARD_DVFS_DROOP_MAX:
+            gap = dvfs / HARD_DVFS_DROOP_MAX
+            if not _waiver_covers(waived, ("dvfs_droop_ratio",), gap_ratio=gap):
+                hard_fails.append(f"dvfs_droop_ratio: {dvfs:.2f}x > {HARD_DVFS_DROOP_MAX}x (gap={gap:.2f}x)")
 
-    wcr = _first_numeric([
+    wcr, wcr_present = _first_numeric([
         (floors, "wire_coalescing_ratio", "metrics.roofline.empirical_floors.wire_coalescing_ratio"),
         (pathologies, "wire_coalescing_ratio", "metrics.roofline.pathologies.wire_coalescing_ratio"),
     ])
-    if wcr is not None and wcr > HARD_WIRE_COALESCE_MAX and "wire_coalescing_ratio" not in waived and "rpc_wire_ratio" not in waived:
-        hard_fails.append(f"wire_coalescing_ratio: {wcr:.2f}x > {HARD_WIRE_COALESCE_MAX}x")
+    if rf and resolved_mode == "hybrid" and not wcr_present:
+        hard_fails.append(
+            "wire_coalescing_ratio: hybrid receipt missing required wire_coalescing_ratio in metrics.roofline.empirical_floors / pathologies"
+        )
+    elif wcr is not None:
+        if wcr <= 0.0:
+            hard_fails.append(f"wire_coalescing_ratio: must be finite > 0 (got {wcr!r})")
+        elif wcr > HARD_WIRE_COALESCE_MAX:
+            gap = wcr / HARD_WIRE_COALESCE_MAX
+            if not _waiver_covers(waived, ("wire_coalescing_ratio", "rpc_wire_ratio"), gap_ratio=gap):
+                hard_fails.append(f"wire_coalescing_ratio: {wcr:.2f}x > {HARD_WIRE_COALESCE_MAX}x (gap={gap:.2f}x)")
 
-    live_dram = _first_numeric([
+    live_dram, live_dram_present = _first_numeric([
         (rf, "live_dram_efficiency_pct", "metrics.roofline.live_dram_efficiency_pct"),
         (pathologies, "live_dram_eff_pct", "metrics.roofline.pathologies.live_dram_eff_pct"),
         (pathologies, "live_dram_efficiency_pct", "metrics.roofline.pathologies.live_dram_efficiency_pct"),
     ])
-    if live_dram is not None and live_dram < HARD_LIVE_DRAM_EFF_MIN_PCT and "live_dram_eff" not in waived:
-        hard_fails.append(f"live_dram_eff: {live_dram:.1f}% < {HARD_LIVE_DRAM_EFF_MIN_PCT:.0f}%")
+    if rf and resolved_mode == "hybrid" and not live_dram_present:
+        hard_fails.append(
+            "live_dram_eff: hybrid receipt missing required live_dram_efficiency_pct in metrics.roofline / pathologies"
+        )
+    elif live_dram is not None:
+        if live_dram <= 0.0:
+            hard_fails.append(f"live_dram_eff: must be finite > 0 (got {live_dram!r})")
+        elif live_dram < HARD_LIVE_DRAM_EFF_MIN_PCT:
+            gap = (HARD_LIVE_DRAM_EFF_MIN_PCT / live_dram) if live_dram > 0.0 else float("inf")
+            if not _waiver_covers(waived, ("live_dram_eff",), gap_ratio=gap):
+                hard_fails.append(f"live_dram_eff: {live_dram:.1f}% < {HARD_LIVE_DRAM_EFF_MIN_PCT:.0f}%")
 
-    dram_eff = _first_numeric([(rf, "dram_efficiency_pct", "metrics.roofline.dram_efficiency_pct")])
-    if dram_eff is not None and dram_eff < 80.0 and "dram_efficiency_pct" not in waived:
-        soft_warns.append(f"dram_efficiency_pct: {dram_eff:.1f}% (< 80% advisory target)")
-
-    # Concurrency scaling sanity
-    conc_rows = mt.get("concurrency") if isinstance(mt.get("concurrency"), list) else []
-    by_c: dict[int, float] = {}
-    for row in conc_rows:
-        if isinstance(row, dict) and row.get("concurrency") is not None:
-            cf = _f(row.get("concurrency"))
-            agg = _f(row.get("agg_tok_s"))
-            if cf is not None and cf >= 1 and agg is not None:
-                by_c[int(cf)] = agg
-    if c1_tps is not None and "concurrency_scaling" not in waived:
-        if cfg.get("pingpong") and 2 in by_c and by_c[2] < c1_tps * 0.99:
-            hard_fails.append(f"concurrency_scaling: C=2 ({by_c[2]:.2f}) < C=1 ({c1_tps:.2f}) with ping-pong enabled")
-        if 8 in by_c and by_c[8] < c1_tps * 0.99:
-            hard_fails.append(f"concurrency_scaling: C=8 ({by_c[8]:.2f}) < C=1 ({c1_tps:.2f})")
-
-    # Long-context warm prefix cache check (applied identically to both metrics.context and metrics.long_context[])
-    if "prefill_roofline" not in waived:
-        for lbl, cv, path_prefix in ctx_rows_all:
-            cold_t = _first_numeric([(cv, "cold_ttft_s", f"{path_prefix}.cold_ttft_s")])
-            warm_t = _first_numeric([(cv, "warm_ttft_s", f"{path_prefix}.warm_ttft_s")])
-            ptok = _first_numeric([(cv, "prompt_tokens", f"{path_prefix}.prompt_tokens")])
-            is_long_row = (ptok is not None and ptok >= 7500) or bool(
-                re.match(r"^(8|16|32|64|80|128|131|256|262)k\b", lbl.strip(), re.IGNORECASE)
-            )
-            if is_long_row and cold_t is not None and warm_t is not None and cold_t > 0 and (warm_t / cold_t) > HARD_WARM_TTFT_MAX_FRAC:
-                hard_fails.append(
-                    f"prefill_roofline: {lbl} warm_ttft={warm_t:.3f}s > 50% of cold_ttft={cold_t:.3f}s"
+    dram_eff, dram_eff_present = _first_numeric([(rf, "dram_efficiency_pct", "metrics.roofline.dram_efficiency_pct")])
+    if rf and not dram_eff_present:
+        hard_fails.append("gate5_roofline: missing required metrics.roofline.dram_efficiency_pct")
+    elif dram_eff is not None:
+        if dram_eff <= 0.0:
+            hard_fails.append(f"gate5_roofline: metrics.roofline.dram_efficiency_pct must be finite > 0 (got {dram_eff!r})")
+        elif dram_eff < SOFT_DRAM_EFF_MIN_PCT:
+            gap = (SOFT_DRAM_EFF_MIN_PCT / dram_eff) if dram_eff > 0.0 else float("inf")
+            if not _waiver_covers(waived, ("dram_efficiency_pct",), gap_ratio=gap):
+                soft_warns.append(
+                    f"dram_efficiency_pct: {dram_eff:.1f}% (< {SOFT_DRAM_EFF_MIN_PCT:.0f}% advisory target)"
                 )
+
+    # Roofline fail-closed utilization floors (when reported on metrics.roofline)
+    dec_util, _ = _first_numeric([
+        (rf, "decode_utilization_pct", "metrics.roofline.decode_utilization_pct"),
+        (rf, "decode_dram_util_pct", "metrics.roofline.decode_dram_util_pct"),
+    ])
+    if dec_util is not None:
+        if dec_util <= 0.0:
+            hard_fails.append(f"decode_utilization: must be finite > 0 (got {dec_util!r})")
+        elif dec_util < HARD_TIER1_DECODE_UTIL_MIN_PCT:
+            gap = HARD_TIER1_DECODE_UTIL_MIN_PCT / dec_util
+            if not _waiver_covers(waived, ("decode_utilization",), gap_ratio=gap):
+                hard_fails.append(
+                    f"decode_utilization: {dec_util:.1f}% < {HARD_TIER1_DECODE_UTIL_MIN_PCT:.0f}% roofline floor"
+                )
+
+    pf_util, _ = _first_numeric([
+        (rf, "prefill_utilization_pct", "metrics.roofline.prefill_utilization_pct"),
+        (rf, "prefill_32k_cublaslt_bf16_util_pct", "metrics.roofline.prefill_32k_cublaslt_bf16_util_pct"),
+        (rf, "prefill_32k_nax_util_pct", "metrics.roofline.prefill_32k_nax_util_pct"),
+        (rf, "prefill_32k_ptx_bf16_util_pct", "metrics.roofline.prefill_32k_ptx_bf16_util_pct"),
+    ])
+    if pf_util is not None:
+        if pf_util <= 0.0:
+            hard_fails.append(f"prefill_utilization: must be finite > 0 (got {pf_util!r})")
+        elif pf_util < HARD_TIER1_PREFILL_UTIL_MIN_PCT:
+            gap = HARD_TIER1_PREFILL_UTIL_MIN_PCT / pf_util
+            if not _waiver_covers(waived, ("prefill_utilization",), gap_ratio=gap):
+                hard_fails.append(
+                    f"prefill_utilization: {pf_util:.1f}% < {HARD_TIER1_PREFILL_UTIL_MIN_PCT:.0f}% roofline floor"
+                )
+
+    # Tier 4 fail-closed external reference ratio floor (`ours / external >= 0.50`, §5.4)
+    ext_groups: list[tuple[str, dict[str, Any]]] = []
+    for rfk, rfv in rf.items():
+        if isinstance(rfv, dict) and str(rfk).startswith("ours_over_"):
+            ext_groups.append((str(rfk), rfv))
+    if isinstance(rf.get("external_ratios"), dict):
+        for ek, ev in rf["external_ratios"].items():
+            if isinstance(ev, dict):
+                ext_groups.append((f"external_ratios.{ek}", ev))
+    for grp_name, grp_map in ext_groups:
+        for mk, mv in grp_map.items():
+            if mv is None:
+                continue
+            rv = _f(mv)
+            if rv is None or rv <= 0.0:
+                hard_fails.append(f"external_ratio: {grp_name}.{mk} must be finite > 0 (got {mv!r})")
+            elif rv < HARD_TIER4_EXTERNAL_RATIO_MIN:
+                gap = HARD_TIER4_EXTERNAL_RATIO_MIN / rv
+                if not _waiver_covers(waived, ("external_ratio",), gap_ratio=gap):
+                    hard_fails.append(
+                        f"external_ratio: {grp_name}.{mk}={rv:.4f} < {HARD_TIER4_EXTERNAL_RATIO_MIN:.2f} Tier 4 blocking floor"
+                    )
+
+    # Concurrency scaling sanity (fail closed on malformed rows or missing scaling pairs!)
+    conc_rows = mt.get("concurrency")
+    if not isinstance(conc_rows, list) or not conc_rows:
+        hard_fails.append("concurrency_scaling: missing required non-empty metrics.concurrency list")
+    else:
+        by_c: dict[int, float] = {}
+        for ridx, row in enumerate(conc_rows):
+            if not isinstance(row, dict) or not row:
+                hard_fails.append(f"concurrency_scaling: metrics.concurrency[{ridx}] must be a non-empty object")
+                continue
+            raw_c = row.get("concurrency") if "concurrency" in row else row.get("c")
+            cf = _f(raw_c)
+            if cf is None or cf < 1.0 or float(int(cf)) != cf:
+                hard_fails.append(
+                    f"concurrency_scaling: metrics.concurrency[{ridx}].concurrency must be an integer >= 1 (got {raw_c!r})"
+                )
+                continue
+            raw_agg = row.get("agg_tok_s") if "agg_tok_s" in row else row.get("tok_s")
+            agg = _f(raw_agg)
+            if agg is None or agg <= 0.0:
+                hard_fails.append(
+                    f"concurrency_scaling: metrics.concurrency[{ridx}].agg_tok_s must be finite > 0 (got {raw_agg!r})"
+                )
+                continue
+            ci = int(cf)
+            if ci in by_c:
+                hard_fails.append(f"concurrency_scaling: duplicate concurrency={ci} row in metrics.concurrency")
+                continue
+            by_c[ci] = agg
+
+        base_c1 = c1_tps if (c1_tps is not None and c1_tps > 0.0) else by_c.get(1)
+        if base_c1 is None or base_c1 <= 0.0:
+            hard_fails.append("concurrency_scaling: missing valid positive C=1 throughput baseline")
+        else:
+            bd_dict = mt.get("breakdown") if isinstance(mt.get("breakdown"), dict) else {}
+            sa_dict = bd_dict.get("step_anatomy") if isinstance(bd_dict.get("step_anatomy"), dict) else {}
+            pingpong_active = bool(cfg.get("pingpong") or sa_dict.get("pingpong_min_rows") or sa_dict.get("c8_pingpong_calls"))
+            if pingpong_active and 2 not in by_c:
+                hard_fails.append("concurrency_scaling: ping-pong enabled but required C=2 row is missing from metrics.concurrency")
+            if 8 not in by_c:
+                hard_fails.append("concurrency_scaling: required C=8 row is missing from metrics.concurrency")
+            if pingpong_active and 2 in by_c and by_c[2] < base_c1 * 0.99:
+                gap = (base_c1 / by_c[2]) if by_c[2] > 0.0 else float("inf")
+                if not _waiver_covers(waived, ("concurrency_scaling",), gap_ratio=gap):
+                    hard_fails.append(f"concurrency_scaling: C=2 ({by_c[2]:.2f}) < C=1 ({base_c1:.2f}) with ping-pong enabled")
+            if 4 in by_c and by_c[4] < base_c1 * 0.99:
+                gap = (base_c1 / by_c[4]) if by_c[4] > 0.0 else float("inf")
+                if not _waiver_covers(waived, ("concurrency_scaling",), gap_ratio=gap):
+                    hard_fails.append(f"concurrency_scaling: C=4 ({by_c[4]:.2f}) < C=1 ({base_c1:.2f})")
+            if 8 in by_c and by_c[8] < base_c1 * 0.99:
+                gap = (base_c1 / by_c[8]) if by_c[8] > 0.0 else float("inf")
+                if not _waiver_covers(waived, ("concurrency_scaling",), gap_ratio=gap):
+                    hard_fails.append(f"concurrency_scaling: C=8 ({by_c[8]:.2f}) < C=1 ({base_c1:.2f})")
+
+    # Long-context warm prefix cache check (applied identically to every row from extract_context_rows; fail closed!)
+    for entry in ctx_entries:
+        lbl = entry["label"]
+        cv = entry["row"]
+        path_prefix = entry["path"]
+        cold_t, _ = _first_numeric([(cv, "cold_ttft_s", f"{path_prefix}.cold_ttft_s")])
+        warm_t, _ = _first_numeric([(cv, "warm_ttft_s", f"{path_prefix}.warm_ttft_s")])
+        ptok, _ = _first_numeric([(cv, "prompt_tokens", f"{path_prefix}.prompt_tokens")])
+        wcached, wcached_present = _first_numeric([(cv, "warm_cached_tokens", f"{path_prefix}.warm_cached_tokens")])
+        is_512k_plus = (ptok is not None and ptok >= 500000.0) or bool(
+            re.match(r"^(512k|1m)\b", lbl.strip(), re.IGNORECASE)
+        )
+        is_long_row = (not is_512k_plus) and (
+            (ptok is not None and ptok >= 7500)
+            or bool(re.match(r"^(8|16|32|64|80|128|131|256|262)k\b", lbl.strip(), re.IGNORECASE))
+        )
+        if is_long_row and cold_t is not None and warm_t is not None and cold_t > 0:
+            frac = warm_t / cold_t
+            if frac > HARD_WARM_TTFT_MAX_FRAC:
+                gap = frac / HARD_WARM_TTFT_MAX_FRAC
+                if not _waiver_covers(waived, ("prefill_roofline",), gap_ratio=gap):
+                    hard_fails.append(
+                        f"prefill_roofline: {lbl} warm_ttft={warm_t:.3f}s > 50% of cold_ttft={cold_t:.3f}s"
+                    )
+        if is_long_row and ptok is not None and ptok > 0:
+            if not wcached_present:
+                hard_fails.append(
+                    f"prefill_roofline: {path_prefix} ({lbl}) missing required warm_cached_tokens for warm prefix cache verification"
+                )
+            elif wcached is not None:
+                if wcached < 0.0:
+                    hard_fails.append(
+                        f"prefill_roofline: {path_prefix} ({lbl}).warm_cached_tokens must be finite >= 0 (got {wcached!r})"
+                    )
+                else:
+                    hit_frac = wcached / ptok
+                    if hit_frac < HARD_WARM_CACHE_MIN_FRAC:
+                        gap = (HARD_WARM_CACHE_MIN_FRAC / hit_frac) if hit_frac > 0.0 else float("inf")
+                        if not _waiver_covers(waived, ("prefill_roofline",), gap_ratio=gap):
+                            hard_fails.append(
+                                f"prefill_roofline: {lbl} warm_cached_tokens={int(wcached)}/{int(ptok)} ({hit_frac * 100.0:.1f}% < 50%)"
+                            )
+
+    exit_code = 1 if hard_fails else (2 if soft_warns else 0)
+    failing_gates = sorted({extract_gate_name(hf) for hf in hard_fails})
+    warning_gates = sorted({extract_gate_name(sw) for sw in soft_warns})
 
     return {
         "name": name,
         "id": data.get("id"),
+        "mode": resolved_mode,
+        "anchor": anchor_flag,
         "ok": len(hard_fails) == 0,
+        "exit_code": exit_code,
         "hard_fails": hard_fails,
         "soft_warns": soft_warns,
-        "waivers": sorted(waived),
+        "waivers": sorted(waived.keys()),
+        "failing_gates": failing_gates,
+        "warning_gates": warning_gates,
     }
 
 
-def _collect_paths(targets: list[str]) -> list[Path]:
+def summarize_failures_by_gate(results: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Return deterministic mapping `gate_name -> sorted unique failing receipt names`."""
+    by_gate: dict[str, set[str]] = {}
+    for r in results:
+        rname = str(r.get("name") or r.get("id") or "<unknown>")
+        for hf in r.get("hard_fails") or []:
+            gate = extract_gate_name(hf)
+            by_gate.setdefault(gate, set()).add(rname)
+    return {g: sorted(names) for g, names in sorted(by_gate.items())}
+
+
+def summarize_warnings_by_gate(results: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Return deterministic mapping `gate_name -> sorted unique soft-warning receipt names`."""
+    by_gate: dict[str, set[str]] = {}
+    for r in results:
+        rname = str(r.get("name") or r.get("id") or "<unknown>")
+        for sw in r.get("soft_warns") or []:
+            gate = extract_gate_name(sw)
+            by_gate.setdefault(gate, set()).add(rname)
+    return {g: sorted(names) for g, names in sorted(by_gate.items())}
+
+
+def _collect_paths(targets: list[str], *, include_baselines: bool = False) -> list[Path]:
     paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(fp: Path) -> None:
+        rp = fp.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            paths.append(fp)
+
     for raw in targets:
         p = Path(raw)
         if p.is_dir():
-            paths.extend(sorted(fp for fp in p.rglob("*") if fp.is_file() and fp.suffix.lower() == ".json"))
+            for fp in sorted(p.rglob("*")):
+                if fp.is_file() and fp.suffix.lower() == ".json":
+                    _add(fp)
         elif p.is_file():
-            paths.append(p)
+            _add(p)
         else:
             raise FileNotFoundError(f"Receipt path not found: {raw}")
+
+    if include_baselines:
+        bdir = _REPO_ROOT / "benchmarks" / "baselines"
+        if bdir.is_dir():
+            for fp in sorted(bdir.rglob("*.json")):
+                if fp.is_file():
+                    _add(fp)
     return paths
 
 
+def _rel_or_name(fp: Path) -> str:
+    rel = _relative_to_repo(fp.resolve(), _REPO_ROOT.resolve())
+    return rel if rel is not None else fp.name
+
+
+def _resolve_file_repo_context(fp: Path) -> tuple[str, str | None, Path | None]:
+    """Return `(display_name, rel_path_in_root, repo_root)` for a validated file path.
+
+    - Files inside `_REPO_ROOT` bind to `_REPO_ROOT`'s authoritative `models/catalog.json`.
+    - Files inside an external repo containing `models/catalog.json` or a
+      `benchmarks/receipts/` / `benchmarks/baselines/` subtree bind to that root so a missing
+      or null `anchor_receipts` registry fails closed (`anchor_registry_missing`).
+    - Genuinely standalone external files (e.g. `/tmp/foo.json`) return `(str(rp), None, None)`
+      so they do not collide with `_REPO_ROOT`'s catalog.
+    """
+    rp = fp.resolve()
+    repo_res = _REPO_ROOT.resolve()
+    rel = _relative_to_repo(rp, repo_res)
+    if rel is not None:
+        return rel, rel, _REPO_ROOT
+    for parent in rp.parents:
+        if (parent / "models" / "catalog.json").is_file():
+            rel_p = _relative_to_repo(rp, parent)
+            if rel_p is not None:
+                return rel_p, rel_p, parent
+    parts = rp.parts
+    ci = sys.platform in ("darwin", "win32")
+    for idx in range(len(parts) - 2):
+        p0 = parts[idx].lower() if ci else parts[idx]
+        p1 = parts[idx + 1].lower() if ci else parts[idx + 1]
+        if p0 == "benchmarks" and p1 in ("receipts", "baselines"):
+            candidate_root = Path(*parts[:idx])
+            rel_c = _relative_to_repo(rp, candidate_root)
+            if rel_c is not None:
+                return rel_c, rel_c, candidate_root
+    return str(rp), None, None
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Validate HybridAFD benchmark receipts (schema, roofline bounds, zero swap, exact parity)")
-    ap.add_argument("paths", nargs="+", help="Receipt JSON file(s) or directory of receipts")
+    ap = argparse.ArgumentParser(
+        description="Tier 0 fail-closed validator for HybridAFD benchmark receipts & standalone baselines"
+    )
+    ap.add_argument("paths", nargs="*", help="Receipt/baseline JSON file(s) or directory(ies)")
+    ap.add_argument(
+        "--include-baselines",
+        action="store_true",
+        help="Also validate benchmarks/baselines/*.json through the same fail-closed validator (mode=standalone)",
+    )
+    ap.add_argument(
+        "--mode",
+        choices=("auto", "hybrid", "standalone"),
+        default="auto",
+        help="Force validation mode (default: auto-detect from schema/rig.mode)",
+    )
+    ap.add_argument(
+        "--check-fingerprints",
+        action="store_true",
+        help="Also verify each receipt's chip-scoped kernel_fingerprint against the local tree",
+    )
+    ap.add_argument(
+        "--summary-by-gate",
+        action="store_true",
+        help="Emit deterministic summary of failing receipts grouped by gate",
+    )
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON summary")
     args = ap.parse_args(argv)
 
+    targets = list(args.paths)
+    if not targets:
+        if args.include_baselines:
+            targets = [str(_REPO_ROOT / "benchmarks" / "receipts")]
+        else:
+            print("[FAIL] Provide one or more receipt/baseline paths (or --include-baselines)", file=sys.stderr)
+            return 1
+
     try:
-        files = _collect_paths(args.paths)
+        files = _collect_paths(targets, include_baselines=args.include_baselines)
     except FileNotFoundError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 1
@@ -627,10 +2228,23 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[dict[str, Any]] = []
     for fp in files:
+        rel_disp, rel_in_root, effective_root = _resolve_file_repo_context(fp)
         try:
             raw_text = fp.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError) as exc:
-            results.append({"name": fp.name, "id": None, "ok": False, "hard_fails": [f"unreadable receipt: {exc}"], "soft_warns": [], "waivers": []})
+            results.append({
+                "name": rel_disp,
+                "id": None,
+                "mode": args.mode,
+                "anchor": True,
+                "ok": False,
+                "exit_code": 1,
+                "hard_fails": [f"unreadable: {exc}"],
+                "soft_warns": [],
+                "waivers": [],
+                "failing_gates": ["unreadable"],
+                "warning_gates": [],
+            })
             continue
         try:
             data = json.loads(
@@ -639,22 +2253,112 @@ def main(argv: list[str] | None = None) -> int:
                 object_pairs_hook=_reject_duplicate_keys,
             )
         except (json.JSONDecodeError, ValueError) as exc:
-            results.append({"name": fp.name, "id": None, "ok": False, "hard_fails": [f"invalid JSON: {exc}"], "soft_warns": [], "waivers": []})
+            results.append({
+                "name": rel_disp,
+                "id": None,
+                "mode": args.mode,
+                "anchor": True,
+                "ok": False,
+                "exit_code": 1,
+                "hard_fails": [f"invalid_json: {exc}"],
+                "soft_warns": [],
+                "waivers": [],
+                "failing_gates": ["invalid_json"],
+                "warning_gates": [],
+            })
             continue
-        results.append(validate_receipt_data(data, raw_text=raw_text, name=fp.name))
+        res = validate_receipt_data(
+            data,
+            raw_text=raw_text,
+            name=rel_disp,
+            mode=args.mode,
+            rel_path=rel_in_root,
+            repo_root=effective_root,
+        )
+        if args.check_fingerprints and isinstance(data, dict):
+            fp_ver = verify_receipt_fingerprint(
+                data,
+                repo_root=effective_root or _REPO_ROOT,
+                filename=fp.name,
+                receipt_rel=rel_in_root or "",
+            )
+            if fp_ver.get("status") == "performance_only_drift":
+                res["soft_warns"].append(
+                    f"kernel_fingerprint_perf_drift: {fp_ver.get('error') or 'Class E performance_only_drift'}"
+                )
+                if res["ok"]:
+                    res["exit_code"] = 2
+                res["warning_gates"] = sorted({extract_gate_name(sw) for sw in res["soft_warns"]})
+            elif not fp_ver["ok"]:
+                gate_prefix = (
+                    "numerics_fingerprint"
+                    if fp_ver.get("status") == "numerics_drift"
+                    else "kernel_fingerprint"
+                )
+                res["hard_fails"].append(f"{gate_prefix}: {fp_ver.get('error') or fp_ver.get('status')}")
+                res["ok"] = False
+                res["exit_code"] = 1
+                res["failing_gates"] = sorted({extract_gate_name(hf) for hf in res["hard_fails"]})
+        results.append(res)
 
     failed = [r for r in results if not r["ok"]]
+    warned = [r for r in results if r["ok"] and r["soft_warns"]]
+    anchor_warned = [r for r in warned if r.get("anchor")]
+    failures_by_gate = summarize_failures_by_gate(results)
+    warnings_by_gate = summarize_warnings_by_gate(results)
+
+    if failed:
+        exit_code = 1
+    elif warned:
+        exit_code = 2
+    else:
+        exit_code = 0
+
     if args.as_json:
-        print(json.dumps({"ok": len(failed) == 0, "checked": len(results), "failed": len(failed), "results": results}, indent=2))
+        payload = {
+            "ok": len(failed) == 0,
+            "exit_code": exit_code,
+            "checked": len(results),
+            "passed": len(results) - len(failed) - len(warned),
+            "warned": len(warned),
+            "anchor_warned": len(anchor_warned),
+            "failed": len(failed),
+            "failures_by_gate": failures_by_gate,
+            "warnings_by_gate": warnings_by_gate,
+            "results": results,
+        }
+        print(json.dumps(payload, indent=2))
     else:
         for r in results:
-            tag = "PASS" if r["ok"] else "FAIL"
-            w_str = f" (warns={len(r['soft_warns'])}, waivers={len(r['waivers'])})" if (r["soft_warns"] or r["waivers"]) else ""
-            print(f"[{tag}] {r['name']}{w_str}")
+            tag = "FAIL" if not r["ok"] else ("WARN" if r["soft_warns"] else "PASS")
+            meta = f"mode={r['mode']}, anchor={'yes' if r['anchor'] else 'no'}"
+            w_str = f", warns={len(r['soft_warns'])}, waivers={len(r['waivers'])}" if (r["soft_warns"] or r["waivers"]) else ""
+            print(f"[{tag}] {r['name']} ({meta}{w_str})")
             for hf in r["hard_fails"]:
                 print(f"  [HARD FAIL] {hf}")
-        print(f"Validated {len(results)} receipt(s): {len(results) - len(failed)} passed, {len(failed)} failed.")
-    return 0 if not failed else 1
+            for sw in r["soft_warns"]:
+                print(f"  [SOFT WARN] {sw}")
+        if args.summary_by_gate:
+            print("\n=== Failing Receipts by Gate ===")
+            if not failures_by_gate:
+                print("  (none)")
+            else:
+                for gate, rnames in failures_by_gate.items():
+                    print(f"  {gate} ({len(rnames)}):")
+                    for rn in rnames:
+                        print(f"    - {rn}")
+            if warnings_by_gate:
+                print("\n=== Soft-Warning Receipts by Gate ===")
+                for gate, rnames in warnings_by_gate.items():
+                    print(f"  {gate} ({len(rnames)}):")
+                    for rn in rnames:
+                        print(f"    - {rn}")
+        print(
+            f"Validated {len(results)} receipt(s): "
+            f"{len(results) - len(failed) - len(warned)} passed, {len(warned)} warned, {len(failed)} failed "
+            f"(exit {exit_code})."
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from cli.schemas import (  # noqa: E402
     BENCHMARK_SCHEMA,
     CATALOG_SCHEMA,
     LEGACY_RECEIPT_ALLOWLIST,
+    STANDALONE_BASELINE_SCHEMA,
 )
 
 LANES = ("auto", "receipt", "profile", "kernel", "code")
@@ -59,6 +60,7 @@ RE_MDNS_HOST = re.compile(
 RE_SECRET_TOKEN = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{12,}|hf_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
 )
+PRIVACY_FORBIDDEN_FILENAMES = frozenset({"hybridafd.lock.json", "hybridafd.toml"})
 ALLOW_MARKER = "preflight:allow"
 
 # Public terminology & link hygiene patterns (lines containing `preflight:allow` are exempt).
@@ -76,6 +78,7 @@ DEFAULT_SCAN_ROOTS = (
     "dashboard",
     "docs",
     "models",
+    "packages/fabrictune",
     "tools",
     "tuning",
     "metal/kernels",
@@ -246,17 +249,59 @@ def _is_legacy_non_v1_receipt(path: Path, obj: dict[str, Any]) -> bool:
     return path.name in LEGACY_RECEIPT_ALLOWLIST
 
 
+def _is_archived_benchmark(path: Path) -> bool:
+    """Return True if path lives under benchmarks/archive/ (retired historical lab receipts/baselines)."""
+    parts_lower = [p.lower() for p in path.parts]
+    for idx in range(len(parts_lower) - 1):
+        if parts_lower[idx] == "benchmarks" and parts_lower[idx + 1] == "archive":
+            return True
+    return False
+
+
+def _is_under_baselines_dir(path: Path) -> bool:
+    parts_lower = [p.lower() for p in path.parts]
+    for idx in range(len(parts_lower) - 1):
+        if parts_lower[idx] == "benchmarks" and parts_lower[idx + 1] == "baselines":
+            return True
+    return False
+
+
+def _is_baseline_json(path: Path) -> bool:
+    """Classify standalone baselines strictly by schema (`hybridafd.standalone_baseline.v1`), never by path."""
+    if path.suffix.lower() != ".json" or not path.is_file():
+        return False
+    if _is_archived_benchmark(path):
+        return False
+    obj, err = _load_json_safe(path)
+    return err is None and obj is not None and obj.get("schema") == STANDALONE_BASELINE_SCHEMA
+
+
 def _is_receipt_json(path: Path) -> bool:
     if path.suffix.lower() != ".json" or not path.is_file():
         return False
+    if _is_archived_benchmark(path):
+        return False
     obj, err = _load_json_safe(path)
     if err is None and obj is not None:
-        if obj.get("schema") == BENCHMARK_SCHEMA:
+        if obj.get("schema") in (BENCHMARK_SCHEMA, STANDALONE_BASELINE_SCHEMA):
             return True
         if _is_legacy_non_v1_receipt(path, obj):
             return False
     parts_lower = [p.lower() for p in path.parts]
-    return "receipts" in parts_lower
+    return "receipts" in parts_lower or ("baselines" in parts_lower and "benchmarks" in parts_lower)
+
+
+def _is_anchor_receipt(obj: dict[str, Any], path: Path, repo_root: Path) -> bool:
+    """Resolve whether a receipt or standalone baseline is an anchor (honors explicit bool & catalog metadata)."""
+    rel = _rel_display(path, repo_root)
+    try:
+        from bench.validate_receipts import resolve_is_anchor
+
+        return resolve_is_anchor(obj, rel_path=rel, repo_root=repo_root)
+    except Exception:
+        if isinstance(obj.get("anchor"), bool):
+            return bool(obj["anchor"])
+        return True
 
 
 def discover_target_files(
@@ -397,19 +442,29 @@ def detect_lane(target_files: Sequence[Path], repo_root: Path) -> str:
     kernel_dep_paths = _catalog_kernel_dep_paths(repo_root)
 
     for path in target_files:
-        rel = _rel_display(path, repo_root)
+        resolved_path = path if path.is_absolute() else (repo_root / path)
+        rel = _rel_display(resolved_path, repo_root)
         parts = Path(rel).parts
+        is_cpu_zig_test = (
+            bool(parts and parts[0] == "tests")
+            and resolved_path.suffix.lower() == ".zig"
+            and rel not in kernel_dep_paths
+        )
         is_standalone_prober = (
             len(parts) >= 2
             and parts[0] == "packages"
             and parts[1] == "fabrictune"
             and rel not in kernel_dep_paths
         )
-        if not is_standalone_prober and (path.suffix.lower() in KERNEL_SUFFIXES or (parts and parts[0] in KERNEL_DIRS) or rel in kernel_dep_paths):
+        if not is_cpu_zig_test and not is_standalone_prober and (
+            resolved_path.suffix.lower() in KERNEL_SUFFIXES
+            or (parts and parts[0] in KERNEL_DIRS)
+            or rel in kernel_dep_paths
+        ):
             has_kernel = True
         if rel == "models/catalog.json" or (parts and parts[0] == "profiles"):
             has_profile = True
-        if _is_receipt_json(path):
+        if _is_receipt_json(resolved_path):
             has_receipt = True
 
     if has_kernel:
@@ -437,6 +492,15 @@ def check_privacy_and_size(
         if not path.exists():
             size_violations.append({"file": rel, "error": "file not found"})
             continue
+        if path.name in PRIVACY_FORBIDDEN_FILENAMES and not _is_test_fixture_path(path):
+            privacy_violations.append(
+                {
+                    "file": rel,
+                    "line": 0,
+                    "kind": "forbidden_local_state_file",
+                    "match": path.name,
+                }
+            )
         size = path.stat().st_size
         if size > max_file_bytes:
             size_violations.append(
@@ -955,6 +1019,10 @@ def _verify_public_catalog_kernel_consistency(repo_root: Path) -> list[str]:
     if not isinstance(kd, dict) or not kd:
         return ["models/catalog.json missing non-empty 'kernel_deps' mapping."]
 
+    from tools.affected_benchmarks import validate_kernel_dep_roles
+
+    violations.extend(validate_kernel_dep_roles(cat_doc))
+
     registered: set[str] = set()
     for group, rels in kd.items():
         if not isinstance(rels, list):
@@ -973,11 +1041,13 @@ def _verify_public_catalog_kernel_consistency(repo_root: Path) -> list[str]:
             violations.append("tuning/: missing per-quant defaults_*.json tables.")
         for tp in sorted(tuning_dir.glob("*.json")):
             rel_t = tp.relative_to(repo_root).as_posix()
-            # Public DS41-only exports carry defaults_nvfp4.json alongside embedded nvfp4_moe.metal.
+            # Public exports carry defaults_<q>.json alongside shaders unconditionally embedded by afd_moe_worker.zig.
             if (
-                rel_t == "tuning/defaults_nvfp4.json"
-                and "nvfp4" not in kd
-                and (repo_root / "metal" / "kernels" / "nvfp4_moe.metal").is_file()
+                rel_t.startswith("tuning/defaults_")
+                and rel_t.endswith(".json")
+                and (q_emb := rel_t.removeprefix("tuning/defaults_").removesuffix(".json")) in ("nvfp4", "fp8", "bf16")
+                and q_emb not in kd
+                and (repo_root / "metal" / "kernels" / f"{q_emb}_moe.metal").is_file()
             ):
                 continue
             if rel_t not in registered:
@@ -1077,6 +1147,39 @@ def check_catalog_kernel_consistency(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def check_package_isolation(repo_root: Path) -> dict[str, Any]:
+    """Enforce zero HybridAFD/TensorFold coupling inside `packages/fabrictune/`."""
+    if not (repo_root / "packages" / "fabrictune").is_dir():
+        return {
+            "id": "package_isolation",
+            "status": "skipped",
+            "message": "Package isolation check skipped (packages/fabrictune absent).",
+        }
+    if not (repo_root / "tests" / "test_package_isolation.py").is_file():
+        return {
+            "id": "package_isolation",
+            "status": "fail",
+            "message": "Missing required zero-coupling verifier tests/test_package_isolation.py.",
+            "fix": "Ensure tests/test_package_isolation.py is present in the repository.",
+        }
+    from tests.test_package_isolation import verify_package_isolation
+
+    violations = verify_package_isolation(repo_root)
+    if violations:
+        return {
+            "id": "package_isolation",
+            "status": "fail",
+            "message": f"packages/fabrictune zero-coupling gate failed ({len(violations)} violation(s)).",
+            "fix": "Remove all HybridAFD/TensorFold/AFD imports, includes, and identifiers from packages/fabrictune/.",
+            "details": {"violations": violations[:50]},
+        }
+    return {
+        "id": "package_isolation",
+        "status": "pass",
+        "message": "packages/fabrictune zero-coupling gate passed (0 AST/include/denylist violations).",
+    }
+
+
 def check_no_hardcoded_model_dims(repo_root: Path) -> dict[str, Any]:
     """Enforce zero hardcoded model dimensions in proto/, metal/, and cuda/."""
     if not ((repo_root / "proto").is_dir() or (repo_root / "metal").is_dir() or (repo_root / "cuda").is_dir()):
@@ -1117,21 +1220,17 @@ def check_no_hardcoded_model_dims(repo_root: Path) -> dict[str, Any]:
 
 
 def _extract_receipt_kfp(obj: dict[str, Any]) -> str | None:
-    for cand in (
-        obj.get("kernel_fingerprint"),
-        (obj.get("provenance") or {}).get("kernel_fingerprint") if isinstance(obj.get("provenance"), dict) else None,
-        (obj.get("config") or {}).get("kernel_fingerprint") if isinstance(obj.get("config"), dict) else None,
-    ):
-        if isinstance(cand, str) and cand.strip():
-            return cand.strip()
-    return None
+    from tools.affected_benchmarks import extract_receipt_fingerprint
+
+    return extract_receipt_fingerprint(obj)
 
 
 def _extract_reverified_kfp(obj: dict[str, Any]) -> str | None:
-    """Delegate structured parity_reverified_at_kernel_fingerprint parsing to tools.pr_receipt_diff."""
-    from tools.pr_receipt_diff import _extract_reverified_kfp as _impl
+    """Delegate structured parity_reverified_at_kernel_fingerprint parsing to tools.affected_benchmarks."""
+    from tools.affected_benchmarks import extract_reverified_fingerprint
 
-    return _impl(obj)
+    fp, _ = extract_reverified_fingerprint(obj)
+    return fp
 
 
 def check_receipt_fingerprint_integrity(
@@ -1181,23 +1280,15 @@ def check_receipt_fingerprint_integrity(
         checked += 1
         rel = _rel_display(rp, repo_root)
 
-        # 1. Internal consistency: top-level kernel_fingerprint must agree with config.kernel_fingerprint
-        top_fp = obj.get("kernel_fingerprint")
-        cfg_fp = (obj.get("config") or {}).get("kernel_fingerprint") if isinstance(obj.get("config"), dict) else None
-        if (
-            isinstance(top_fp, str)
-            and top_fp.strip()
-            and isinstance(cfg_fp, str)
-            and cfg_fp.strip()
-            and top_fp.strip() != cfg_fp.strip()
-        ):
+        # 1. Internal consistency across combined & split (numerics/performance) fingerprint fields
+        from tools.affected_benchmarks import check_receipt_fingerprint_consistency
+
+        for cons_err in check_receipt_fingerprint_consistency(obj):
             violations.append(
                 {
                     "path": rel,
                     "kind": "self_contradiction",
-                    "top_level_fingerprint": top_fp.strip(),
-                    "config_fingerprint": cfg_fp.strip(),
-                    "reason": "Top-level kernel_fingerprint contradicts config.kernel_fingerprint.",
+                    "reason": cons_err,
                 }
             )
 
@@ -1263,13 +1354,32 @@ def check_receipt_fingerprint_integrity(
     }
 
 
+def _authoritative_anchor_paths(cat_data: dict[str, Any]) -> set[str]:
+    """Return normalized repo-relative paths registered in `models/catalog.json['anchor_receipts']`
+    unioned with optional `lab_anchor_receipts` (matching `load_authoritative_anchor_registry`)."""
+    out: set[str] = set()
+    for key in ("anchor_receipts", "lab_anchor_receipts"):
+        raw = cat_data.get(key)
+        if isinstance(raw, dict):
+            for vals in raw.values():
+                if isinstance(vals, list):
+                    for item in vals:
+                        if isinstance(item, str) and item.strip():
+                            out.add(item.strip().replace("\\", "/").lstrip("./"))
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    out.add(item.strip().replace("\\", "/").lstrip("./"))
+    return out
+
+
 def check_kernel_receipt_staleness(
     affected_benchmarks: dict[str, Any] | None,
     repo_root: Path,
     *,
     allow_stale_receipts: bool = False,
 ) -> dict[str, Any]:
-    """Two-tier kernel receipt staleness gate: hard-fail stale affected receipts unless waived."""
+    """Two-tier kernel receipt staleness gate enforcing §6.3 split-fingerprint & anchor rules."""
     env_waive = os.environ.get("HYBRIDAFD_ALLOW_STALE_RECEIPTS", "").strip().lower() in {"1", "true", "yes"}
     waived = bool(allow_stale_receipts or env_waive)
 
@@ -1287,63 +1397,178 @@ def check_kernel_receipt_staleness(
             "id": "kernel_receipt_staleness",
             "status": "pass",
             "message": "No benchmark receipts affected by changed kernel/tuning files.",
-            "details": {"stale_receipts": [], "waived": waived},
+            "details": {"stale_receipts": [], "blocking_perf_drift_anchors": [], "waived": waived},
         }
 
-    stale: list[dict[str, str]] = []
-    unfingerprinted: list[dict[str, str]] = []
+    from tools.affected_benchmarks import load_catalog_data, verify_receipt_fingerprint
+
+    cat_data = load_catalog_data(repo_root=repo_root)
+    anchor_set = _authoritative_anchor_paths(cat_data)
+
+    # Identify receipts belonging exclusively to `lab_only: true` future-release models
+    # (e.g. 0.3.0 NVFP4 models on a 0.2.0 release branch). On catalog-only profile edits
+    # (zero kernel/tuning/shared_wire files modified), skip lab_only future-release receipts
+    # while keeping full strict enforcement on all public release receipts and all kernel diffs.
+    public_model_receipts: set[str] = set()
+    lab_only_model_receipts: set[str] = set()
+    for m in cat_data.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        bucket = lab_only_model_receipts if bool(m.get("lab_only", False)) else public_model_receipts
+        for rpath in m.get("measured_receipts") or []:
+            if isinstance(rpath, str) and rpath.strip():
+                bucket.add(rpath.strip().replace("\\", "/").lstrip("./"))
+    for vals in (cat_data.get("lab_anchor_receipts") or {}).values() if isinstance(cat_data.get("lab_anchor_receipts"), dict) else []:
+        if isinstance(vals, list):
+            for rpath in vals:
+                if isinstance(rpath, str) and rpath.strip():
+                    lab_only_model_receipts.add(rpath.strip().replace("\\", "/").lstrip("./"))
+    lab_only_exclusive = lab_only_model_receipts - public_model_receipts
+    changed_norm = {
+        str(p).strip().replace("\\", "/").lstrip("./")
+        for p in (affected_benchmarks.get("changed_files") or [])
+        if str(p).strip()
+    }
+    catalog_only_edit = bool(changed_norm) and changed_norm == {"models/catalog.json"}
+    skipped_lab_only: list[str] = []
+
+    # Identify every (quant_family, host_class) pair that ALREADY has >= 1 fresh split-fingerprinted
+    # authoritative anchor on disk (§6.3: "re-verify goldens and one anchor per host class").
+    fresh_anchor_classes: set[tuple[str, tuple[str, ...]]] = set()
+    for anchor_rel in sorted(anchor_set):
+        ap = repo_root / anchor_rel
+        if not ap.is_file():
+            continue
+        a_obj, a_err = _load_json_safe(ap)
+        if a_err or a_obj is None:
+            continue
+        a_ver = verify_receipt_fingerprint(
+            a_obj,
+            repo_root=repo_root,
+            catalog_data=cat_data,
+            filename=ap.name,
+            receipt_rel=anchor_rel,
+        )
+        if (
+            a_ver.get("ok") is True
+            and not a_ver.get("legacy_fingerprint", True)
+            and a_ver.get("numerics_ok") is True
+            and a_ver.get("performance_ok") is True
+            and a_ver.get("quant")
+        ):
+            a_chips = tuple(sorted(str(c) for c in (a_ver.get("chips") or []) if str(c).strip()))
+            fresh_anchor_classes.add((str(a_ver["quant"]), a_chips))
+
+    stale: list[dict[str, Any]] = []
+    blocking_perf_anchors: list[dict[str, Any]] = []
+    perf_drift: list[dict[str, Any]] = []
+    unfingerprinted: list[dict[str, Any]] = []
     checked_v1 = 0
     for item in affected_receipts:
-        rel = str(item.get("path") or "")
+        rel = str(item.get("path") or "").strip().lstrip("./")
         quant = str(item.get("quant") or "")
+        if catalog_only_edit and rel in lab_only_exclusive:
+            skipped_lab_only.append(rel)
+            continue
         rp = repo_root / rel
         obj, err = _load_json_safe(rp)
         if err or obj is None or obj.get("schema") != BENCHMARK_SCHEMA:
             continue
         checked_v1 += 1
-        current = str(fingerprints.get(quant) or "")
-        recorded = _extract_receipt_kfp(obj)
-        reverified = _extract_reverified_kfp(obj)
-        if not recorded and not reverified:
+        ver = verify_receipt_fingerprint(
+            obj,
+            repo_root=repo_root,
+            catalog_data=cat_data,
+            filename=rp.name,
+            receipt_rel=rel,
+        )
+        current = str(ver.get("expected_short_fingerprint") or fingerprints.get(quant) or "")
+        chips_list = sorted(str(c) for c in (ver.get("chips") or []) if str(c).strip())
+        chips_tuple = tuple(chips_list)
+        host_class = ",".join(chips_list) or "unknown"
+        is_anchor = rel in anchor_set
+        eff_quant = str(ver.get("quant") or quant)
+
+        if ver["status"] == "unfingerprinted":
             unfingerprinted.append(
                 {
                     "path": rel,
-                    "quant": quant,
+                    "quant": eff_quant,
+                    "chips": chips_list,
+                    "anchor": is_anchor,
                     "recorded_fingerprint": "(missing)",
                     "current_fingerprint": current,
                 }
             )
             continue
-        is_fresh = bool(
-            current
-            and (
-                (recorded and (recorded == current or recorded.startswith(current) or current.startswith(recorded)))
-                or (reverified and (reverified == current or reverified.startswith(current) or current.startswith(reverified)))
-            )
-        )
-        if not is_fresh:
+        if ver["status"] == "performance_only_drift":
+            host_class_cleared = (eff_quant, chips_tuple) in fresh_anchor_classes
+            entry = {
+                "path": rel,
+                "quant": eff_quant,
+                "chips": chips_list,
+                "host_class": host_class,
+                "anchor": is_anchor,
+                "host_class_anchor_verified": host_class_cleared,
+                "status": "performance_only_drift",
+                "drift_class": "performance_only_drift",
+                "recorded_numerics_fingerprint": ver.get("recorded_numerics_fingerprint"),
+                "current_numerics_fingerprint": ver.get("expected_short_numerics_fingerprint"),
+                "recorded_performance_fingerprint": ver.get("recorded_performance_fingerprint"),
+                "current_performance_fingerprint": ver.get("expected_short_performance_fingerprint"),
+                "recorded_fingerprint": ver.get("recorded_fingerprint") or "(missing)",
+                "current_fingerprint": current,
+            }
+            if is_anchor and not host_class_cleared:
+                blocking_perf_anchors.append(entry)
+            else:
+                perf_drift.append(entry)
+            continue
+        if not ver["ok"]:
             stale.append(
                 {
                     "path": rel,
-                    "quant": quant,
-                    "recorded_fingerprint": recorded or reverified or "(missing)",
+                    "quant": eff_quant,
+                    "chips": chips_list,
+                    "host_class": host_class,
+                    "anchor": is_anchor,
+                    "status": ver.get("status") or "stale",
+                    "drift_class": ver.get("drift_class") or "unknown",
+                    "diff_change_class": item.get("change_class") or affected_benchmarks.get("change_class"),
+                    "legacy_fingerprint": bool(ver.get("legacy_fingerprint", True)),
+                    "recorded_fingerprint": ver.get("recorded_fingerprint") or ver.get("reverified_fingerprint") or "(missing)",
                     "current_fingerprint": current,
+                    "recorded_numerics_fingerprint": ver.get("recorded_numerics_fingerprint"),
+                    "current_numerics_fingerprint": ver.get("expected_short_numerics_fingerprint"),
                 }
             )
 
-    if not stale:
-        if unfingerprinted:
+    if not stale and not blocking_perf_anchors:
+        if perf_drift or unfingerprinted:
+            parts: list[str] = []
+            if perf_drift:
+                parts.append(
+                    f"{len(perf_drift)} affected receipt(s) have Class E performance_only_drift "
+                    f"(numerics_fingerprint matches; golden check + 1 anchor per host class policy)"
+                )
+            if unfingerprinted:
+                parts.append(f"{len(unfingerprinted)} legacy pre-fingerprint receipt(s) lack kernel_fingerprint")
             return {
                 "id": "kernel_receipt_staleness",
                 "status": "warn",
-                "message": (
-                    f"All fingerprinted affected receipt(s) match current kernel_fingerprint(s); "
-                    f"{len(unfingerprinted)} legacy pre-fingerprint receipt(s) lack kernel_fingerprint."
+                "message": "; ".join(parts) + ".",
+                "fix": (
+                    "Run golden check + one performance anchor per host class for Class E performance drift "
+                    "(full re-certification is not required when numerics_fingerprint matches)."
+                    if perf_drift
+                    else "Attach kernel_fingerprint when next refreshing legacy pre-fingerprint receipts."
                 ),
-                "fix": "Attach kernel_fingerprint when next refreshing legacy pre-fingerprint receipts.",
                 "details": {
                     "checked_receipts": checked_v1,
+                    "change_class": affected_benchmarks.get("change_class"),
                     "stale_receipts": [],
+                    "blocking_perf_drift_anchors": [],
+                    "performance_only_drift_receipts": perf_drift,
                     "unfingerprinted_receipts": unfingerprinted,
                     "waived": waived,
                 },
@@ -1352,27 +1577,60 @@ def check_kernel_receipt_staleness(
             "id": "kernel_receipt_staleness",
             "status": "pass",
             "message": f"All {checked_v1} affected benchmark receipt(s) match current kernel_fingerprint(s).",
-            "details": {"checked_receipts": checked_v1, "stale_receipts": [], "waived": waived},
+            "details": {
+                "checked_receipts": checked_v1,
+                "change_class": affected_benchmarks.get("change_class"),
+                "stale_receipts": [],
+                "blocking_perf_drift_anchors": [],
+                "performance_only_drift_receipts": [],
+                "waived": waived,
+            },
         }
+
+    msg_parts: list[str] = []
+    if stale:
+        msg_parts.append(f"{len(stale)} affected receipt(s) have stale numerics/kernel fingerprint")
+    if blocking_perf_anchors:
+        msg_parts.append(
+            f"{len(blocking_perf_anchors)} authoritative anchor receipt(s) have Class E performance_only_drift "
+            f"with no fresh re-verified anchor in their (quant, host_class)"
+        )
+    summary_msg = "; ".join(msg_parts)
 
     if waived:
         return {
             "id": "kernel_receipt_staleness",
             "status": "warn",
             "message": (
-                f"{len(stale)} affected receipt(s) have stale kernel_fingerprint (waived via "
+                f"{summary_msg} (waived via "
                 f"{'--allow-stale-receipts' if allow_stale_receipts else 'HYBRIDAFD_ALLOW_STALE_RECEIPTS=1'})."
             ),
-            "fix": "Refresh affected receipts before release.",
-            "details": {"stale_receipts": stale, "waived": True},
+            "fix": "Refresh affected receipts / re-verify one anchor per host class before release.",
+            "details": {
+                "change_class": affected_benchmarks.get("change_class"),
+                "stale_receipts": stale,
+                "blocking_perf_drift_anchors": blocking_perf_anchors,
+                "performance_only_drift_receipts": perf_drift,
+                "waived": True,
+            },
         }
 
     return {
         "id": "kernel_receipt_staleness",
         "status": "fail",
-        "message": f"{len(stale)} affected v2 receipt(s) have stale kernel_fingerprint after kernel/tuning edit.",
-        "fix": "Refresh affected receipts with updated kernel_fingerprint, or waive with `--allow-stale-receipts` / `HYBRIDAFD_ALLOW_STALE_RECEIPTS=1` (PR label `receipt-refresh-deferred`).",
-        "details": {"stale_receipts": stale, "waived": False},
+        "message": f"{summary_msg} after kernel/tuning edit.",
+        "fix": (
+            "Re-certify stale numerics receipts and re-verify goldens + at least one authoritative anchor "
+            "per affected (quant, host_class) for Class E performance drift, or waive with "
+            "`--allow-stale-receipts` / `HYBRIDAFD_ALLOW_STALE_RECEIPTS=1` (PR label `receipt-refresh-deferred`)."
+        ),
+        "details": {
+            "change_class": affected_benchmarks.get("change_class"),
+            "stale_receipts": stale,
+            "blocking_perf_drift_anchors": blocking_perf_anchors,
+            "performance_only_drift_receipts": perf_drift,
+            "waived": False,
+        },
     }
 
 
@@ -1425,42 +1683,110 @@ def check_receipt_lane(
             )
             continue
 
-        # 1. Strict schema validation (dashboard/validate_receipt.py --strict if present)
-        if validator.is_file():
+        is_anchor = _is_anchor_receipt(obj, rpath, repo_root)
+        is_standalone = obj.get("schema") == STANDALONE_BASELINE_SCHEMA
+
+        # Reject any non-standalone schema placed under benchmarks/baselines/ (never skip strict checks by path!)
+        if _is_under_baselines_dir(rpath) and not is_standalone:
+            checks.append(
+                {
+                    "id": f"baseline_schema:{rpath.name}",
+                    "status": "fail",
+                    "message": (
+                        f"{rel}: file under benchmarks/baselines/ must declare "
+                        f"schema={STANDALONE_BASELINE_SCHEMA!r} (got {obj.get('schema')!r})."
+                    ),
+                    "fix": (
+                        f"Move hybrid receipts to benchmarks/receipts/ or set schema={STANDALONE_BASELINE_SCHEMA!r} "
+                        "for standalone baselines."
+                    ),
+                }
+            )
+
+        # 1a. Tier 0 fail-closed receipt & standalone-baseline validator (bench/validate_receipts.py)
+        tier0_val = repo_root / "bench" / "validate_receipts.py"
+        if tier0_val.is_file():
             proc = run_fn(
-                [sys.executable, str(validator), "--strict", str(rpath)],
+                [sys.executable, str(tier0_val), str(rpath)],
                 cwd=str(repo_root),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
             )
+            if proc.returncode == 0:
+                t0_status = "pass"
+                t0_msg = f"{rel}: Tier 0 fail-closed validator passed."
+                t0_fix = ""
+            elif proc.returncode == 2:
+                # Soft warning (exit 2) blocks preflight on anchor receipts; advisory on non-anchors.
+                t0_status = "fail" if is_anchor else "warn"
+                t0_msg = (
+                    f"{rel}: Tier 0 anchor receipt soft warning (exit 2) blocks preflight."
+                    if is_anchor
+                    else f"{rel}: Tier 0 non-anchor receipt soft warning (exit 2)."
+                )
+                t0_fix = (
+                    "Resolve soft warnings on anchor receipts (exit code 2 blocks preflight on anchors)."
+                    if is_anchor
+                    else ""
+                )
+            else:
+                t0_status = "fail"
+                t0_msg = f"{rel}: Tier 0 fail-closed validator failed (exit {proc.returncode})."
+                t0_fix = f"Run `python3 bench/validate_receipts.py {rel}` and resolve all Tier 0 failures."
             checks.append(
                 {
-                    "id": f"validate_receipt:{rpath.name}",
-                    "status": "pass" if proc.returncode == 0 else "fail",
-                    "message": (
-                        f"{rel}: validate_receipt.py --strict passed."
-                        if proc.returncode == 0
-                        else f"{rel}: validate_receipt.py --strict failed."
-                    ),
-                    "fix": "" if proc.returncode == 0 else "Fix schema errors against dashboard/SCHEMA.md.",
-                    "details": {"output": (proc.stdout + "\n" + proc.stderr).strip()[:2000]},
-                }
-            )
-        else:
-            errs = _basic_receipt_errors(obj)
-            checks.append(
-                {
-                    "id": f"validate_receipt:{rpath.name}",
-                    "status": "fail" if errs else "pass",
-                    "message": f"{rel}: {'; '.join(errs)}" if errs else f"{rel}: {BENCHMARK_SCHEMA} schema OK.",
-                    "fix": "Fix missing required receipt fields." if errs else "",
+                    "id": f"tier0_validate_receipt:{rpath.name}",
+                    "status": t0_status,
+                    "message": t0_msg,
+                    "fix": t0_fix,
+                    "details": {
+                        "anchor": is_anchor,
+                        "mode": "standalone" if is_standalone else "hybrid",
+                        "exit_code": proc.returncode,
+                        "output": (proc.stdout + "\n" + proc.stderr).strip()[:2000],
+                    },
                 }
             )
 
+        # 1b. Strict dashboard schema validation (hybrid receipts)
+        if not is_standalone:
+            if validator.is_file():
+                proc = run_fn(
+                    [sys.executable, str(validator), "--strict", str(rpath)],
+                    cwd=str(repo_root),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                checks.append(
+                    {
+                        "id": f"validate_receipt:{rpath.name}",
+                        "status": "pass" if proc.returncode == 0 else "fail",
+                        "message": (
+                            f"{rel}: validate_receipt.py --strict passed."
+                            if proc.returncode == 0
+                            else f"{rel}: validate_receipt.py --strict failed."
+                        ),
+                        "fix": "" if proc.returncode == 0 else "Fix schema errors against dashboard/SCHEMA.md.",
+                        "details": {"output": (proc.stdout + "\n" + proc.stderr).strip()[:2000]},
+                    }
+                )
+            else:
+                errs = _basic_receipt_errors(obj)
+                checks.append(
+                    {
+                        "id": f"validate_receipt:{rpath.name}",
+                        "status": "fail" if errs else "pass",
+                        "message": f"{rel}: {'; '.join(errs)}" if errs else f"{rel}: {BENCHMARK_SCHEMA} schema OK.",
+                        "fix": "Fix missing required receipt fields." if errs else "",
+                    }
+                )
+
         # 2. Gate 5 roofline verification (bench/gate5_roofline.py if present, else inline memory/roofline guard)
-        if gate5.is_file():
+        if not is_standalone and gate5.is_file():
             g5_cmd = [sys.executable, str(gate5), "--receipt", str(rpath)]
             receipts_dir = repo_root / "benchmarks" / "receipts"
             if receipts_dir.is_dir() and rpath.parent.resolve() == receipts_dir.resolve():
@@ -1473,24 +1799,41 @@ def check_receipt_lane(
                 text=True,
                 check=False,
             )
-            # Gate 5 exit codes: 0 = pass, 2 = soft warn (non-blocking), 1 = hard fail
-            status = "pass" if proc.returncode == 0 else ("warn" if proc.returncode == 2 else "fail")
+            # Gate 5 exit codes: 0 = pass, 2 = soft warn (BLOCKS preflight on anchors, non-blocking on non-anchors), 1 = hard fail
+            if proc.returncode == 0:
+                status = "pass"
+                g5_msg = f"{rel}: Empirical roofline PASS (exit 0)."
+                g5_fix = ""
+            elif proc.returncode == 2:
+                status = "fail" if is_anchor else "warn"
+                g5_msg = (
+                    f"{rel}: Empirical roofline anchor soft warning (exit 2) blocks preflight."
+                    if is_anchor
+                    else f"{rel}: Empirical roofline non-anchor WARN (exit 2)."
+                )
+                g5_fix = (
+                    "Resolve Gate 5 soft warnings on anchor receipts (exit code 2 blocks preflight on anchors)."
+                    if is_anchor
+                    else ""
+                )
+            else:
+                status = "fail"
+                g5_msg = f"{rel}: Empirical roofline FAIL (exit {proc.returncode})."
+                g5_fix = "Resolve hard roofline pathology (swap_mb, reserve_overflows, DVFS droop, or simulated cap)."
             checks.append(
                 {
                     "id": f"gate5_roofline:{rpath.name}",
                     "status": status,
-                    "message": (
-                        f"{rel}: Empirical roofline {status.upper()} (exit {proc.returncode})."
-                    ),
-                    "fix": (
-                        "Resolve hard roofline pathology (swap_mb, reserve_overflows, DVFS droop, or simulated cap)."
-                        if status == "fail"
-                        else ""
-                    ),
-                    "details": {"exit_code": proc.returncode, "output": (proc.stdout + "\n" + proc.stderr).strip()[:2000]},
+                    "message": g5_msg,
+                    "fix": g5_fix,
+                    "details": {
+                        "anchor": is_anchor,
+                        "exit_code": proc.returncode,
+                        "output": (proc.stdout + "\n" + proc.stderr).strip()[:2000],
+                    },
                 }
             )
-        else:
+        elif not is_standalone:
             mt = obj.get("metrics") or {}
             mem = mt.get("memory") or {}
             rf = mt.get("roofline") or {}
@@ -1982,21 +2325,20 @@ def check_tensorfold_pin(
 def compute_kernel_affected_scope(
     target_files: Sequence[Path],
     repo_root: Path,
+    *,
+    base_ref: str | None = "",
 ) -> dict[str, Any] | None:
-    """Compute non-blocking affected-benchmark scope for kernel-lane visibility."""
+    """Compute affected-benchmark scope; fails closed (propagates ValueError/RuntimeError) on invalid catalog/roles."""
     cat_path = repo_root / "models" / "catalog.json"
     if not cat_path.is_file():
         return None
-    try:
-        from tools.affected_benchmarks import compute_affected, load_catalog_data
+    from tools.affected_benchmarks import compute_affected, load_catalog_data
 
-        cat_data = load_catalog_data(catalog_path=cat_path, repo_root=repo_root)
-        if not isinstance(cat_data.get("kernel_deps"), dict):
-            return None
-        rel_files = [_rel_display(p, repo_root) for p in target_files]
-        return compute_affected(rel_files, repo_root=repo_root, catalog_data=cat_data)
-    except Exception:
+    cat_data = load_catalog_data(catalog_path=cat_path, repo_root=repo_root)
+    if not isinstance(cat_data.get("kernel_deps"), dict):
         return None
+    rel_files = [_rel_display(p, repo_root) for p in target_files]
+    return compute_affected(rel_files, repo_root=repo_root, catalog_data=cat_data, base_ref=str(base_ref or ""))
 
 
 def _active_public_catalog_receipts(repo_root: Path) -> list[Path]:
@@ -2053,11 +2395,11 @@ def check_kernel_lane(
             check_receipt_lane(receipt_files, repo_root, require_real=require_real, check_tiles=True, run_fn=run_fn)
         )
 
-    # Locate candidate proof/receipt JSON files
+    # Locate candidate proof/receipt JSON files (exclude retired benchmarks/archive/)
     json_candidates: list[Path] = []
     seen: set[Path] = set()
     for p in [*receipt_files, *target_files]:
-        if p.is_file() and p.suffix.lower() == ".json":
+        if p.is_file() and p.suffix.lower() == ".json" and not _is_archived_benchmark(p):
             rp = p.resolve()
             if rp not in seen:
                 seen.add(rp)
@@ -2074,8 +2416,12 @@ def check_kernel_lane(
         obj, err = _load_json_safe(jp)
         if err or obj is None:
             continue
-        # Only evaluate receipt or parity-cost proof JSONs (skip unrelated configs like catalog.json)
-        is_receipt = obj.get("schema") == BENCHMARK_SCHEMA
+        # Only evaluate hybrid benchmark receipts or explicit parity-cost proof JSONs
+        # (skip unrelated configs like catalog.json and standalone baselines without batch_points).
+        schema_val = obj.get("schema")
+        if schema_val == STANDALONE_BASELINE_SCHEMA and "batch_points" not in obj and "points" not in obj:
+            continue
+        is_receipt = schema_val == BENCHMARK_SCHEMA
         is_proof = (
             "batch_points" in obj
             or "points" in obj
@@ -2282,8 +2628,23 @@ def check_naming_and_jargon_hygiene(repo_root: Path) -> dict[str, Any]:
 
 
 def check_release_version_consistency(repo_root: Path) -> dict[str, Any]:
-    """Verify pyproject.toml, cli/__init__.py, models/catalog.json, and CHANGELOG.md agree on release version."""
+    """Verify VERSION, build.zig.zon, metal/common/version.zig, pyproject.toml, cli/__init__.py, models/catalog.json, CHANGELOG.md, and native binaries agree on release version."""
     found: dict[str, str | None] = {}
+
+    ver_file = repo_root / "VERSION"
+    if ver_file.is_file():
+        v_txt = ver_file.read_text(encoding="utf-8").strip()
+        found["VERSION"] = v_txt if re.fullmatch(r"\d+\.\d+\.\d+", v_txt) else None
+
+    bzz_file = repo_root / "build.zig.zon"
+    if bzz_file.is_file():
+        m = re.search(r'\.version\s*=\s*"([^"]+)"', bzz_file.read_text(encoding="utf-8"))
+        found["build.zig.zon"] = m.group(1).strip() if m else None
+
+    vz_file = repo_root / "metal" / "common" / "version.zig"
+    if vz_file.is_file():
+        m = re.search(r'pub const VERSION:\s*\[\]const u8\s*=\s*"([^"]+)"', vz_file.read_text(encoding="utf-8"))
+        found["metal/common/version.zig"] = m.group(1).strip() if m else None
 
     pyproj = repo_root / "pyproject.toml"
     if pyproj.is_file():
@@ -2317,16 +2678,20 @@ def check_release_version_consistency(repo_root: Path) -> dict[str, Any]:
     else:
         found["CHANGELOG.md"] = None
 
-    for nrel, bin_name in (
-        ("metal/afd_moe_worker.zig", "hybridafd-mac-worker"),
-        ("metal/tune_metal.mm", "hybridafd-tune-metal"),
-        ("cuda/tp_rank1_main.cpp", "hybridafd-dsv41-rank1"),
-        ("metal/affine_moe_worker.zig", "hybridafd-metal-affine"),
+    for nrel, bin_name, decoupled_sym in (
+        ("metal/afd_moe_worker.zig", "hybridafd-mac-worker", "common_version.VERSION"),
+        ("metal/tune_metal.mm", "hybridafd-tune-metal", "HYBRIDAFD_VERSION"),
+        ("cuda/tp_rank1_main.cpp", "hybridafd-dsv41-rank1", "HYBRIDAFD_VERSION"),
+        ("metal/affine_moe_worker.zig", "hybridafd-metal-affine", "common_version.VERSION"),
     ):
         npath = repo_root / nrel
         if npath.is_file():
-            m = re.search(rf"{re.escape(bin_name)}\s+(\d+\.\d+\.\d+)\s+\(proto=v", npath.read_text(encoding="utf-8"))
-            found[nrel] = m.group(1).strip() if m else None
+            ntxt = npath.read_text(encoding="utf-8")
+            if decoupled_sym in ntxt:
+                found[nrel] = found.get("VERSION") or found.get("metal/common/version.zig")
+            else:
+                m = re.search(rf"{re.escape(bin_name)}\s+(\d+\.\d+\.\d+)\s+\(proto=v", ntxt)
+                found[nrel] = m.group(1).strip() if m else None
 
     missing = [k for k, v in found.items() if not v]
     distinct = sorted({v for v in found.values() if v})
@@ -2335,7 +2700,7 @@ def check_release_version_consistency(repo_root: Path) -> dict[str, Any]:
             "id": "release_version_consistency",
             "status": "fail",
             "message": f"Release version mismatch across manifests/binaries: {found}",
-            "fix": "Ensure pyproject.toml, cli/__init__.py, models/catalog.json, CHANGELOG.md, and native --version banners declare the exact same SemVer.",
+            "fix": "Ensure VERSION, build.zig.zon, metal/common/version.zig, pyproject.toml, cli/__init__.py, models/catalog.json, CHANGELOG.md, and native --version banners declare the exact same SemVer.",
             "details": {"versions": found},
         }
     return {
@@ -2344,6 +2709,595 @@ def check_release_version_consistency(repo_root: Path) -> dict[str, Any]:
         "message": f"Release version consistent across manifests and native --version banners ({distinct[0]}).",
         "details": {"version": distinct[0]},
     }
+
+
+MAX_PUBLIC_ANCHORS_PER_MODEL = 4
+MAX_PUBLIC_ANCHORS_TOTAL = 16
+
+
+def _parse_semver_tuple(ver: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for seg in str(ver or "0.1.0").strip().lstrip("v").split("."):
+        try:
+            parts.append(int(seg))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def _anchor_model_family_key(model: dict[str, Any]) -> str:
+    """Group sibling quants (e.g. Qwen4 FP8/BF16) under one canonical model-family key."""
+    raw = str(model.get("upstream_repo") or model.get("slug") or "").strip()
+    for suf in ("-FP8", "-BF16", "-FP16", "-MXFP4", "-NVFP4", "-fp8", "-bf16", "-mxfp4", "-nvfp4"):
+        if raw.endswith(suf):
+            return raw[: -len(suf)].lower()
+    return raw.lower()
+
+
+def check_public_anchor_cap(
+    repo_root: Path,
+    *,
+    max_per_model: int = MAX_PUBLIC_ANCHORS_PER_MODEL,
+    max_total: int = MAX_PUBLIC_ANCHORS_TOTAL,
+    enforce_cap: bool | None = None,
+) -> dict[str, Any]:
+    """Enforce public anchor portfolio caps (<= 4 public anchors/model family, <= 16 total).
+
+    - Receipts explicitly marked `"anchor": false` are validated as certified calibration/archive
+      receipts and excluded from the public anchor counts.
+    - Models marked `"lab_only": true` are excluded from public anchor counts.
+    - Optional catalog-level `anchor_receipts` lists override the default `measured_receipts`
+      anchor set (still honoring receipt-level `"anchor": false`).
+    - Full portfolio enforcement (`<= 4/model`, `<= 16 total`) activates automatically when
+      `catalog.release.version >= 0.3.0` (or `enforce_cap=True`). For earlier releases (< 0.3.0),
+      `"anchor"` boolean types are validated everywhere and `<= 4/model` is enforced on models
+      declaring `public_release >= 0.3.0` without breaking historical v0.1.0/v0.2.0 catalogs.
+    """
+    cat_path = repo_root / "models" / "catalog.json"
+    if not cat_path.is_file():
+        return {
+            "id": "public_anchor_cap",
+            "status": "skipped",
+            "message": "Public anchor cap check skipped (models/catalog.json absent).",
+        }
+
+    cat_doc, err = _load_json_safe(cat_path)
+    if err is not None or cat_doc is None:
+        return {
+            "id": "public_anchor_cap",
+            "status": "fail",
+            "message": f"Cannot evaluate public anchor cap: invalid models/catalog.json ({err}).",
+            "fix": "Fix JSON syntax in models/catalog.json.",
+        }
+
+    rel_str = str((cat_doc.get("release") or {}).get("version") or "0.1.0").strip().lstrip("v")
+    rel_ver = _parse_semver_tuple(rel_str)
+    strict_cap = (rel_ver >= (0, 3, 0)) if enforce_cap is None else bool(enforce_cap)
+
+    violations: list[str] = []
+    anchors_by_family: dict[str, list[str]] = {}
+    non_anchors_by_family: dict[str, list[str]] = {}
+    enforced_families: set[str] = set()
+    all_enforced_anchors: set[str] = set()
+    standalone_anchors: list[str] = []
+    slug_to_scope: dict[str, tuple[str, bool, bool]] = {}  # slug -> (fam, in_cap_scope, excluded_lab_or_future)
+
+    # When top-level authoritative `anchor_receipts` registry is present in models/catalog.json (D7),
+    # it is 100% authoritative for portfolio anchor counting and overrides receipt-level `anchor` flags.
+    top_anchor_registry = cat_doc.get("anchor_receipts")
+    if isinstance(top_anchor_registry, dict) and top_anchor_registry:
+        seen_top: set[str] = set()
+        for fam_key, raw_paths in top_anchor_registry.items():
+            fam = str(fam_key).strip()
+            if not fam:
+                violations.append("models/catalog.json: anchor_receipts contains empty family key.")
+                continue
+            if not isinstance(raw_paths, list) or not raw_paths or not all(isinstance(p, str) and p.strip() for p in raw_paths):
+                violations.append(f"models/catalog.json: anchor_receipts.{fam} must be a non-empty list of paths.")
+                continue
+            enforced_families.add(fam)
+            for raw_p in raw_paths:
+                rrel = raw_p.strip().replace("\\", "/").lstrip("./")
+                if rrel in seen_top:
+                    violations.append(f"models/catalog.json: duplicate anchor_receipts entry {rrel!r}.")
+                    continue
+                seen_top.add(rrel)
+                anchors_by_family.setdefault(fam, []).append(rrel)
+                all_enforced_anchors.add(rrel)
+                if rrel.startswith("benchmarks/baselines/"):
+                    standalone_anchors.append(rrel)
+                rp = repo_root / rrel
+                if rp.is_file():
+                    robj, rerr = _load_json_safe(rp)
+                    if rerr is None and isinstance(robj, dict) and "anchor" in robj and not isinstance(robj["anchor"], bool):
+                        violations.append(
+                            f"{rrel}: optional field 'anchor' must be a boolean (got {type(robj['anchor']).__name__})."
+                        )
+    else:
+        for m in cat_doc.get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            slug = str(m.get("slug") or "<unknown>")
+            fam = _anchor_model_family_key(m)
+            if bool(m.get("lab_only", False)):
+                slug_to_scope[slug] = (fam, False, True)
+                continue
+            m_rel = _parse_semver_tuple(str(m.get("public_release", "0.1.0")))
+            if strict_cap and m_rel > rel_ver:
+                slug_to_scope[slug] = (fam, False, True)
+                continue
+            in_cap_scope = strict_cap or (m_rel >= (0, 3, 0))
+            slug_to_scope[slug] = (fam, in_cap_scope, False)
+            if in_cap_scope:
+                enforced_families.add(fam)
+
+            raw_anchor_list = m.get("anchor_receipts")
+            catalog_anchor_set: set[str] | None = None
+            if raw_anchor_list is not None:
+                if not isinstance(raw_anchor_list, list) or not all(isinstance(x, str) and x.strip() for x in raw_anchor_list):
+                    violations.append(f"models/catalog.json ({slug}): anchor_receipts must be a list of non-empty strings.")
+                    continue
+                catalog_anchor_set = {str(x).strip().lstrip("./") for x in raw_anchor_list}
+
+            receipt_rels: list[str] = []
+            seen_m: set[str] = set()
+            for raw_r in list(m.get("measured_receipts") or []) + (list(raw_anchor_list) if isinstance(raw_anchor_list, list) else []):
+                norm_r = str(raw_r).strip().lstrip("./")
+                if norm_r and norm_r not in seen_m:
+                    seen_m.add(norm_r)
+                    receipt_rels.append(norm_r)
+
+            for rrel in receipt_rels:
+                rp = repo_root / rrel
+                rec_anchor: Any = None
+                if rp.is_file():
+                    robj, rerr = _load_json_safe(rp)
+                    if rerr is None and isinstance(robj, dict) and "anchor" in robj:
+                        rec_anchor = robj["anchor"]
+                        if not isinstance(rec_anchor, bool):
+                            violations.append(
+                                f"{rrel}: optional field 'anchor' must be a boolean (got {type(rec_anchor).__name__})."
+                            )
+                            continue
+
+                if rec_anchor is False:
+                    is_anchor = False
+                elif catalog_anchor_set is not None:
+                    is_anchor = rrel in catalog_anchor_set
+                else:
+                    is_anchor = True
+
+                if is_anchor:
+                    if rrel not in anchors_by_family.setdefault(fam, []):
+                        anchors_by_family[fam].append(rrel)
+                    if in_cap_scope:
+                        all_enforced_anchors.add(rrel)
+                else:
+                    if rrel not in non_anchors_by_family.setdefault(fam, []):
+                        non_anchors_by_family[fam].append(rrel)
+
+        # Also count active public standalone baselines under benchmarks/baselines/*.json
+        bl_dir = repo_root / "benchmarks" / "baselines"
+        if bl_dir.is_dir():
+            for bp in sorted(bl_dir.glob("*.json")):
+                brel = _rel_display(bp, repo_root)
+                bobj, berr = _load_json_safe(bp)
+                if berr is not None or not isinstance(bobj, dict):
+                    continue
+                if bobj.get("schema") != STANDALONE_BASELINE_SCHEMA:
+                    violations.append(
+                        f"{brel}: file under benchmarks/baselines/ must declare schema={STANDALONE_BASELINE_SCHEMA!r} (got {bobj.get('schema')!r})."
+                    )
+                    continue
+                rec_anchor = None
+                if "anchor" in bobj:
+                    rec_anchor = bobj["anchor"]
+                    if not isinstance(rec_anchor, bool):
+                        violations.append(
+                            f"{brel}: optional field 'anchor' must be a boolean (got {type(rec_anchor).__name__})."
+                        )
+                        continue
+                bmodel = bobj.get("model") if isinstance(bobj.get("model"), dict) else {}
+                bslug = str(bmodel.get("slug") or bobj.get("model_slug") or "").strip()
+                if bslug in slug_to_scope:
+                    bfam, b_in_scope, b_excluded = slug_to_scope[bslug]
+                    if b_excluded:
+                        continue
+                else:
+                    bfam = _anchor_model_family_key({"slug": bslug or bp.stem, "upstream_repo": bmodel.get("hf_repo") or ""})
+                    b_in_scope = strict_cap
+                    if b_in_scope:
+                        enforced_families.add(bfam)
+
+                if rec_anchor is False:
+                    if brel not in non_anchors_by_family.setdefault(bfam, []):
+                        non_anchors_by_family[bfam].append(brel)
+                else:
+                    if brel not in anchors_by_family.setdefault(bfam, []):
+                        anchors_by_family[bfam].append(brel)
+                    if b_in_scope:
+                        all_enforced_anchors.add(brel)
+                        standalone_anchors.append(brel)
+
+    for fam in sorted(enforced_families):
+        fam_anchors = anchors_by_family.get(fam, [])
+        if len(fam_anchors) > max_per_model:
+            violations.append(
+                f"Model family '{fam}' has {len(fam_anchors)} public anchor(s), exceeding cap <= {max_per_model} "
+                f"(mark extra calibration/archive receipts with '\"anchor\": false')."
+            )
+
+    if strict_cap and len(all_enforced_anchors) > max_total:
+        violations.append(
+            f"Total active public anchors ({len(all_enforced_anchors)}) exceeds cap <= {max_total} "
+            f"across {len(enforced_families)} model family(ies)."
+        )
+
+    lab_anchors_by_family: dict[str, list[str]] = {}
+    raw_lab_anchors = cat_doc.get("lab_anchor_receipts")
+    if isinstance(raw_lab_anchors, dict):
+        for fam_key, raw_paths in raw_lab_anchors.items():
+            fam = str(fam_key).strip()
+            if not fam or not isinstance(raw_paths, list):
+                continue
+            lab_anchors_by_family[fam] = [
+                str(p).strip().replace("\\", "/").lstrip("./")
+                for p in raw_paths
+                if isinstance(p, str) and p.strip()
+            ]
+
+    details = {
+        "release_version": rel_str,
+        "strict_portfolio_cap": strict_cap,
+        "max_per_model": max_per_model,
+        "max_total": max_total,
+        "enforced_anchor_total": len(all_enforced_anchors),
+        "standalone_anchor_count": len(standalone_anchors),
+        "anchors_by_family": {k: len(v) for k, v in sorted(anchors_by_family.items()) if k in enforced_families},
+        "lab_anchors_by_family": {k: len(v) for k, v in sorted(lab_anchors_by_family.items()) if v},
+        "lab_anchor_total": sum(len(v) for v in lab_anchors_by_family.values()),
+        "non_anchors_by_family": {k: len(v) for k, v in sorted(non_anchors_by_family.items()) if v},
+    }
+    if violations:
+        return {
+            "id": "public_anchor_cap",
+            "status": "fail",
+            "message": f"Public anchor cap violated ({len(violations)} violation(s)).",
+            "fix": f"Keep <= {max_per_model} public anchors per model family and <= {max_total} total public anchors (mark calibration/archive receipts with '\"anchor\": false').",
+            "details": {**details, "violations": violations},
+        }
+    return {
+        "id": "public_anchor_cap",
+        "status": "pass",
+        "message": (
+            f"Public anchor cap passed ({len(all_enforced_anchors)}/{max_total} total across "
+            f"{len(enforced_families)} family(ies), all <= {max_per_model}/model)."
+            if strict_cap
+            else f"Public anchor cap passed for v0.3.0+ models ({len(all_enforced_anchors)} anchors across "
+            f"{len(enforced_families)} v0.3.0+ family(ies), all <= {max_per_model}/model; full <= {max_total} cap activates at release 0.3.0)."
+        ),
+        "details": details,
+    }
+
+
+def check_anchor_receipts_tier0(
+    repo_root: Path,
+    *,
+    allow_stale_receipts: bool = False,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Run Tier 0 fail-closed validator across all authoritative D7 anchor receipts & baselines.
+
+    Strictly fail-closed:
+      - Reads the operator-owned `models/catalog.json["anchor_receipts"]` registry.
+      - NEVER returns `"skipped"` if `anchor_receipts` is missing/empty, zero anchors resolve,
+        `bench/validate_receipts.py` is absent, or any registered anchor file is missing on disk.
+      - Passes `--check-fingerprints` whenever `not allow_stale_receipts` and `models/catalog.json`
+        declares `kernel_deps` + `kernel_dep_roles`, so un-reverified anchor `performance_only_drift`
+        (exit 2) or `numerics_drift` (exit 1) directly blocks Tier 0.
+      - Both hard failures (exit code 1) and soft warnings (exit code 2) on anchor receipts block preflight.
+    """
+    env_waive = os.environ.get("HYBRIDAFD_ALLOW_STALE_RECEIPTS", "").strip().lower() in {"1", "true", "yes"}
+    waived_stale = bool(allow_stale_receipts or env_waive)
+
+    vr_script = repo_root / "bench" / "validate_receipts.py"
+    if not vr_script.is_file():
+        return {
+            "id": "anchor_receipts_tier0",
+            "status": "fail",
+            "message": "Tier 0 anchor receipt check failed closed (bench/validate_receipts.py missing).",
+            "fix": "Ensure bench/validate_receipts.py is present in the repository.",
+        }
+
+    from bench.validate_receipts import load_authoritative_anchor_registry
+
+    registry, reg_err = load_authoritative_anchor_registry(repo_root)
+    if reg_err is not None:
+        return {
+            "id": "anchor_receipts_tier0",
+            "status": "fail",
+            "message": f"Tier 0 anchor receipt check failed closed: {reg_err}.",
+            "fix": "Fix the authoritative top-level anchor_receipts registry in models/catalog.json.",
+            "details": {"error": reg_err},
+        }
+    if not registry:
+        return {
+            "id": "anchor_receipts_tier0",
+            "status": "fail",
+            "message": "Tier 0 anchor receipt check failed closed (models/catalog.json missing non-empty top-level anchor_receipts registry).",
+            "fix": "Populate the authoritative top-level anchor_receipts registry in models/catalog.json.",
+            "details": {"checked": 0, "registered": 0},
+        }
+
+    # Enable --check-fingerprints whenever not waived and catalog declares kernel_deps + kernel_dep_roles
+    cat_obj, _ = _load_json_safe(repo_root / "models" / "catalog.json")
+    check_fp = (
+        not waived_stale
+        and isinstance(cat_obj, dict)
+        and isinstance(cat_obj.get("kernel_deps"), dict)
+        and isinstance(cat_obj.get("kernel_dep_roles"), dict)
+    )
+
+    existing_anchor_files: list[Path] = []
+    missing_anchor_paths: list[str] = []
+    for rel in sorted(registry):
+        fp = repo_root / rel
+        if fp.is_file():
+            existing_anchor_files.append(fp)
+        else:
+            missing_anchor_paths.append(rel)
+
+    parsed: dict[str, Any] | None = None
+    proc_rc = 0
+    if existing_anchor_files:
+        cmd = [sys.executable, str(vr_script), "--json"]
+        if check_fp:
+            cmd.append("--check-fingerprints")
+        cmd.extend(str(p) for p in existing_anchor_files)
+        proc = run_fn(
+            cmd,
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        proc_rc = proc.returncode
+        try:
+            raw = json.loads(proc.stdout)
+            if isinstance(raw, dict):
+                parsed = raw
+        except Exception:
+            parsed = None
+
+    if (
+        not missing_anchor_paths
+        and existing_anchor_files
+        and proc_rc == 0
+        and parsed is not None
+        and parsed.get("ok") is True
+        and int(parsed.get("warned") or 0) == 0
+    ):
+        return {
+            "id": "anchor_receipts_tier0",
+            "status": "pass",
+            "message": f"Tier 0 fail-closed validator passed on all {len(existing_anchor_files)} authoritative anchor receipt(s)/baseline(s).",
+            "details": {
+                "registered": len(registry),
+                "checked": len(existing_anchor_files),
+                "missing_anchors": [],
+                "exit_code": 0,
+            },
+        }
+
+    # §6.3 alignment with check_kernel_receipt_staleness(): if an anchor's ONLY Tier 0 issue is
+    # `kernel_fingerprint_perf_drift` (exit 2, zero other warnings/failures) AND >= 1 authoritative
+    # anchor in the same (quant_family, host_class) has fresh split numerics + performance fingerprints
+    # and clean Tier 0 pass, downgrade sibling perf-drift anchors to non-blocking `warn`.
+    if (
+        check_fp
+        and not missing_anchor_paths
+        and existing_anchor_files
+        and proc_rc == 2
+        and parsed is not None
+        and parsed.get("ok") is True
+        and int(parsed.get("failed") or 0) == 0
+        and isinstance(parsed.get("results"), list)
+        and len(parsed["results"]) == len(existing_anchor_files)
+    ):
+        from tools.affected_benchmarks import verify_receipt_fingerprint
+
+        results_by_name: dict[str, dict[str, Any]] = {}
+        results_aligned = True
+        for res_item in parsed["results"]:
+            if not isinstance(res_item, dict):
+                results_aligned = False
+                break
+            r_name = res_item.get("name")
+            if not isinstance(r_name, str) or not r_name.strip():
+                results_aligned = False
+                break
+            norm_name = r_name.strip().replace("\\", "/")
+            if norm_name in results_by_name:
+                results_aligned = False
+                break
+            results_by_name[norm_name] = res_item
+
+        anchor_by_rel: dict[str, Path] = {
+            _rel_display(fp, repo_root).replace("\\", "/"): fp for fp in existing_anchor_files
+        }
+        if results_aligned and set(results_by_name.keys()) == set(anchor_by_rel.keys()):
+            fresh_anchor_classes: set[tuple[str, tuple[str, ...]]] = set()
+            anchor_ver_by_rel: dict[str, dict[str, Any]] = {}
+            for rel_a, fp in anchor_by_rel.items():
+                res_item = results_by_name[rel_a]
+                a_obj, a_err = _load_json_safe(fp)
+                if a_err or a_obj is None:
+                    continue
+                a_ver = verify_receipt_fingerprint(
+                    a_obj,
+                    repo_root=repo_root,
+                    catalog_data=cat_obj,
+                    filename=fp.name,
+                    receipt_rel=rel_a,
+                )
+                anchor_ver_by_rel[rel_a] = a_ver
+                if (
+                    res_item.get("ok") is True
+                    and not res_item.get("hard_fails")
+                    and not res_item.get("soft_warns")
+                    and a_ver.get("ok") is True
+                    and not a_ver.get("legacy_fingerprint", True)
+                    and a_ver.get("numerics_ok") is True
+                    and a_ver.get("performance_ok") is True
+                    and a_ver.get("quant")
+                ):
+                    a_chips = tuple(sorted(str(c) for c in (a_ver.get("chips") or []) if str(c).strip()))
+                    fresh_anchor_classes.add((str(a_ver["quant"]), a_chips))
+
+            cleared_siblings: list[dict[str, Any]] = []
+            blocking_warns: list[str] = []
+            for rel_a, fp in anchor_by_rel.items():
+                res_item = results_by_name[rel_a]
+                if res_item.get("ok") is not True or res_item.get("hard_fails"):
+                    blocking_warns.append(rel_a)
+                    continue
+                soft_warns = res_item.get("soft_warns") or []
+                if not soft_warns:
+                    continue
+                warn_gates = sorted({str(g) for g in (res_item.get("warning_gates") or []) if str(g).strip()})
+                a_ver = anchor_ver_by_rel.get(rel_a) or {}
+                a_quant = str(a_ver.get("quant") or "")
+                a_chips = tuple(sorted(str(c) for c in (a_ver.get("chips") or []) if str(c).strip()))
+                if (
+                    warn_gates == ["kernel_fingerprint_perf_drift"]
+                    and a_ver.get("status") == "performance_only_drift"
+                    and a_quant
+                    and (a_quant, a_chips) in fresh_anchor_classes
+                ):
+                    cleared_siblings.append(
+                        {
+                            "path": rel_a,
+                            "quant": a_quant,
+                            "chips": list(a_chips),
+                            "host_class": ",".join(a_chips) or "unknown",
+                            "host_class_anchor_verified": True,
+                        }
+                    )
+                else:
+                    blocking_warns.append(rel_a)
+
+            if cleared_siblings and not blocking_warns:
+                return {
+                    "id": "anchor_receipts_tier0",
+                    "status": "warn",
+                    "message": (
+                        f"Tier 0 anchor receipt check cleared {len(cleared_siblings)} sibling Class E "
+                        f"performance_only_drift anchor(s) via fresh split-fingerprinted anchor in the same "
+                        f"(quant_family, host_class)."
+                    ),
+                    "fix": (
+                        "Optional: refresh sibling anchor receipt(s) on next sweep "
+                        "(§6.3 requires >= 1 fresh anchor per host class for Class E performance drift)."
+                    ),
+                    "details": {
+                        "registered": len(registry),
+                        "checked": len(existing_anchor_files),
+                        "missing_anchors": [],
+                        "failed": 0,
+                        "warned": len(cleared_siblings),
+                        "exit_code": 2,
+                        "cleared_sibling_perf_drift_anchors": cleared_siblings,
+                        "warnings_by_gate": (parsed or {}).get("warnings_by_gate") or {},
+                    },
+                }
+
+    failures_by_gate = dict((parsed or {}).get("failures_by_gate") or {})
+    if missing_anchor_paths:
+        failures_by_gate["missing_anchor_receipt"] = list(missing_anchor_paths)
+    warnings_by_gate = (parsed or {}).get("warnings_by_gate") or {}
+    failed_cnt = int((parsed or {}).get("failed") or 0) + len(missing_anchor_paths)
+    warned_cnt = int((parsed or {}).get("warned") or 0)
+    if not missing_anchor_paths and proc_rc == 2:
+        msg = (
+            f"Tier 0 anchor receipt check blocked by soft warning (exit 2) on "
+            f"{warned_cnt or len(existing_anchor_files)} anchor receipt(s)."
+        )
+    else:
+        miss_suffix = f" ({len(missing_anchor_paths)} missing on disk)" if missing_anchor_paths else ""
+        msg = (
+            f"Tier 0 fail-closed validator failed on {failed_cnt or len(registry)}/{len(registry)} "
+            f"authoritative anchor receipt(s)/baseline(s){miss_suffix} (exit {proc_rc or 1})."
+        )
+    return {
+        "id": "anchor_receipts_tier0",
+        "status": "fail",
+        "message": msg,
+        "fix": "Run `python3 bench/validate_receipts.py benchmarks/receipts --include-baselines --summary-by-gate` to inspect failing gates.",
+        "details": {
+            "registered": len(registry),
+            "checked": len(existing_anchor_files),
+            "missing_anchors": missing_anchor_paths,
+            "failed": failed_cnt,
+            "warned": warned_cnt,
+            "exit_code": proc_rc if proc_rc != 0 else 1,
+            "failures_by_gate": failures_by_gate,
+            "warnings_by_gate": warnings_by_gate,
+        },
+    }
+
+
+def _run_optional_preflight_ext(repo_root: Path, base_ref: str | None) -> list[dict[str, Any]]:
+    """Invoke optional local extension checks when `tools/preflight_ext.py` exists on disk."""
+    repo_ext = repo_root / "tools" / "preflight_ext.py"
+    if not repo_ext.is_file():
+        return []
+    import importlib.util
+
+    ext_rel = _rel_display(repo_ext, repo_root)
+    try:
+        spec = importlib.util.spec_from_file_location("_preflight_ext", repo_ext)
+        if spec is None or spec.loader is None:
+            return [
+                {
+                    "id": "preflight_ext",
+                    "status": "fail",
+                    "message": f"Optional extension {ext_rel} exists on disk but failed to create an import spec.",
+                    "fix": "Inspect the local preflight extension module for import/loader errors.",
+                }
+            ]
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as exc:
+        return [
+            {
+                "id": "preflight_ext",
+                "status": "fail",
+                "message": f"Optional extension {ext_rel} failed to import: {type(exc).__name__}: {exc}",
+                "fix": "Fix syntax or import errors in the local preflight extension module.",
+            }
+        ]
+    runner = getattr(mod, "run_lab_checks", None)
+    if not callable(runner):
+        return [
+            {
+                "id": "preflight_ext",
+                "status": "fail",
+                "message": f"Optional extension {ext_rel} lacks callable `run_lab_checks(repo_root, base_ref)`.",
+                "fix": "Export callable `run_lab_checks(repo_root, base_ref)` from the local preflight extension module.",
+            }
+        ]
+    try:
+        return list(runner(repo_root, base_ref))
+    except Exception as exc:
+        return [
+            {
+                "id": "preflight_ext",
+                "status": "fail",
+                "message": f"Optional extension {ext_rel} raised during execution: {type(exc).__name__}: {exc}",
+                "fix": "Inspect and fix the exception raised by the local preflight extension module.",
+            }
+        ]
 
 
 def run_preflight(
@@ -2405,14 +3359,29 @@ def run_preflight(
     anti_hardcode_chk = check_no_hardcoded_model_dims(root)
     if anti_hardcode_chk["status"] != "skipped":
         checks.append(anti_hardcode_chk)
+    pkg_iso_chk = check_package_isolation(root)
+    if pkg_iso_chk["status"] != "skipped":
+        checks.append(pkg_iso_chk)
     tf_pin_chk = check_tensorfold_pin(root, run_fn=run_fn)
     if tf_pin_chk["status"] != "skipped":
         checks.append(tf_pin_chk)
     checks.append(check_naming_and_jargon_hygiene(root))
     checks.append(check_release_version_consistency(root))
+    anchor_cap_chk = check_public_anchor_cap(root)
+    if anchor_cap_chk["status"] != "skipped":
+        checks.append(anchor_cap_chk)
+    checks.extend(_run_optional_preflight_ext(root, base_ref))
 
     # 3. Lane-specific performance, catalog, parity & anti-tamper gates
     receipt_files = [p for p in target_files if _is_receipt_json(p)]
+    if resolved_lane in ("kernel", "receipt") or (resolved_lane == "profile" and not files) or receipt_files:
+        checks.append(
+            check_anchor_receipts_tier0(
+                root,
+                allow_stale_receipts=allow_stale_receipts,
+                run_fn=run_fn,
+            )
+        )
     if receipt_files:
         checks.append(check_receipt_fingerprint_integrity(receipt_files, root, base_ref=base_ref))
     affected_benchmarks: dict[str, Any] | None = None
@@ -2460,21 +3429,36 @@ def run_preflight(
 
     # Enforce kernel receipt staleness in kernel lane AND on any diff/file-scoped run touching kernel_deps
     # (prevents bypassing staleness checks via --lane code/profile on diffs touching non-shader shared_wire files).
-    affected_benchmarks = compute_kernel_affected_scope(target_files, root)
+    try:
+        affected_benchmarks = compute_kernel_affected_scope(target_files, root, base_ref=base_ref)
+    except (ValueError, RuntimeError, json.JSONDecodeError) as exc:
+        affected_benchmarks = None
+        checks.append(
+            {
+                "id": "affected_benchmarks_scope",
+                "status": "fail",
+                "message": f"Failed to compute affected benchmark scope (fail-closed): {exc}",
+                "fix": "Fix invalid models/catalog.json kernel_deps / kernel_dep_roles configuration.",
+            }
+        )
     if affected_benchmarks is not None and (
         resolved_lane == "kernel" or (not is_clean_full_scan and affected_benchmarks.get("affected_quants"))
     ):
         aq = affected_benchmarks["affected_quants"]
         am = affected_benchmarks["affected_models"]
         ar = [r["path"] for r in affected_benchmarks["affected_receipts"]]
+        cc = affected_benchmarks.get("change_class", "unknown")
+        n_recert = len(affected_benchmarks.get("recert_required_receipts") or [])
+        n_ga = len(affected_benchmarks.get("golden_and_anchor_check_receipts") or [])
         checks.append(
             {
                 "id": "affected_benchmarks_scope",
                 "status": "pass",
                 "informational": True,
                 "message": (
-                    f"Affected benchmark scope (informational): "
-                    f"quants={aq or ['none']}, models={len(am)}, receipts={len(ar)}."
+                    f"Affected benchmark scope (informational): change_class={cc}, "
+                    f"quants={aq or ['none']}, models={len(am)}, receipts={len(ar)} "
+                    f"(recert={n_recert}, golden_anchor={n_ga})."
                 ),
                 "details": affected_benchmarks,
             }

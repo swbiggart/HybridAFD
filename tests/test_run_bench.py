@@ -226,6 +226,144 @@ class TestPublicBenchRunner(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_bench_gut_check_with_lock_or_predicted_and_quiet_skip(self) -> None:
+        import tempfile
+
+        pred_doc = {
+            "schema": "hybridafd.predicted_benchmark.v1",
+            "source": "predicted",
+            "calibration_tier": "lock_digest",
+            "decode_c1": {
+                "base": {"tok_s": 50.0, "band_pct": 12.0},
+                "speculative": {"tok_s": 100.0, "band_pct": 15.0},
+            },
+            "decode_batch": {"4": {"tok_s": 200.0, "band_pct": 18.0}},
+            "prefill": [{"prompt_tokens": 8192, "cold_tok_s": 1000.0, "band_pct": 20.0, "warm_ttft_s": 0.1, "warm_band_pct": 30.0}],
+            "node_memory_gib": {"gpu0": {"device_peak_gib": 25.0, "host_rss_gib": 6.0, "band_pct": 5.0}},
+        }
+        # 1. Passing run within symmetric band
+        ok_bench = {
+            "c1": {"pooled_tok_s": 96.0},
+            "concurrency": [{"concurrency": 4, "succeeded": 4, "agg_tok_s": 195.0}],
+            "prefill": [{"target_tokens": 8192, "prompt_tokens": 8192, "cold_ok": True, "cold_prefill_tok_s": 980.0, "warm_ok": True, "warm_ttft_s": 0.11}],
+            "afd_stats": {"swap_used_mb": 0.0, "vram_peak_gib": 25.2, "host_rss_gib": 6.1},
+        }
+        gc_ok = run_bench.evaluate_bench_gut_check(ok_bench, pred_doc)
+        self.assertTrue(gc_ok["ok"])
+        self.assertEqual(gc_ok["status"], "OK")
+
+        # 2. Degraded run outside 1.25x band with swap active ranks os_swap_active first
+        bad_bench = {
+            "c1": {"pooled_tok_s": 55.0},
+            "concurrency": [{"concurrency": 4, "succeeded": 4, "agg_tok_s": 110.0}],
+            "prefill": [],
+            "afd_stats": {"swap_used_mb": 512.0},
+        }
+        gc_bad = run_bench.evaluate_bench_gut_check(bad_bench, pred_doc)
+        self.assertFalse(gc_bad["ok"])
+        self.assertEqual(gc_bad["status"], "WARN")
+        self.assertEqual(gc_bad["ranked_culprits"][0]["code"], "os_swap_active")
+
+        # 3. Loading from --lock wrapper works, and omitting both skips quietly
+        with tempfile.TemporaryDirectory() as td:
+            lk_path = Path(td) / "hybridafd.lock.json"
+            lk_path.write_text(json.dumps({"schema": "hybridafd.placement_plan.v1", "predicted_benchmark": pred_doc}), encoding="utf-8")
+            loaded = run_bench._load_predicted_benchmark(lock_path=str(lk_path))
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["schema"], "fabrictune.predicted_benchmark.v1")
+            self.assertIsNone(run_bench._load_predicted_benchmark())
+
+    def test_real_afd_stats_nested_worker_info_bytes_and_lock_fail_fast(self) -> None:
+        """P1-2 & P2-12: Normalize real coordinator /afd_stats payloads and fail fast on missing --lock."""
+        pred_q4 = {
+            "schema": "hybridafd.predicted_benchmark.v1",
+            "source": "predicted",
+            "calibration_tier": "lock_digest",
+            "decode_c1": {
+                "base": {"tok_s": 50.0, "band_pct": 12.0},
+                "speculative": {"tok_s": 88.0, "band_pct": 15.0},
+            },
+            "decode_batch": {"4": {"tok_s": 140.0, "band_pct": 18.0}},
+            "prefill": [],
+            "node_memory_gib": {
+                "gpu0": {"device_peak_gib": 28.0, "host_rss_gib": 4.0, "band_pct": 8.0},
+                "mac0": {"device_peak_gib": 46.0, "band_pct": 8.0},
+            },
+        }
+        # Exact Qwen4 /afd_stats schema (scalar *_bytes + nested worker_info + cuda_tuning_loaded)
+        q4_stats = {
+            "stats_schema": 1,
+            "active": True,
+            "family": "qwen4_moe",
+            "quant": "bf16",
+            "local_layers": 11,
+            "remote_layers": 29,
+            "gpu_vram_peak_bytes": int(28.2 * (1024 ** 3)),
+            "host_rss_bytes": int(4.1 * (1024 ** 3)),
+            "drafter_mode": "mtp1",
+            "drafter_accept_rate": 0.78,
+            "cuda_tuning_loaded": True,
+            "cuda_gemv_bf16_nw": 8,
+            "worker_info": {
+                "mac_wired_gib": 45.8,
+                "swap_used_mb": 0.0,
+                "low_power_mode": False,
+                "wired_limit_mb": 0,
+                "tuning_sha256": "a" * 64,
+            },
+        }
+        gc_q4 = run_bench.evaluate_bench_gut_check(
+            {
+                "c1": {"pooled_tok_s": 86.5},
+                "concurrency": [{"concurrency": 4, "succeeded": 4, "agg_tok_s": 138.0}],
+                "prefill": [],
+                "afd_stats": q4_stats,
+            },
+            pred_q4,
+        )
+        self.assertTrue(gc_q4["ok"], f"Unexpected gut-check failure: {gc_q4}")
+        metric_names = {c["metric"] for c in gc_q4.get("checks", [])}
+        self.assertIn("node_memory_gib.gpu0.device_peak_gib", metric_names)
+        self.assertIn("node_memory_gib.mac0.device_peak_gib", metric_names)
+
+        # Nested swap_used_mb > 0 inside worker_info triggers os_swap_active culprit
+        q4_swap = json.loads(json.dumps(q4_stats))
+        q4_swap["worker_info"]["swap_used_mb"] = 1024.0
+        gc_swap = run_bench.evaluate_bench_gut_check(
+            {
+                "c1": {"pooled_tok_s": 40.0},
+                "concurrency": [{"concurrency": 4, "succeeded": 4, "agg_tok_s": 70.0}],
+                "prefill": [],
+                "afd_stats": q4_swap,
+            },
+            pred_q4,
+        )
+        self.assertFalse(gc_swap["ok"])
+        self.assertEqual(gc_swap["ranked_culprits"][0]["code"], "os_swap_active")
+
+        # Exact DS41 /afd_stats schema (list gpu_vram_peak_bytes: [r0, r1] + mac_phys_peak_bytes)
+        norm_ds = run_bench._normalize_afd_stats(
+            {
+                "stats_schema": 1,
+                "model": "deepseek-v41-flash",
+                "gpu_vram_peak_bytes": [int(86.4 * (1024 ** 3)), int(86.1 * (1024 ** 3))],
+                "host_rss_bytes": int(3.1 * (1024 ** 3)),
+                "mac_phys_peak_bytes": int(138.2 * (1024 ** 3)),
+                "drafter_mode": "dspark",
+            }
+        )
+        self.assertEqual(norm_ds["vram_peak_gib_per_rank"], [86.4, 86.1])
+        self.assertAlmostEqual(norm_ds["host_rss_gib"], 3.1, places=1)
+        self.assertAlmostEqual(norm_ds["mac_wired_gib"], 138.2, places=1)
+
+        # P2-12: Missing --lock fails immediately BEFORE contacting the server
+        bad_args = run_bench.build_parser().parse_args(
+            ["--url", "http://127.0.0.1:1", "--lock", "/tmp/definitely_missing_hybridafd_lock_99999.json", "--quick"]
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            run_bench.run_suite(bad_args)
+        self.assertIn("Prediction/lock file not found", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

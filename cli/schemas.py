@@ -14,12 +14,21 @@ BENCH_RUN_SCHEMA = "hybridafd.bench_run.v1"
 BENCHMARK_SCHEMA = "hybridafd.benchmark.v1"
 CATALOG_SCHEMA = "hybridafd.catalog.v1"
 CLI_SCHEMA = "hybridafd.cli.v1"
+EXTERNAL_REF_SCHEMA = "hybridafd.external_ref.v1"
+HARDWARE_RECEIPT_SCHEMA = "hybridafd.hardware_receipt.v1"
 KERNEL_SEARCH_SCHEMA = "hybridafd.kernel_search.v1"
+LINK_BASELINE_SCHEMA = "hybridafd.link_baseline.v1"
+MODEL_INTELLIGENCE_SCHEMA = "hybridafd.model_intelligence.v1"
+PLACEMENT_PLAN_SCHEMA = "hybridafd.placement_plan.v1"
+PREDICTED_BENCHMARK_SCHEMA = "hybridafd.predicted_benchmark.v1"
 PROFILE_PACK_SCHEMA = "hybridafd.profile_pack.v1"
 PROMPTS_SCHEMA = "hybridafd.prompts.v1"
+ROOFLINE_RECEIPT_SCHEMA = "hybridafd.roofline_receipt.v1"
+STANDALONE_BASELINE_SCHEMA = "hybridafd.standalone_baseline.v1"
 TELEMETRY_FIXTURE_SCHEMA = "hybridafd.telemetry_fixture.v1"
 TOPOLOGY_SCHEMA = "hybridafd.topology.v1"
 TUNING_SCHEMA = "hybridafd.tuning.v1"
+TUNING_SWEEP_LOG_SCHEMA = "hybridafd.tuning_sweep_log.v1"
 
 ALL_SCHEMAS: dict[str, str] = {
     "assets_manifest": ASSETS_MANIFEST_SCHEMA,
@@ -28,12 +37,21 @@ ALL_SCHEMAS: dict[str, str] = {
     "benchmark": BENCHMARK_SCHEMA,
     "catalog": CATALOG_SCHEMA,
     "cli": CLI_SCHEMA,
+    "external_ref": EXTERNAL_REF_SCHEMA,
+    "hardware_receipt": HARDWARE_RECEIPT_SCHEMA,
     "kernel_search": KERNEL_SEARCH_SCHEMA,
+    "link_baseline": LINK_BASELINE_SCHEMA,
+    "model_intelligence": MODEL_INTELLIGENCE_SCHEMA,
+    "placement_plan": PLACEMENT_PLAN_SCHEMA,
+    "predicted_benchmark": PREDICTED_BENCHMARK_SCHEMA,
     "profile_pack": PROFILE_PACK_SCHEMA,
     "prompts": PROMPTS_SCHEMA,
+    "roofline_receipt": ROOFLINE_RECEIPT_SCHEMA,
+    "standalone_baseline": STANDALONE_BASELINE_SCHEMA,
     "telemetry_fixture": TELEMETRY_FIXTURE_SCHEMA,
     "topology": TOPOLOGY_SCHEMA,
     "tuning": TUNING_SCHEMA,
+    "tuning_sweep_log": TUNING_SWEEP_LOG_SCHEMA,
 }
 
 # Explicit allowlist of non-receipt utility JSON files living under benchmarks/receipts/.

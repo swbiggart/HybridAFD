@@ -15,8 +15,18 @@ from typing import Any
 from cli.catalog import Catalog, CatalogValidationError
 from cli.download_cmd import format_download_human, run_download_cmd
 from cli.errors import HybridAFDError, error_codes_schema
+try:
+    from cli.horizon_tui import VIEW_MODES
+except ImportError:  # v0.1.0 export without horizon_tui
+    VIEW_MODES = ("quiet", "spectrum", "delta", "layers")
 from cli.monitor_cmd import format_monitor_human, run_monitor_cmd
-from cli.plan_cmd import PROVEN_PRESETS, _active_presets, format_plan_human, run_plan_cmd
+from cli.plan_cmd import (
+    PROVEN_PRESETS,
+    _active_presets,
+    format_plan_human,
+    format_plan_interactive,
+    run_plan_cmd,
+)
 from cli.ports import (
     DEFAULT_API_PORT,
     DEFAULT_RDMA_PORT,
@@ -29,7 +39,7 @@ from cli.serve_cmd import format_serve_human, run_serve_cmd
 from cli.tune_cmd import QUANT_FAMILIES, format_tune_human, run_tune_cmd
 from cli.worker_cmd import format_worker_human, run_worker_cmd
 
-CLI_VERSION = "0.1.0"
+from cli import __version__ as CLI_VERSION
 LINK_TOPOLOGY_CHOICES = ("single_10gbe", "dual_10gbe_striped", "dual_40g_usb4", "single_40g_usb4")
 
 
@@ -54,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="./hybridafd",
         description=(
-            "HybridAFD v0.1 — Zero-SSH per-machine CLI for Blackwell GPU + Apple Silicon "
+            f"HybridAFD v{CLI_VERSION} — Zero-SSH per-machine CLI for Blackwell GPU + Apple Silicon "
             "Attention-FFN Disaggregation (TCP-only, BF16 wire default)."
         ),
     )
@@ -67,28 +77,56 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     # 1. plan (pure offline calculator)
-    p_plan = sub.add_parser("plan", help="Pure offline VRAM/RAM split calculator (zero SSH, zero network).")
+    p_plan = sub.add_parser("plan", help="Pure offline VRAM/RAM split calculator & benchmark predictor (zero SSH, zero network).")
     p_plan.add_argument("--preset", help="Proven hardware+model preset name (use --list-presets to inspect).")
     p_plan.add_argument("--list-presets", action="store_true", help="List proven hardware presets and exit.")
+    p_plan.add_argument("--lock", default=None, help="Path to hybridafd.lock.json (hybridafd.placement_plan.v1) for Tier-1 measured-ceiling predictions.")
     p_plan.add_argument("--vram", type=float, help="Total GPU VRAM in GiB (or per-GPU with --vram-per-gpu).")
     p_plan.add_argument("--vram-per-gpu", action="store_true", help="Treat --vram as per-GPU VRAM and multiply by --gpus.")
     p_plan.add_argument("--gpus", type=int, default=1, choices=(1, 2), help="Number of GPUs (1 or 2; default 1).")
     p_plan.add_argument("--gpu-arch", choices=("sm_120", "sm_121"), default="sm_120", help="Blackwell CUDA target.")
+    p_plan.add_argument("--gpu-sku", default=None, help="Bundled GPU Silicon Receipt SKU ID (e.g. nvidia_rtx_pro_6000_maxq, nvidia_dgx_spark_gb10).")
     p_plan.add_argument("--mac-ram", type=float, help="Apple Silicon unified memory in GiB (per Mac when --mac-count 2).")
+    p_plan.add_argument("--mac-sku", default=None, help="Bundled Apple Silicon Receipt SKU ID (e.g. apple_m5_ultra_80c, apple_m5_max_40c, apple_m4_pro_20c).")
     p_plan.add_argument("--mac-count", type=int, default=None, choices=(1, 2), help="Number of Apple Silicon Macs (1 or 2; 2 = EP=2 sharded experts for deepseek-v41-flash).")
+    p_plan.add_argument("--host-ram", type=float, default=64.0, help="Linux GPU host usable RAM in GiB (default 64.0).")
+    p_plan.add_argument("--link-class", default=None, choices=("1gbe", "2.5gbe", "10gbe", "40g_usb4", "80g_tb5", "400g_roce"), help="Physical fabric link class for predicted throughput.")
     p_plan.add_argument("--link-topology", default=None, choices=("single_10gbe", "dual_10gbe_striped"), help="2-Mac transport topology: single_10gbe (TB5 RDMA) or dual_10gbe_striped (direct 2x 10GbE).")
     p_plan.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode: auto (RAM >=220 GiB else NVMe <=8 GiB), rtx_ram, nvme (L1+L14), or l14_nvme.")
+    p_plan.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode: auto, ram (host/unified RAM), rtx_ram, or nvme.")
+    p_plan.add_argument("--standalone", default=None, choices=("gpu", "mac"), help="Plan a single-machine standalone run (1x CUDA GPU or 1x Apple Silicon Mac) instead of a split rig.")
     p_plan.add_argument("--model", default=None, help="Catalog model slug or 'auto'.")
+    p_plan.add_argument(
+        "--goal",
+        default="balanced",
+        metavar="{c1,prefill,batch,context,balanced}",
+        help="Objective physics optimization goal: c1, prefill, batch, context, or balanced (default: balanced).",
+    )
+    p_plan.add_argument("--min-quality", default=None, choices=("tier_a", "tier_b", "tier_c", "tier_d"), help="Minimum fidelity tier floor (tier_a=BF16/FP16, tier_b=FP8/Q8, tier_c=FP4/Q4, tier_d=<=3-bit).")
+    p_plan.add_argument("--allow-compressed", action="store_true", help="Allow Tier D (<=3-bit) models even when Tier A-C siblings fit.")
+    p_plan.add_argument("--all-quants", action="store_true", help="Show all sibling quantizations instead of preferring the best fidelity tier per model family.")
+    p_plan.add_argument("--min-tok-s", type=float, default=None, help="Minimum active C=1 decode throughput floor in tok/s.")
+    p_plan.add_argument("--min-ctx", type=int, default=None, help="Minimum usable context length floor in tokens.")
+    # Opt-in BYO-eval ranking flags (require explicit --intelligence-file; zero bundled opinionated IQ scores)
+    p_plan.add_argument("--intelligence-file", default=None, help="Path to user-supplied model_intelligence.v1 JSON file (opt-in BYO-eval Pareto ranking).")
+    p_plan.add_argument("--iq-domain", default=None, help=argparse.SUPPRESS)
+    p_plan.add_argument("--workload-profile", default=None, choices=("interactive", "coding"), help=argparse.SUPPRESS)
+    p_plan.add_argument("--iq-weight", type=float, default=None, help=argparse.SUPPRESS)
+    p_plan.add_argument("--floor-mode", default=None, choices=("lower_band", "point"), help=argparse.SUPPRESS)
     p_plan.add_argument("--local-layers", type=int, default=None, help="Override local backbone layer cutoff K.")
     p_plan.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 backbone layer cutoff K1.")
     p_plan.add_argument("--context", type=int, default=None, help="Target context length in tokens.")
     p_plan.add_argument("--slots", type=int, default=None, help="Concurrent KV slots.")
+    p_plan.add_argument("--view", default="spectrum", choices=VIEW_MODES, help="Horizon TUI view mode for interactive terminals: spectrum (default), layers, quiet, or delta.")
+    p_plan.add_argument("--theme", default="auto", choices=("auto", "dark", "light", "adaptive"), help="Terminal background theme (default auto via live OSC 11, dark fallback when unconfirmed; dark, light, or adaptive).")
+    p_plan.add_argument("--no-tui", action="store_true", help="Disable interactive Horizon TUI output and print plain text.")
     p_plan.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     # 2. download (role-specific HF downloader + offline validator)
     p_dl = sub.add_parser("download", help="Download role-specific shards via `hf download` or validate offline `--weights`.")
     p_dl.add_argument("--model", required=True, help="Catalog model slug.")
-    p_dl.add_argument("--role", required=True, choices=("mac", "gpu"), help="Host role (mac worker or gpu coordinator).")
+    p_dl.add_argument("--role", required=True, choices=("mac", "gpu", "standalone", "drafter"), help="Host role (mac worker, gpu coordinator, standalone full checkpoint, or opt-in drafter).")
+    p_dl.add_argument("--drafter-id", default=None, help="Optional drafter id from catalog optional_drafters when --role drafter (e.g. dflash2).")
     p_dl.add_argument("--local-layers", type=int, default=None, help="Backbone layer cutoff K (first remote layer on Mac).")
     p_dl.add_argument("--dir", help="Target local directory for resumable HF download.")
     p_dl.add_argument("--index", default=None, help="Optional local model.safetensors.index.json path for offline shard planning.")
@@ -98,8 +136,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 3. worker (Mac Apple Silicon Metal 4 worker)
     p_w = sub.add_parser("worker", help="Run the Apple Silicon Metal 4 routed-MoE worker (TCP-only, token-authenticated).")
-    p_w.add_argument("--model", required=True, help="Catalog model slug.")
-    p_w.add_argument("--weights", required=True, help="Local Mac checkpoint directory.")
+    p_w.add_argument("--probe-only", action="store_true", help="Launch weightless probe-only daemon (zero model/weights, 0 GiB model memory) for cluster probing and tuning digest queries.")
+    p_w.add_argument("--lock", default=None, help="Path to hybridafd.lock.json (hybridafd.placement_plan.v1) to populate model, layer cutoff, and topology.")
+    p_w.add_argument("--model", default=None, help="Catalog model slug (required unless --probe-only or --lock).")
+    p_w.add_argument("--weights", default=None, help="Local Mac checkpoint directory (required unless --probe-only).")
     p_w.add_argument("--local-layers", type=int, default=None, help="First remote layer K (or rank-0 cutoff K0 when --rank1-local-layers is set).")
     p_w.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 cutoff K1 (Mac serves >= K1; printed serve 1-liner includes --gpus 2 --rank1-local-layers K1).")
     p_w.add_argument("--gpus", type=int, default=None, choices=(1, 2), help="Optional GPU count (1 or 2) to include in printed copy-paste `serve` command.")
@@ -109,11 +149,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--allow-peer", default=None, help="Optional single peer IPv4 allowlist (GPU coordinator IP on 1-Mac/Rank 0; Rank 0 Mac IP for TB5 RDMA bootstrap on --ep-rank 1).")
     p_w.add_argument("--unsafe-no-auth", action="store_true", help="Explicitly disable token authentication (unsafe).")
     p_w.add_argument("--tuning", default=None, help="Path to Autotuning JSON table.")
+    p_w.add_argument("--direct-hf", action="store_true", help="Load unmodified official HF checkpoints directly via F_NOCACHE pread (zero mmap, zero conversion across BF16/FP8/MXFP4/NVFP4).")
     p_w.add_argument("--binary", default=None, help="Explicit path to Metal worker binary.")
-    p_w.add_argument("--ep-world", type=int, default=1, choices=(1, 2), help="Expert-parallel Mac worker world size (1 or 2).")
+    p_w.add_argument("--ep-world", type=int, default=None, choices=(1, 2), help="Expert-parallel Mac worker world size (1 or 2; default 1 or lockfile).")
     p_w.add_argument("--ep-rank", type=int, default=0, choices=(0, 1), help="Expert-parallel Mac rank (0 or 1).")
     p_w.add_argument("--ep-transport", default="auto", choices=("auto", "rdma", "tcp"), help="EP=2 inter-Mac transport: auto (RDMA with TCP fallback), rdma (TB5 RDMA), or tcp (direct TCP).")
-    p_w.add_argument("--link-topology", default="single_10gbe", choices=LINK_TOPOLOGY_CHOICES, help="2-Mac transport topology: single_10gbe, dual_10gbe_striped, dual_40g_usb4, or single_40g_usb4.")
+    p_w.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="2-Mac transport topology: single_10gbe, dual_10gbe_striped, dual_40g_usb4, or single_40g_usb4 (default single_10gbe or lockfile).")
     p_w.add_argument("--rdma-peer", default=None, help="Rank 1 peer IPv4 for TB5 RDMA bootstrap (required when --ep-world 2 --ep-rank 0 in single_10gbe mode).")
     p_w.add_argument("--rdma-bind", default=None, help="Rank 1 listen IPv4 for TB5 RDMA bootstrap (defaults to --bind).")
     p_w.add_argument("--rdma-port", type=int, default=DEFAULT_RDMA_PORT, help=f"Bootstrap TCP port for TB5 RDMA QP exchange (default {DEFAULT_RDMA_PORT}).")
@@ -123,10 +164,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--dry-run", action="store_true", help="Run sanity checks and print launch command without executing.")
     p_w.add_argument("--json", action="store_true", help="Emit JSON output.")
 
-    # 4. serve (Linux GPU CUDA coordinator)
-    p_s = sub.add_parser("serve", help="Run the Linux Blackwell CUDA coordinator with live Mac worker handshake probe.")
-    p_s.add_argument("--model", required=True, help="Catalog model slug.")
-    p_s.add_argument("--weights", required=True, help="Local GPU checkpoint directory.")
+    # 4. serve (Linux GPU CUDA coordinator or single-machine --standalone server)
+    p_s = sub.add_parser("serve", help="Run the Linux Blackwell CUDA coordinator (or single-machine --standalone GPU/Mac server).")
+    p_s.add_argument("--lock", default=None, help="Path to hybridafd.lock.json (hybridafd.placement_plan.v1) to populate model, layer cutoff, offload, and topology.")
+    p_s.add_argument("--model", default=None, help="Catalog model slug (required unless --lock is provided).")
+    p_s.add_argument("--weights", required=True, help="Local GPU or standalone checkpoint directory.")
+    p_s.add_argument("--standalone", action="store_true", help="Run single-machine standalone inference (1x CUDA GPU on Linux or 1x Apple Silicon Mac on macOS; no remote worker).")
     p_s.add_argument("--local-layers", type=int, default=None, help="Local GPU backbone layer cutoff K (sets TF_AFD_LOCAL_LAYERS / AFD_LOCAL_LAYERS).")
     p_s.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 backbone layer cutoff K1 (sets TF_AFD_RANK1_LOCAL_LAYERS; implies --gpus 2).")
     p_s.add_argument("--gpus", type=int, default=None, choices=(1, 2), help="Number of GPUs in TP world (1 or 2; use with --tp-rank 0|1 for 2x 1-GPU DGX Spark).")
@@ -134,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--tp-master", default=None, help="Multi-host TP=2 Rank 0 IPv4 address (sets AFD_TP_MASTER).")
     p_s.add_argument("--tp-port", type=int, default=DEFAULT_TP_PORT, help=f"Multi-host TP=2 control TCP port (default {DEFAULT_TP_PORT}, sets AFD_TP_PORT).")
     p_s.add_argument("--worker", default=None, help="Running Mac worker TCP address (`<ip>:<port>`; required unless --tp-rank 1).")
-    p_s.add_argument("--link-topology", default="single_10gbe", choices=LINK_TOPOLOGY_CHOICES, help="2-Mac transport topology: single_10gbe (default), dual_10gbe_striped, dual_40g_usb4, or single_40g_usb4.")
+    p_s.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="2-Mac transport topology: single_10gbe (default or lockfile), dual_10gbe_striped, dual_40g_usb4, or single_40g_usb4.")
     p_s.add_argument("--worker-peer1", default=None, help="Rank 1 Mac worker TCP address (`<ip>[:<port>]`, required for --link-topology dual_10gbe_striped).")
     p_s.add_argument("--nic0-iface", default=None, help="Optional Linux NIC0 interface name for SO_BINDTODEVICE (e.g. enp74s0).")
     p_s.add_argument("--nic0-src-ip", default=None, help="Optional NIC0 source IPv4 for bind(src_ip).")
@@ -144,29 +187,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--dspark-policy", default=None, choices=("adaptive", "fixed"), help="DSpark depth policy: adaptive (per-position acceptance EMA, default) or fixed.")
     p_s.add_argument("--dspark-min-k", type=int, default=None, help="Minimum adaptive DSpark draft length (1..dspark-block; default 1).")
     p_s.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode (sets AFD_ENGRAM_OFFLOAD=auto|rtx_ram|nvme|l14_nvme).")
+    p_s.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode (auto, ram, rtx_ram, or nvme).")
     p_s.add_argument("--token", default=None, help="Mac worker shared-secret token (or HYBRIDAFD_TOKEN).")
     p_s.add_argument("--host", default="127.0.0.1", help="HTTP API bind address (default 127.0.0.1).")
     p_s.add_argument("--port", type=int, default=DEFAULT_API_PORT, help=f"HTTP API port (default {DEFAULT_API_PORT}; auto-derives AFD_STATS_PORT=port+1).")
     p_s.add_argument("--api-key", default=None, help="HTTP API bearer key (prefer HYBRIDAFD_API_KEY env var to avoid ps-visible argv; required on non-loopback).")
     p_s.add_argument("--unsafe-no-auth", action="store_true", help="Explicitly allow unauthenticated non-loopback HTTP bind (unsafe).")
-    p_s.add_argument("--drafter", default=None, help="Optional speculative drafter directory (e.g. DFlash-16).")
+    p_s.add_argument("--drafter", default=None, help="Optional local speculative drafter checkpoint directory (e.g. DFlash2 via `download --role drafter`).")
+    p_s.add_argument("--no-drafts", action="store_true", help="Disable all speculative drafting (passes --no-drafts to coordinator and sets AFD_NO_MTP=1 / TF_AFD_NO_MTP=1).")
     p_s.add_argument("--context", type=int, default=None, help="Optional maximum context length in tokens.")
     p_s.add_argument("--parallel", type=int, default=None, help="Optional concurrent slot count.")
     p_s.add_argument("--binary", default=None, help="Explicit path to CUDA coordinator binary.")
     p_s.add_argument("--skip-worker-probe", action="store_true", help="Skip live TCP worker probe (useful for offline --dry-run).")
     p_s.add_argument("--strict", action="store_true", help="Escalate soft warnings (RTT > 1ms, <10GbE) to hard failures.")
+    p_s.add_argument("--strict-silicon", action="store_true", help="Escalate local Silicon Gut-Check degradation (>15%% below SKU floor) to a hard failure (default: warn-only).")
     p_s.add_argument("--dry-run", action="store_true", help="Run sanity checks & handshake probe without exec'ing server.")
     p_s.add_argument("--json", action="store_true", help="Emit JSON output.")
 
-    # 5. tune (Metal 4 Autotuning)
-    p_t = sub.add_parser("tune", help="Run Apple Silicon Metal 4 Autotuning (<= 512 MiB synthetic footprint).")
+    # 5. tune (Metal 4 / CUDA Kernel Autotuning + Cluster Link Probe & Placement Lock)
+    p_t = sub.add_parser("tune", help="Run Metal 4 / CUDA kernel autotuning (<= 512 MiB footprint) or cluster probe + placement lock (`--worker`).")
     p_t.add_argument("--quant", default="all", choices=_active_quant_choices(), help="Quant family to tune.")
     p_t.add_argument("--shape", default="auto", help="Model shape(s) or 'auto'.")
+    p_t.add_argument("--config", default=None, help="Path to Hugging Face config.json for shape-agnostic tuning.")
+    p_t.add_argument("--dims", default=None, help="Explicit MoE dimensions H:I:topk:E[:act_mode[:no_gate[:use_ptrs]]] for shape-agnostic tuning.")
     p_t.add_argument("--batches", default="", help="Comma-separated decode batch sizes.")
     p_t.add_argument("--out", default=None, help="Optional output tuning table path.")
+    p_t.add_argument("--core-keyed", action="store_true", help="Write core-keyed Metal tuning table `tuning/<chip>_<cores>c_<quant>.json`.")
     p_t.add_argument("--verify-only", action="store_true", help="Read-only zero-overhead parity check.")
     p_t.add_argument("--replay-only", action="store_true", help="Replay existing tuning tables without modifying files.")
     p_t.add_argument("--skip-replay", action="store_true", help="Skip replay verification after writing table.")
+    p_t.add_argument("--worker", default=None, help="Running Mac worker TCP address (`<mac-ip>:<port>`) for cluster tune, link probe, and lockfile generation.")
+    p_t.add_argument("--token", default=None, help="Mac worker shared-secret token (or HYBRIDAFD_TOKEN) for `--worker` cluster tune.")
+    p_t.add_argument("--model", default=None, help="Catalog model slug (or 'auto') to solve when `--worker` is specified.")
+    p_t.add_argument("--goal", default="balanced", choices=("c1", "prefill", "batch", "context", "balanced"), help="Objective physics goal for cluster solve (`--worker`).")
+    p_t.add_argument("--live-verify", action="store_true", help="Run <=10s Phase-1 live interleaved wire+kernel verification against `--worker`.")
+    p_t.add_argument("--live-verify-full", action="store_true", help="Opt-in Phase-2 (~60-90s) end-to-end Mac+GPU K shootout over direct-HF weights measuring deterministic per-step latency us with draft=OFF (11/15 paired ABBA gate).")
+    p_t.add_argument("--weights", default=None, help="Direct-HF checkpoint directory for `--live-verify-full` (zero conversion/repacking across candidate K splits).")
+    p_t.add_argument("--verify-k", default=None, help="Comma-separated candidate K cutoffs (e.g. 18,20,22) for `--live-verify-full` (default: auto top 2-3 feasible K around solver optimum).")
+    p_t.add_argument("--verify-rounds", type=int, default=15, help="Paired ABBA rounds for `--live-verify-full` (default: 15, min: 5, requiring >= ceil(11/15 * N) wins).")
+    p_t.add_argument("--verify-steps", type=int, default=16, help="Deterministic draft=OFF decode steps per round for `--live-verify-full` (default: 16).")
+    p_t.add_argument("--verify-url", default=None, help="Live coordinator HTTP base URL for `--live-verify-full`, or per-K mapping (e.g. '6=http://host:28130,8=http://host:28132' or JSON dict).")
+    p_t.add_argument("--dry-run", action="store_true", help="Preview cluster tune / `--live-verify-full` shootout plan without running live shootout or writing lockfile.")
+    p_t.add_argument("--lock-out", default=None, help="Output placement lockfile path (default: hybridafd.lock.json when `--worker` is set).")
+    p_t.add_argument("--export-hw-receipt", default=None, help="Export local Silicon Probe receipt JSON (`hybridafd.hardware_receipt.v1`) to path.")
+    p_t.add_argument("--strict", action="store_true", help="Escalate silicon or link gut-check warnings to hard failures.")
+    p_t.add_argument("--require-wired", action="store_true", help="Fail with ERR_SUBOPTIMAL_FABRIC (exit 25) if Wi-Fi or <100 Mb/s link is detected.")
     p_t.add_argument("--warmup", type=int, default=3)
     p_t.add_argument("--iters", type=int, default=11)
     p_t.add_argument("--rebuild", action="store_true", help="Rebuild hybridafd-tune-metal before running.")
@@ -216,6 +281,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_t.add_argument("--rounds", type=int, default=15, help="Stage-2 interleaved ABBA paired rounds (default: 15).")
     p_t.add_argument("--hysteresis-pct", type=float, default=1.5, help="Noise-floor relative hysteresis percentage (default: 1.5).")
+    p_t.add_argument("--sweep-log", default=None, help="Optional external artifact path (outside git) for full per-candidate sweep logs.")
+    p_t.add_argument("--view", default="spectrum", choices=VIEW_MODES, help="Horizon TUI view mode: spectrum (default), layers, quiet, or delta.")
+    p_t.add_argument("--theme", default="auto", choices=("auto", "dark", "light", "adaptive"), help="Terminal background theme (default auto via live OSC 11, dark fallback when unconfirmed; dark, light, or adaptive).")
+    p_t.add_argument("--no-tui", action="store_true", help="Disable interactive Horizon TUI output and print plain text.")
     p_t.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     # 6. monitor (SSH-native real-time Overlap Waterfall TUI)
@@ -227,6 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_m.add_argument("--api-key", default=None, help="Coordinator Bearer API key (prefer HYBRIDAFD_API_KEY env var).")
     p_m.add_argument("--token", default=None, help="Metal worker AFD_OP_HELLO shared secret (prefer HYBRIDAFD_TOKEN env var).")
     p_m.add_argument("--worker", action="append", default=[], help=f"Optional Metal worker target [id=]host:port (repeatable; default port {DEFAULT_WORKER_PORT}).")
+    p_m.add_argument("--standalone", action="store_true", help="Explicitly monitor a single-machine standalone server (hides split-rig worker/wire panels).")
     p_m.add_argument("--replay", default=None, help="Replay a committed hybridafd.benchmark.v1 receipt JSON (zero hardware required).")
     p_m.add_argument("--window", type=int, default=3, choices=(1, 3, 10), help="Smoothing window in seconds (1, 3, or 10; default 3).")
     p_m.add_argument("--interval", type=float, default=0.5, help="Live poll interval in seconds (0.25–5.0; default 0.5 = 2 Hz; Mac health throttled to 1 Hz).")
@@ -236,7 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_m.add_argument("--separate-rows", action="store_true", help="Shorthand for --ply-mode rows.")
     p_m.add_argument("--local-swap-guard", default="auto", choices=("auto", "on", "off"), help="Treat local macOS swap as a rig guard: auto (when local Mac worker detected), on, or off.")
     p_m.add_argument("--color", default="auto", choices=("auto", "truecolor", "256", "16", "none"), help="Terminal color mode (default auto; respects NO_COLOR and TERM=dumb).")
-    p_m.add_argument("--theme", default="auto", choices=("auto", "dark", "light"), help="Terminal background theme (default auto via live OSC 11, adaptive default-fg fallback when unconfirmed).")
+    p_m.add_argument("--theme", default="auto", choices=("auto", "dark", "light", "adaptive"), help="Terminal background theme (default auto via live OSC 11, dark fallback when unconfirmed; dark, light, or adaptive).")
+    p_m.add_argument("--view", default="layers", choices=VIEW_MODES, help="Horizon TUI view mode: layers (default everywhere), spectrum, quiet, or delta.")
+    p_m.add_argument("--lock", default=None, help="Optional path to hybridafd.lock.json for lock band & target tok/s baseline (falls back to 30s median).")
+    p_m.add_argument("--no-tui", action="store_true", help="Disable interactive alt-screen TUI and print a single plain-text snapshot.")
     p_m.add_argument("--once", action="store_true", help="Print a single snapshot to stdout and exit.")
     p_m.add_argument("--json", action="store_true", help="Emit single structured JSON snapshot and exit.")
     p_m.add_argument("--render-svg", default=None, help="Render the pure-SVG monitor hero to path and exit.")
@@ -252,11 +325,12 @@ def help_json_payload(catalog: Catalog | None = None) -> dict[str, Any]:
         "wire_default": "bf16",
         "transport": "tcp",
         "ssh_probing": False,
+        "horizon_views": list(VIEW_MODES),
         "subcommands": [
             {"name": "plan", "mutates": False, "summary": "Pure offline hardware & split calculator."},
             {"name": "download", "mutates": True, "summary": "Role-specific resumable HF download or offline --weights check."},
             {"name": "worker", "mutates": False, "summary": "Launch Apple Silicon Metal 4 worker with local checks & token auth."},
-            {"name": "serve", "mutates": False, "summary": "Launch Linux CUDA coordinator with live worker TCP handshake probe."},
+            {"name": "serve", "mutates": False, "summary": "Launch Linux CUDA coordinator (or single-machine --standalone GPU/Mac server)."},
             {"name": "tune", "mutates": True, "summary": "Run Apple Silicon Metal 4 Autotuning."},
             {"name": "monitor", "mutates": False, "summary": "SSH-native Overlap Waterfall terminal monitor (zero ports, --replay capable)."},
         ],
@@ -302,7 +376,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "plan":
             res = run_plan_cmd(args)
-            fmt = format_plan_human
+            fmt = lambda payload: format_plan_interactive(  # noqa: E731
+                payload,
+                view=str(getattr(args, "view", "spectrum") or "spectrum"),
+                theme=str(getattr(args, "theme", "auto") or "auto"),
+                no_tui=bool(getattr(args, "no_tui", False)),
+            )
         elif args.command == "download":
             res = run_download_cmd(args)
             fmt = format_download_human

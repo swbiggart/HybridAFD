@@ -207,13 +207,14 @@ class _MockAfdWorkerServer:
 
 class TestHybridAFDCLI(unittest.TestCase):
     def _active_slugs(self) -> set[str]:
-        return {m["slug"] for m in Catalog.load().models}
+        return {m["slug"] for m in Catalog.load().public_models(include_lab=False)}
 
     def test_help_json_zero_ssh_and_active_catalog_models(self) -> None:
         cat = Catalog.load()
         expected_slugs = {m["slug"] for m in cat.public_models(include_lab=False)}
         payload = help_json_payload(cat)
-        self.assertEqual(payload["version"], "0.1.0")
+        expected_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(payload["version"], expected_ver)
         self.assertEqual(payload["schema"], "hybridafd.cli.v1")
         self.assertEqual(payload["wire_default"], "bf16")
         self.assertEqual(payload["transport"], "tcp")
@@ -231,20 +232,20 @@ class TestHybridAFDCLI(unittest.TestCase):
 
     def test_plan_offline_presets_and_measured_vs_estimated_vs_unmeasured(self) -> None:
         # Receipt-backed preset -> measured
-        res = run_plan_cmd(SimpleNamespace(preset="2x-rtx6000-512g-dsv41", list_presets=False))
+        res = run_plan_cmd(SimpleNamespace(preset="2x-rtx6000-2mac-tb5-dsv41", list_presets=False))
         self.assertTrue(res["ok"])
-        self.assertEqual(res["selected"]["split"]["local_layers"], 20)
+        self.assertEqual(res["selected"]["split"]["local_layers"], 22)
         self.assertEqual(res["selected"]["performance"]["source"], "measured")
-        self.assertEqual(res["selected"]["performance"]["tok_s"], 126.3)
+        self.assertEqual(res["selected"]["performance"]["tok_s"], 142.1)
         self.assertEqual(res["selected"]["wire_format"], "bf16")
 
         # Unmeasured context/slots exceeding receipt envelope -> estimated (NEVER "measured"!)
         res_est = run_plan_cmd(
             SimpleNamespace(
-                preset="2x-rtx6000-512g-dsv41",
+                preset="2x-rtx6000-2mac-tb5-dsv41",
                 list_presets=False,
-                context=262144,
-                slots=32,
+                context=196608,
+                slots=16,
             )
         )
         self.assertTrue(res_est["ok"])
@@ -292,7 +293,7 @@ class TestHybridAFDCLI(unittest.TestCase):
             self.assertTrue(res_mm["ok"])
             self.assertEqual(res_mm["selected"]["split"]["local_layers"], 18)
             self.assertEqual(res_mm["selected"]["performance"]["source"], "measured")
-            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 27.9)
+            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 29.2)
 
     def test_download_index_driven_all_4_launch_models_and_zero_shard_hard_fail(self) -> None:
         cat = Catalog.load()
@@ -619,7 +620,7 @@ class TestHybridAFDCLI(unittest.TestCase):
             srv.stop()
 
     def test_monitor_replay_and_serve_default_ports(self) -> None:
-        receipt = REPO_ROOT / "benchmarks" / "receipts" / "workstation_deepseek_v41_flash_2mac_tb5_rdma_nvme.json"
+        receipt = REPO_ROOT / "benchmarks" / "receipts" / "workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json"
         res = run_monitor_cmd(
             SimpleNamespace(
                 replay=str(receipt),
@@ -633,7 +634,7 @@ class TestHybridAFDCLI(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "replay")
-        self.assertAlmostEqual(res["tok_s"], 250.4, places=1)
+        self.assertAlmostEqual(res["tok_s"], 284.1, places=1)
 
         with tempfile.TemporaryDirectory() as td:
             wdir = _make_fake_dsv41_gpu_weights(Path(td) / "dsv41", local_layers=20)
@@ -898,9 +899,41 @@ class TestHybridAFDCLI(unittest.TestCase):
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["local_moe_layers"], 29)
                 self.assertEqual(res["remote_moe_layers"], 11)
-                self.assertEqual(res["env"]["TF_AFD_NO_MTP"], "1")
+                self.assertNotIn("TF_AFD_NO_MTP", res["env"])
                 self.assertEqual(res["env"]["TF_AFD_LOCAL_LAYERS"], "40")
                 self.assertEqual(res["env"]["TF_AFD_RANK1_LOCAL_LAYERS"], "65")
+
+                res_nodraft = run_serve_cmd(
+                    SimpleNamespace(
+                        model="nemotron-3-super-120b-nvfp4",
+                        weights=str(wdir),
+                        local_layers=40,
+                        rank1_local_layers=65,
+                        worker="127.0.0.1:29950",
+                        token="tok-nemo",
+                        host="127.0.0.1",
+                        port=8090,
+                        api_key=None,
+                        unsafe_no_auth=False,
+                        wire_fp8=False,
+                        no_drafts=True,
+                        binary=str(fake_bin),
+                        skip_worker_probe=True,
+                        strict=False,
+                        dry_run=True,
+                    ),
+                    gpu_probe_fn=lambda: {
+                        "driver_ok": True,
+                        "gpus": 2,
+                        "total_vram_gib": 64.0,
+                        "arch": "sm_120",
+                        "names": ["RTX 5090", "RTX 5090"],
+                        "link_gbps": 10.0,
+                    },
+                )
+                self.assertTrue(res_nodraft["ok"])
+                self.assertEqual(res_nodraft["env"]["TF_AFD_NO_MTP"], "1")
+                self.assertIn("--no-drafts", res_nodraft["command"])
 
     def test_deepseek_env_vars_and_layout_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2059,11 +2092,12 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertIn(sel5["split"]["local_layers"], (0, 1))
         self.assertLessEqual(sel5["split"]["gpu_total_gib"], sel5["hardware"]["usable_vram_gib"] + 0.05)
         self.assertLessEqual(sel5["split"]["mac_total_gib"], 440.0)
-        # Default 131K context exceeds the 64K SIM receipt envelope -> estimated (not measured!)
+        # Explicit 131K context exceeds the 64K SIM receipt envelope -> estimated (not measured!)
         p_5090_k0_131k = run_plan_cmd(
             parser.parse_args([
                 "plan", "--vram", "32", "--gpus", "1", "--mac-ram", "512",
-                "--model", "deepseek-v41-flash", "--local-layers", "0", "--engram-offload", "nvme",
+                "--model", "deepseek-v41-flash", "--local-layers", "0",
+                "--context", "131072", "--engram-offload", "nvme",
             ])
         )
         self.assertTrue(p_5090_k0_131k["ok"])
@@ -2104,7 +2138,8 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertTrue(sel_ep["fits"])
         self.assertEqual(sel_ep["hardware"]["mac_count"], 2)
         self.assertEqual(sel_ep["hardware"]["link_topology"], "dual_10gbe_striped")
-        self.assertEqual(sel_ep["split"]["local_layers"], 20)
+        self.assertGreaterEqual(sel_ep["split"]["local_layers"], 20)
+        self.assertTrue(sel_ep.get("solver_optimized"))
         self.assertLess(sel_ep["split"]["mac_total_gib"], 75.0)
         self.assertEqual(sel_ep["performance"]["source"], "unmeasured")
         self.assertIn("--ep-world 2 --ep-rank 0 --link-topology dual_10gbe_striped", sel_ep["commands"]["mac_worker_rank0"])
@@ -2239,9 +2274,14 @@ class TestHybridAFDCLI(unittest.TestCase):
             self.assertGreater(dl_res["plan"]["estimated_staging_disk_gib"], 700.0)
 
             # tune_cmd converts invalid batches / missing replay table into typed HybridAFDError
+            # (including on Linux before dispatching to CUDA autotuner / nvcc)
             with self.assertRaises(HybridAFDError) as bad_b:
                 run_tune_cmd(SimpleNamespace(quant="mxfp4", shape="auto", batches="abc"))
             self.assertEqual(bad_b.exception.code, "ERR_INVALID_ARGS")
+            with unittest.mock.patch("cli.tune_cmd.platform.system", return_value="Linux"):
+                with self.assertRaises(HybridAFDError) as bad_b_linux:
+                    run_tune_cmd(SimpleNamespace(quant="mxfp4", shape="auto", batches="abc"))
+                self.assertEqual(bad_b_linux.exception.code, "ERR_INVALID_ARGS")
 
             with self.assertRaises(HybridAFDError) as miss_t:
                 run_tune_cmd(
@@ -2266,6 +2306,123 @@ class TestHybridAFDCLI(unittest.TestCase):
                     cwd=Path(td),
                 )
             self.assertEqual(miss_t.exception.code, "ERR_CONFIG_NOT_FOUND")
+
+    def test_plan_solver_goal_optimization_sku_guards_and_disk_space_check(self) -> None:
+        """P1-5, P2-9, P2-10, P2-13: plan optimizes K via solve_placement, fails on unknown SKU, checks disk space."""
+        from cli.download_cmd import check_disk_space_gib
+
+        parser = build_parser()
+        cat = Catalog.load()
+        active_slugs = {m["slug"] for m in cat.public_models(include_lab=False)}
+
+        # P1-5: Explicit --model optimizes K via solve_placement per --goal (not fixed legacy K=7!)
+        if "qwen4-35b-bf16" in active_slugs:
+            p_c1 = run_plan_cmd(
+                parser.parse_args(
+                    ["plan", "--vram", "32", "--mac-ram", "96", "--model", "qwen4-35b-bf16", "--goal", "c1"]
+                ),
+                catalog=cat,
+            )
+            p_ctx = run_plan_cmd(
+                parser.parse_args(
+                    ["plan", "--vram", "32", "--mac-ram", "96", "--model", "qwen4-35b-bf16", "--goal", "context"]
+                ),
+                catalog=cat,
+            )
+            self.assertTrue(p_c1["selected"].get("solver_optimized"))
+            self.assertTrue(p_ctx["selected"].get("solver_optimized"))
+            self.assertGreater(
+                p_c1["selected"]["split"]["local_layers"],
+                p_ctx["selected"]["split"]["local_layers"],
+            )
+
+        # P2-9: Unknown --gpu-sku / --mac-sku fail closed with ERR_INVALID_ARGS
+        with self.assertRaises(HybridAFDError) as bad_gpu:
+            run_plan_cmd(
+                parser.parse_args(["plan", "--vram", "32", "--mac-ram", "96", "--gpu-sku", "nvidia_bogus_999"]),
+                catalog=cat,
+            )
+        self.assertEqual(bad_gpu.exception.code, "ERR_INVALID_ARGS")
+
+        with self.assertRaises(HybridAFDError) as bad_mac:
+            run_plan_cmd(
+                parser.parse_args(["plan", "--vram", "32", "--mac-ram", "96", "--mac-sku", "apple_m99_bogus"]),
+                catalog=cat,
+            )
+        self.assertEqual(bad_mac.exception.code, "ERR_INVALID_ARGS")
+
+        # P2-10: Explicit --model + BYO-eval goal without --intelligence-file raises ERR_NON_INTERACTIVE_MISSING_ARG
+        with self.assertRaises(HybridAFDError) as miss_intel:
+            run_plan_cmd(
+                parser.parse_args(
+                    ["plan", "--vram", "96", "--mac-ram", "256", "--model", "deepseek-v41-flash", "--goal", "pareto"]
+                ),
+                catalog=cat,
+            )
+        self.assertEqual(miss_intel.exception.code, "ERR_NON_INTERACTIVE_MISSING_ARG")
+
+        # P2-13: Insufficient disk space raises ERR_DISK_SPACE (exit 24)
+        fake_du = lambda _p: SimpleNamespace(total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3)
+        with self.assertRaises(HybridAFDError) as low_disk:
+            check_disk_space_gib(Path("/tmp"), 50.0, disk_usage_fn=fake_du)
+        self.assertEqual(low_disk.exception.code, "ERR_DISK_SPACE")
+        self.assertEqual(low_disk.exception.exit_code, 24)
+
+    def test_p2_3_single_gpu_only_never_falls_back_to_tp2_and_solver_bugs_propagate(self) -> None:
+        """P2-3: single_gpu_only models (Qwen4-BF16) reject TP=2 on 2x32 GiB + 48 GB and unexpected solver errors propagate."""
+        from unittest import mock
+
+        parser = build_parser()
+        cat = Catalog.load()
+        active_slugs = {m["slug"] for m in cat.public_models(include_lab=False)}
+
+        if "qwen4-35b-bf16" in active_slugs:
+            # Explicit --model qwen4-35b-bf16 on 2x 32 GiB + 48 GB MUST reject TP=2 (never fall back to legacy TP=2!)
+            with self.assertRaises(HybridAFDError) as q4_tp2:
+                run_plan_cmd(
+                    parser.parse_args(
+                        ["plan", "--vram", "64", "--gpus", "2", "--mac-ram", "48", "--model", "qwen4-35b-bf16"]
+                    ),
+                    catalog=cat,
+                )
+            self.assertEqual(q4_tp2.exception.code, "ERR_INVALID_ARGS")
+            self.assertIn("runs on 1 CUDA GPU", q4_tp2.exception.message)
+
+            # Under --model auto on 2x 32 GiB + 48 GB, qwen4-35b-bf16 MUST NOT appear as a fitting TP=2 candidate
+            if "nemotron-3-super-120b-nvfp4" in active_slugs:
+                auto_plan = run_plan_cmd(
+                    parser.parse_args(["plan", "--vram", "64", "--gpus", "2", "--mac-ram", "48", "--model", "auto"]),
+                    catalog=cat,
+                )
+                q4_cand = next(c for c in auto_plan["candidates"] if c["model"] == "qwen4-35b-bf16")
+                self.assertFalse(q4_cand["fits"])
+                self.assertNotEqual(auto_plan["selected"]["model"], "qwen4-35b-bf16")
+            else:
+                with self.assertRaises(HybridAFDError) as auto_err:
+                    run_plan_cmd(
+                        parser.parse_args(["plan", "--vram", "64", "--gpus", "2", "--mac-ram", "48", "--model", "auto"]),
+                        catalog=cat,
+                    )
+                self.assertEqual(auto_err.exception.code, "ERR_VRAM_CAP")
+
+        # Unexpected internal solver errors MUST propagate (no bare `except Exception: pass`!)
+        target_slug = "qwen4-35b-bf16" if "qwen4-35b-bf16" in active_slugs else "deepseek-v41-flash"
+        vram_arg = "32" if target_slug == "qwen4-35b-bf16" else "96"
+        mac_arg = "96" if target_slug == "qwen4-35b-bf16" else "512"
+        with mock.patch("cli.plan_cmd.solve_placement", side_effect=RuntimeError("unexpected solver bug")):
+            with self.assertRaises(RuntimeError) as boom:
+                run_plan_cmd(
+                    parser.parse_args(["plan", "--vram", vram_arg, "--mac-ram", mac_arg, "--model", target_slug]),
+                    catalog=cat,
+                )
+            self.assertIn("unexpected solver bug", str(boom.exception))
+
+    def test_cli_version_matches_repo_version_file(self) -> None:
+        from cli.main import CLI_VERSION, help_json_payload
+
+        expected = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(CLI_VERSION, expected)
+        self.assertEqual(help_json_payload()["version"], expected)
 
 
 if __name__ == "__main__":

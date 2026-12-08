@@ -20,7 +20,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from cli.schemas import BENCHMARK_SCHEMA, HISTORICAL_BENCHMARK_SCHEMAS
-from tools.affected_benchmarks import compute_affected, compute_kernel_fingerprint, load_catalog_data
+from tools.affected_benchmarks import (
+    compute_affected,
+    extract_receipt_fingerprint,
+    extract_receipt_numerics_fingerprint,
+    extract_receipt_performance_fingerprint,
+    extract_reverified_fingerprint,
+    load_catalog_data,
+    verify_receipt_fingerprint,
+)
 from tools.preflight import _receipt_model_key, _receipt_rig_key, is_simulated_receipt
 
 
@@ -265,7 +273,7 @@ def compare_receipt_against_existing(
         badge = "NEW CELL"
     elif baseline["simulated"] and not cand_sum["simulated"]:
         classification = "REPLACES_SIM"
-        badge = "SIM -> REAL"
+        badge = "REAL HARDWARE"
     elif (
         not cand_sum["simulated"]
         and not baseline["simulated"]
@@ -381,56 +389,76 @@ def load_git_base_receipts(repo_root: Path, base_ref: str, receipts_rel_dir: str
 
 
 def _extract_receipt_fingerprint(obj: dict[str, Any]) -> str | None:
-    for cand in (
-        obj.get("kernel_fingerprint"),
-        (obj.get("provenance") or {}).get("kernel_fingerprint") if isinstance(obj.get("provenance"), dict) else None,
-        (obj.get("config") or {}).get("kernel_fingerprint") if isinstance(obj.get("config"), dict) else None,
-    ):
-        if isinstance(cand, str) and cand.strip():
-            return cand.strip()
-    return None
+    return extract_receipt_fingerprint(obj)
 
 
 def _extract_reverified_kfp(obj: dict[str, Any]) -> str | None:
     """Return kernel fingerprint from parity_reverified_at_kernel_fingerprint only when valid smoke evidence is present."""
-    rev = obj.get("parity_reverified_at_kernel_fingerprint")
-    if not isinstance(rev, dict):
-        return None
-    fp = rev.get("fingerprint") or rev.get("short_fingerprint")
-    if not isinstance(fp, str) or len(fp.strip()) < 12 or not re.fullmatch(r"[0-9a-fA-F]+", fp.strip()):
-        return None
-    verified_utc = rev.get("verified_utc")
-    smoke_rig = rev.get("smoke_rig")
-    matched = rev.get("matched_shas")
-    c1 = rev.get("c1_tok_s")
-    if not (isinstance(verified_utc, str) and verified_utc.strip()):
-        return None
-    if not (isinstance(smoke_rig, str) and smoke_rig.strip()):
-        return None
-    if not isinstance(matched, str):
-        return None
-    m_match = re.fullmatch(r"(\d+)/(\d+)", matched.strip())
-    if not m_match or int(m_match.group(1)) <= 0 or m_match.group(1) != m_match.group(2):
-        return None
-    if isinstance(c1, bool) or not isinstance(c1, (int, float)) or not (c1 > 0):
-        return None
-    return fp.strip()
+    fp, _ = extract_reverified_fingerprint(obj)
+    return fp
+
+
+def _clean_fp_val(val: Any) -> str | None:
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def _strict_fp_pair_matches(a: str | None, b: str | None) -> bool:
+    """Return True iff two hex fingerprint strings are equal or canonical 16-hex short vs 64-hex full."""
+    if not a or not b:
+        return False
+    sa, sb = a.strip().lower(), b.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]+", sa) or not re.fullmatch(r"[0-9a-f]+", sb):
+        return False
+    if sa == sb:
+        return True
+    if len(sa) == 64 and len(sb) == 16 and sa[:16] == sb:
+        return True
+    if len(sb) == 64 and len(sa) == 16 and sb[:16] == sa:
+        return True
+    return False
 
 
 def check_fingerprint_restamp(
     candidate: dict[str, Any],
     base: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Detect fingerprint re-stamps where kernel_fingerprint changed without re-measuring every present metric section."""
+    """Detect fingerprint re-stamps where kernel/numerics/performance fingerprint was added, removed, or modified without re-measuring."""
     if not isinstance(base, dict):
         return None
     cand_fp = _extract_receipt_fingerprint(candidate)
     base_fp = _extract_receipt_fingerprint(base)
-    if not cand_fp or not base_fp or cand_fp == base_fp:
+    cand_num = extract_receipt_numerics_fingerprint(candidate)
+    base_num = extract_receipt_numerics_fingerprint(base)
+    cand_perf = extract_receipt_performance_fingerprint(candidate)
+    base_perf = extract_receipt_performance_fingerprint(base)
+
+    cand_prov = candidate.get("provenance") if isinstance(candidate.get("provenance"), dict) else {}
+    base_prov = base.get("provenance") if isinstance(base.get("provenance"), dict) else {}
+    cand_cfg = candidate.get("config") if isinstance(candidate.get("config"), dict) else {}
+    base_cfg = base.get("config") if isinstance(base.get("config"), dict) else {}
+
+    changed_fields: list[str] = []
+    for key in ("kernel_fingerprint", "numerics_fingerprint", "performance_fingerprint"):
+        if (
+            _clean_fp_val(candidate.get(key)) != _clean_fp_val(base.get(key))
+            or _clean_fp_val(cand_prov.get(key)) != _clean_fp_val(base_prov.get(key))
+            or _clean_fp_val(cand_cfg.get(key)) != _clean_fp_val(base_cfg.get(key))
+        ):
+            changed_fields.append(key)
+
+    if not changed_fields:
         return None
-    # Valid structured parity-reverified evidence stamp explicitly authorizes keeping prior measurements.
+
+    # Valid structured parity-reverified evidence stamp explicitly authorizes keeping prior measurements
+    # ONLY when updating the combined kernel_fingerprint itself (never for backfilling/editing split stamps).
     rev_fp = _extract_reverified_kfp(candidate)
-    if rev_fp and (rev_fp == cand_fp or rev_fp.startswith(cand_fp) or cand_fp.startswith(rev_fp)):
+    if (
+        changed_fields == ["kernel_fingerprint"]
+        and rev_fp
+        and cand_fp
+        and cand_fp != base_fp
+        and _strict_fp_pair_matches(rev_fp, cand_fp)
+    ):
         return None
     cand_mt = candidate.get("metrics") or {}
     base_mt = base.get("metrics") or {}
@@ -445,15 +473,21 @@ def check_fingerprint_restamp(
         if cv == bv:
             identical_sections.append(k)
     if identical_sections:
+        fields_lbl = ", ".join(changed_fields)
         return {
             "id": str(candidate.get("id") or "unknown"),
+            "changed_fields": changed_fields,
             "base_fingerprint": base_fp,
             "candidate_fingerprint": cand_fp,
+            "base_numerics_fingerprint": base_num,
+            "candidate_numerics_fingerprint": cand_num,
+            "base_performance_fingerprint": base_perf,
+            "candidate_performance_fingerprint": cand_perf,
             "identical_sections": identical_sections,
             "reason": (
-                f"kernel_fingerprint changed while present metric section(s) {', '.join(identical_sections)} "
-                f"are byte-identical without valid parity_reverified_at_kernel_fingerprint evidence "
-                f"(re-stamp without full re-measurement)."
+                f"fingerprint field(s) ({fields_lbl}) added/removed/modified while present metric section(s) "
+                f"{', '.join(identical_sections)} are byte-identical without valid "
+                f"parity_reverified_at_kernel_fingerprint evidence (re-stamp without full re-measurement)."
             ),
         }
     return None
@@ -462,6 +496,8 @@ def check_fingerprint_restamp(
 def find_stale_affected_receipts(
     changed_files: Sequence[str],
     repo_root: Path,
+    *,
+    base_ref: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Identify v2 receipts whose kernel_fingerprint is stale given changed kernel/tuning files."""
     if not changed_files:
@@ -476,13 +512,14 @@ def find_stale_affected_receipts(
     if not isinstance(cat_data.get("kernel_deps"), dict):
         return None, []
 
-    affected = compute_affected(changed_files, repo_root=repo_root, catalog_data=cat_data)
+    affected = compute_affected(
+        changed_files,
+        repo_root=repo_root,
+        catalog_data=cat_data,
+        base_ref=str(base_ref or ""),
+    )
     if not affected["affected_quants"]:
         return affected, []
-
-    fp_cache: dict[str, str] = {}
-    for q in affected["affected_quants"]:
-        fp_cache[q] = compute_kernel_fingerprint(q, repo_root=repo_root, catalog_data=cat_data)["short_fingerprint"]
 
     stale: list[dict[str, Any]] = []
     for item in affected["affected_receipts"]:
@@ -497,21 +534,27 @@ def find_stale_affected_receipts(
             continue
         if not isinstance(obj, dict) or obj.get("schema") != BENCHMARK_SCHEMA:
             continue
-        recorded = _extract_receipt_fingerprint(obj)
-        reverified = _extract_reverified_kfp(obj)
-        current = fp_cache[quant]
-        is_fresh = bool(
-            (recorded and (recorded == current or recorded.startswith(current) or current.startswith(recorded)))
-            or (reverified and (reverified == current or reverified.startswith(current) or current.startswith(reverified)))
+        ver = verify_receipt_fingerprint(
+            obj,
+            repo_root=repo_root,
+            catalog_data=cat_data,
+            filename=rp.name,
+            receipt_rel=rel,
         )
-        if not is_fresh:
+        if not ver["ok"]:
             stale.append(
                 {
                     "path": rel,
                     "id": str(obj.get("id") or rp.stem),
                     "quant": quant,
-                    "recorded_fingerprint": recorded or "(missing)",
-                    "current_fingerprint": current,
+                    "chips": ver.get("chips") or [],
+                    "status": ver.get("status") or "stale",
+                    "drift_class": ver.get("drift_class") or "unknown",
+                    "change_class": item.get("change_class") or affected.get("change_class"),
+                    "requires_recert": bool(ver.get("requires_recert", True)),
+                    "requires_golden_and_anchor_check": bool(ver.get("requires_golden_and_anchor_check", False)),
+                    "recorded_fingerprint": ver.get("recorded_fingerprint") or "(missing)",
+                    "current_fingerprint": ver.get("expected_short_fingerprint") or "",
                     "reasons": affected["reasons"].get(quant, []),
                     "rerun_cmd": f"./hybridafd tune --quant {quant} --json && python3 bench/validate_receipts.py {rel}",
                 }
@@ -549,7 +592,7 @@ def render_comparisons_markdown(
 
         promo_note = ""
         if cls == "REPLACES_SIM":
-            promo_note = " — **SIM -> REAL hardware promotion**"
+            promo_note = " — **real-hardware anchor receipt**"
         elif cls == "BEATS_CHAMPION":
             promo_note = " — **New champion**"
         elif cls == "NEW_CELL":
@@ -709,7 +752,11 @@ def compare_receipt_files(
         if proc.returncode == 0:
             all_changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
-    affected_scope, stale_receipts = find_stale_affected_receipts(all_changed, root)
+    try:
+        affected_scope, stale_receipts = find_stale_affected_receipts(all_changed, root, base_ref=base_ref)
+    except ValueError as exc:
+        errors.append(str(exc))
+        affected_scope, stale_receipts = None, []
     markdown = render_comparisons_markdown(
         comparisons,
         stale_receipts=stale_receipts,

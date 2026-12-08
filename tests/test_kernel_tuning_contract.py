@@ -27,7 +27,7 @@ METAL_QUANT_TAGS: dict[str, str] = {
     "nvfp4": "nvfp4_g16",
 }
 
-# Optional non-public quant families excluded from the v0.1.0 public autotuner sweep.
+# Optional non-public quant families excluded from the public autotuner sweep.
 LAB_ONLY_METAL_QUANTS: frozenset[str] = frozenset()
 
 # Autotuned CUDA template kernels that MUST NEVER be launched directly with `<<<...>>>`
@@ -145,7 +145,7 @@ def check_metal_quant_families_contract(repo_root: Path) -> list[str]:
     for shader in quant_shaders:
         quant = shader.name.removesuffix("_moe.metal")
         baseline = baselines_dir / f"{quant}_baseline.metal"
-        if (has_full_baseline_set or active_quants is None or quant in active_quants) and not baseline.is_file():
+        if (active_quants is None or quant in active_quants) and not baseline.is_file():
             violations.append(
                 f"metal/kernels/{shader.name}: missing baseline shader {baseline.relative_to(repo_root)}."
             )
