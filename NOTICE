@@ -9,7 +9,10 @@ Upstream Attribution (Apache License 2.0 Section 4(d))
 ===========================================================================
 
 This project builds upon and extends TensorFold via the pinned submodule
-at `third_party/tensorfold` (`third_party/TENSORFOLD_PIN`) and surgical hooks in `patches/0001-tensorfold-afd-core.patch`:
+at `third_party/tensorfold` (`third_party/TENSORFOLD_PIN`), surgical hooks in
+`patches/0001-tensorfold-afd-core.patch`, and modified upstream TensorFold
+Apache-2.0 coordinator modules imported under `coordinators/` (derived from
+the commit pinned in `third_party/TENSORFOLD_PIN`):
 
   TensorFold
   Copyright 2026 TensorFold contributors

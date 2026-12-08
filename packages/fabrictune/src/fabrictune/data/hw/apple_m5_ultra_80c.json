@@ -1,0 +1,81 @@
+{
+  "schema": "fabrictune.hardware_receipt.v1",
+  "sku_id": "apple_m5_ultra_80c",
+  "device_name": "Apple M5 Ultra",
+  "vendor": "apple",
+  "arch": "apple_gpu_m5",
+  "gpu_cores_or_sms": 80,
+  "provenance": {
+    "source": "lab_native",
+    "measured_at_utc": "2026-12-06T21:18:05Z",
+    "os": "macOS 27.2 (26B118)",
+    "driver_or_sdk": "Xcode 27.2 (27B52) / Metal 4",
+    "power_limit_w": null,
+    "default_tdp_w": null,
+    "boost_clock_mhz": null,
+    "ecc_enabled": null,
+    "iogpu_wired_limit_mb": 0,
+    "low_power_mode": false
+  },
+  "ceilings": {
+    "dram_floor_GB_s": 986.4896,
+    "dram_probe_window_ms": 5.5783,
+    "dram_probe_buffer_mib": 384,
+    "fp16_tflops": 32.2211,
+    "bf16_tflops": 28.8672,
+    "fp8_tflops": null,
+    "fp4_tflops": null,
+    "int8_tflops": 6.1067,
+    "tflops_by_path": {
+      "nax_supported": true,
+      "simdgroup": {
+        "fp16": 32.2211,
+        "bf16": 28.8672
+      },
+      "matmul2d_nax": {
+        "fp16": 127.9233,
+        "bf16": 130.3125
+      }
+    },
+    "grouped_gemm_occupancy": {
+      "shape": {
+        "num_experts": 256,
+        "topk": 8,
+        "hidden": 2048,
+        "inter": 512,
+        "dtype": "bf16",
+        "weight_pool_experts": 192
+      },
+      "points": {
+        "m_128": {
+          "m_total": 128,
+          "rows_per_expert": 4.0,
+          "simdgroup_tflops": 3.4532,
+          "matmul2d_nax_tflops": 3.3581,
+          "active_tflops": 3.3581
+        },
+        "m_512": {
+          "m_total": 512,
+          "rows_per_expert": 16.0,
+          "simdgroup_tflops": 13.3306,
+          "matmul2d_nax_tflops": 13.228,
+          "active_tflops": 13.228
+        },
+        "m_2048": {
+          "m_total": 2048,
+          "rows_per_expert": 64.0,
+          "simdgroup_tflops": 13.7538,
+          "matmul2d_nax_tflops": 29.2454,
+          "active_tflops": 29.2454
+        }
+      }
+    }
+  },
+  "verification": {
+    "parity_0ulp_ok": true,
+    "parity_0ulp_sha256": "366e6bca4aabe867da5a638469cc2e78c95d74c089ec2052cd9c6875c17a3064",
+    "probe_footprint_mib": 408.8994,
+    "warmup_ms": 700,
+    "cv_pct": 1.2789
+  }
+}
