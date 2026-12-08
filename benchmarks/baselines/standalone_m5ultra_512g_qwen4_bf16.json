@@ -1,0 +1,462 @@
+{
+  "schema": "hybridafd.standalone_baseline.v1",
+  "id": "standalone_m5ultra_512g_qwen4_bf16",
+  "timestamp_utc": "2026-12-07T19:25:12Z",
+  "kernel_fingerprint": "5adcb265c9edd765",
+  "model": {
+    "slug": "qwen4-35b-bf16",
+    "name": "Qwen4-35B-A3B",
+    "hf_repo": "Qwen/Qwen4-35B-A3B",
+    "quant_family": "bf16",
+    "active_params_b": 3.0,
+    "total_params_b": 35.0
+  },
+  "rig": {
+    "label": "Standalone 512 GB Mac Studio M5 Ultra (No GPU)",
+    "mode": "standalone_mac",
+    "simulated": false,
+    "nodes": [
+      {
+        "role": "standalone_mac",
+        "chip": "Apple M5 Ultra (80-core GPU, 1,228 GB/s unified memory)",
+        "ram_gb": 512,
+        "os": "macOS 26 (Metal 4)"
+      }
+    ]
+  },
+  "engine": {
+    "runner": "hybridafd serve --standalone",
+    "speculative_decoding": "Official bundled MTP-1 (primary) + Opt-In Adaptive DFlash2",
+    "precision": "exact",
+    "context_len": 139264,
+    "parallel_slots": 4,
+    "ple_offload": "rtx_ram",
+    "ple_gib": 38.15,
+    "notes": "Live roofline re-certification on idle 512 GB Apple M5 Ultra (Metal 4 NAX 4096-row prefill + fused decode, commit 4a92aa5), apple_m5_ultra_bf16.json active, 38.15 GiB RAM-resident PLE, 0.00 MB swap, 100% SHA-256 bit-exact across Undrafted (86.46 pooled, 95.3 @8K), MTP-1 (118.84 pooled), and Adaptive DFlash2 (142.42 pooled, JSON 203.66), plus 8K/32K/128K cold==warm exact parity (10243.13 tok/s 32K PF).",
+    "metal_tuning_table": "tuning/apple_m5_ultra_bf16.json",
+    "version": "0.2.0",
+    "commit": "4a92aa5",
+    "tensorfold_pin": "fb00ac31e4823c7370006a51f60b2727c997a205",
+    "thinking_mode": "off",
+    "prefill_pass_rows": 4096
+  },
+  "metrics": {
+    "c1": {
+      "pooled_tok_s": 118.84,
+      "code_tok_s": 123.0,
+      "math_tok_s": 120.64,
+      "json_tok_s": 141.82,
+      "prose_tok_s": 103.66,
+      "short_256_tok_s": 125.87,
+      "undrafted_pooled_tok_s": 86.46,
+      "undrafted_short_256_tok_s": 85.95,
+      "prompts": {
+        "quicksort-raw": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 16,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.0739,
+          "decode_s": 1.02338,
+          "wall_s": 1.09729,
+          "decode_tok_s": 124.1,
+          "prefill_tok_s": 216.5,
+          "sha256": "106e4f7d882ee3d5",
+          "text_preview": "    if len(xs) <= 1:\n        return xs\n    pivot = xs[0]\n    left = [x for x in xs[1:] if x < pivot]",
+          "undrafted_sha256": "106e4f7d882ee3d5",
+          "exact": true
+        },
+        "rust-reverse-words": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 41,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.10231,
+          "decode_s": 1.06604,
+          "wall_s": 1.16835,
+          "decode_tok_s": 119.13,
+          "prefill_tok_s": 400.75,
+          "sha256": "e9125ff4ca0359fa",
+          "text_preview": "# Reversing Words in a Sentence (Rust)\n\n## Implementation\n\n```rust\n/// Reverses the order of words i",
+          "undrafted_sha256": "e9125ff4ca0359fa",
+          "exact": true
+        },
+        "multiply-17-23": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 37,
+          "completion_tokens": 122,
+          "cached_tokens": 0,
+          "ttft_s": 0.28461,
+          "decode_s": 0.96276,
+          "wall_s": 1.24737,
+          "decode_tok_s": 125.68,
+          "prefill_tok_s": 130.0,
+          "sha256": "1c77ff2ce40eb101",
+          "text_preview": "## 17 \u00d7 23\n\n**Step 1:** Break 23 into 20 + 3.\n\n**Step 2:** Multiply 17 by 20.\n> 17 \u00d7 20 = 340\n\n**Ste",
+          "undrafted_sha256": "1c77ff2ce40eb101",
+          "exact": true
+        },
+        "js-debounce-raw": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 18,
+          "completion_tokens": 106,
+          "cached_tokens": 0,
+          "ttft_s": 0.26092,
+          "decode_s": 0.82807,
+          "wall_s": 1.08898,
+          "decode_tok_s": 126.8,
+          "prefill_tok_s": 68.99,
+          "sha256": "e75eec784bc00aed",
+          "text_preview": "  let timer;\n  const debounced = function (...args) {\n    clearTimeout(timer);\n    timer = setTimeou",
+          "undrafted_sha256": "e75eec784bc00aed",
+          "exact": true
+        },
+        "linear-equation": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 59,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.11013,
+          "decode_s": 1.09857,
+          "wall_s": 1.20871,
+          "decode_tok_s": 115.6,
+          "prefill_tok_s": 535.71,
+          "sha256": "9189cf259edaa4d2",
+          "text_preview": "# Solving 3x + 7 = 31\n\n## Understanding the Problem\n\nWe have the equation **3x + 7 = 31** and we nee",
+          "undrafted_sha256": "9189cf259edaa4d2",
+          "exact": true
+        },
+        "sql-left-join": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 43,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.20535,
+          "decode_s": 1.04113,
+          "wall_s": 1.24648,
+          "decode_tok_s": 121.98,
+          "prefill_tok_s": 209.4,
+          "sha256": "2c30cd61c9c97967",
+          "text_preview": "# LEFT JOIN vs. INNER JOIN\n\n## Example Tables\n\n**`customers`**\n\n| id | name    |\n|----|---------|\n| ",
+          "undrafted_sha256": "2c30cd61c9c97967",
+          "exact": true
+        },
+        "fishing-village": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 33,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.28347,
+          "decode_s": 1.22515,
+          "wall_s": 1.50862,
+          "decode_tok_s": 103.66,
+          "prefill_tok_s": 116.41,
+          "sha256": "65183b2ec516477a",
+          "text_preview": "The fog hasn't lifted yet, but it's thinning\u2014just enough to turn the masts of the moored boats into ",
+          "undrafted_sha256": "65183b2ec516477a",
+          "exact": true
+        },
+        "json-config": {
+          "ok": true,
+          "status": 200,
+          "prompt_tokens": 72,
+          "completion_tokens": 128,
+          "cached_tokens": 0,
+          "ttft_s": 0.29348,
+          "decode_s": 0.8955,
+          "wall_s": 1.18897,
+          "decode_tok_s": 141.82,
+          "prefill_tok_s": 245.33,
+          "sha256": "7972c622aa530174",
+          "text_preview": "```json\n{\n  \"cluster_name\": \"titan-gpu-cluster\",\n  \"interconnect\": \"NVLink\",\n  \"nodes\": [\n    {\n    ",
+          "undrafted_sha256": "7972c622aa530174",
+          "exact": true
+        }
+      },
+      "copy_rewrite_verification": {
+        "tok_s": 155.67,
+        "completion_tokens": 512,
+        "sha256": "2523c54a66939ab0",
+        "exact": true,
+        "undrafted_tok_s": 90.25,
+        "undrafted_sha256": "2523c54a66939ab0"
+      },
+      "draft_stats": {
+        "proposed": 786,
+        "accepted": 707,
+        "acceptance_pct": 89.95,
+        "total_proposed": 1740,
+        "total_accepted": 1553,
+        "total_acceptance_pct": 89.25
+      }
+    },
+    "concurrency": [
+      {
+        "concurrency": 2,
+        "succeeded": 2,
+        "total_out_tokens": 250,
+        "wall_s": 1.8723,
+        "agg_tok_s": 133.52,
+        "per_user_tok_s": 76.26
+      },
+      {
+        "concurrency": 4,
+        "context_tokens": 32768,
+        "succeeded": 4,
+        "total_out_tokens": 512,
+        "wall_s": 3.4707,
+        "agg_tok_s": 147.52,
+        "per_user_tok_s": 42.02,
+        "short_agg_tok_s": 145.84,
+        "undrafted_32k_agg_tok_s": 151.18,
+        "dflash2_32k_agg_tok_s": 156.14,
+        "mode": "mtp1_32k_batched"
+      },
+      {
+        "concurrency": 8,
+        "succeeded": 8,
+        "total_out_tokens": 1018,
+        "wall_s": 6.425,
+        "agg_tok_s": 158.44,
+        "per_user_tok_s": 44.77
+      }
+    ],
+    "context": {
+      "8k": {
+        "prompt_tokens": 8293,
+        "cold_ttft_s": 0.93951,
+        "cold_prefill_tok_s": 8826.94,
+        "cold_decode_tok_s": 95.3,
+        "warm_ttft_s": 0.09717,
+        "warm_decode_tok_s": 95.19,
+        "warm_cached_tokens": 8262,
+        "cold_warm_exact": true,
+        "needle_found": true
+      },
+      "32k": {
+        "prompt_tokens": 32384,
+        "cold_ttft_s": 3.16153,
+        "cold_prefill_tok_s": 10243.13,
+        "cold_decode_tok_s": 93.6,
+        "warm_ttft_s": 0.09901,
+        "warm_decode_tok_s": 93.74,
+        "warm_cached_tokens": 32353,
+        "cold_warm_exact": true,
+        "needle_found": true
+      },
+      "128k": {
+        "prompt_tokens": 130188,
+        "cold_ttft_s": 13.22179,
+        "cold_prefill_tok_s": 9846.48,
+        "cold_decode_tok_s": 92.23,
+        "warm_ttft_s": 0.10928,
+        "warm_decode_tok_s": 92.92,
+        "warm_cached_tokens": 130157,
+        "cold_warm_exact": true,
+        "needle_found": true
+      }
+    },
+    "memory": {
+      "mac_phys_footprint_peak_gb": 77.0,
+      "ple_ram_gib": 38.15,
+      "mac_total_approx_gib": 115.15,
+      "mac_swap_used_mb": 0.0,
+      "swap_mb": 0.0,
+      "wired_limit_mb": 0,
+      "nodes": [
+        {
+          "node_id": "m5ultra",
+          "label": "Standalone 512 GB M5 Ultra",
+          "kind": "metal",
+          "used_gib": 115.15,
+          "peak_gib": 115.15,
+          "ram_gib": 512.0,
+          "cap_gib": 440.0,
+          "total_gib": 512.0,
+          "limit_gib": 440.0
+        }
+      ],
+      "swap_delta_mb": 0.0,
+      "system_swap_used_mb": 0.0
+    },
+    "parity": {
+      "status": "exact",
+      "mtp_on_vs_off_exact": "10/10",
+      "dflash2_on_vs_off_exact": "10/10",
+      "catalog_goldens_exact": true,
+      "cold_warm_8k_exact": true,
+      "cold_warm_32k_exact": true,
+      "cold_warm_128k_exact": true
+    },
+    "opt_in_drafter": {
+      "id": "dflash2",
+      "name": "Adaptive DFlash2 (Opt-In)",
+      "hf_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "hf_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+      "policy": "adaptive",
+      "block_size": 8,
+      "max_drafts": 7,
+      "third_party": true,
+      "c1": {
+        "pooled_tok_s": 142.42,
+        "code_tok_s": 154.63,
+        "math_tok_s": 172.6,
+        "json_tok_s": 203.66,
+        "prose_tok_s": 97.43,
+        "short_256_tok_s": 167.63,
+        "undrafted_pooled_tok_s": 86.46,
+        "copy_rewrite_tok_s": 179.11,
+        "copy_rewrite_sha256": "2523c54a66939ab0"
+      },
+      "concurrency": [
+        {
+          "concurrency": 2,
+          "succeeded": 2,
+          "total_out_tokens": 250,
+          "wall_s": 1.4728,
+          "agg_tok_s": 169.74,
+          "per_user_tok_s": 113.14,
+          "split": "standalone (P=4)"
+        },
+        {
+          "concurrency": 4,
+          "succeeded": 4,
+          "total_out_tokens": 506,
+          "wall_s": 2.9697,
+          "agg_tok_s": 170.39,
+          "per_user_tok_s": 58.7,
+          "split": "standalone (P=4)"
+        },
+        {
+          "concurrency": 8,
+          "succeeded": 8,
+          "total_out_tokens": 1018,
+          "wall_s": 5.9624,
+          "agg_tok_s": 170.74,
+          "per_user_tok_s": 60.65,
+          "split": "standalone (P=4)"
+        },
+        {
+          "concurrency": 4,
+          "context_tokens": 32768,
+          "agg_tok_s": 156.14,
+          "per_user_tok_s": 48.42,
+          "wall_s": 3.2791,
+          "total_out_tokens": 512,
+          "split": "standalone (P=4, 32K)"
+        }
+      ],
+      "context": {
+        "8k": {
+          "prompt_tokens": 8293,
+          "cold_ttft_s": 0.97527,
+          "cold_prefill_tok_s": 8503.3,
+          "cold_decode_tok_s": 124.52,
+          "warm_ttft_s": 0.09917,
+          "warm_decode_tok_s": 132.26,
+          "warm_cached_tokens": 8262,
+          "cold_warm_exact": true,
+          "needle_found": true
+        },
+        "32k": {
+          "prompt_tokens": 32384,
+          "cold_ttft_s": 3.19407,
+          "cold_prefill_tok_s": 10138.78,
+          "cold_decode_tok_s": 117.42,
+          "warm_ttft_s": 0.1026,
+          "warm_decode_tok_s": 124.41,
+          "warm_cached_tokens": 32353,
+          "cold_warm_exact": true,
+          "needle_found": true
+        },
+        "128k": {
+          "prompt_tokens": 130188,
+          "cold_ttft_s": 12.9708,
+          "cold_prefill_tok_s": 10037.01,
+          "cold_decode_tok_s": 73.12,
+          "warm_ttft_s": 0.11196,
+          "warm_decode_tok_s": 80.05,
+          "warm_cached_tokens": 130157,
+          "cold_warm_exact": true,
+          "needle_found": true
+        }
+      },
+      "draft_stats": {
+        "proposed": 1530,
+        "accepted": 1090,
+        "acceptance_pct": 71.24,
+        "total_proposed": 3311,
+        "total_accepted": 2329,
+        "total_acceptance_pct": 70.34,
+        "dflash_avg_k": 3.24,
+        "dflash_rounds": 1021
+      },
+      "parity": {
+        "status": "exact",
+        "matched": "10/10",
+        "exact_vs_undrafted": true
+      }
+    },
+    "breakdown": {
+      "kind": "standalone_metal_phase_budget",
+      "profiler": "coordinators/qwen4/cuda_prof.zig (AFD_PROFILE_METAL=1)",
+      "launches_per_decode_token": 745.7,
+      "blits_per_decode_token": 0.0,
+      "decode_wall_ms": 18.54,
+      "decode_cb_gpu_ms": 16.09,
+      "decode_gpu_sum_ms": 15.02,
+      "decode_encode_ms": 2.13,
+      "command_buffer_closure_pct": 93.32,
+      "phases": {
+        "attn_pack_ms": 4.79,
+        "moe_routed_ms": 4.29,
+        "hc_ms": 2.96,
+        "host_encode_ms": 2.13,
+        "head_ms": 1.14,
+        "moe_shared_ms": 0.83,
+        "gdn_core_ms": 0.48,
+        "qsa_core_ms": 0.36,
+        "embed_ple_ms": 0.16
+      },
+      "step_anatomy": {
+        "step_ms": 18.54,
+        "attn_pack_ms": 4.79,
+        "moe_routed_ms": 4.29,
+        "hc_ms": 2.96,
+        "host_encode_ms": 2.13,
+        "head_ms": 1.14,
+        "moe_shared_ms": 0.83,
+        "gdn_core_ms": 0.48,
+        "qsa_core_ms": 0.36,
+        "embed_ple_ms": 0.16,
+        "gaps_and_residual_ms": 1.4
+      }
+    },
+    "roofline": {
+      "status": "pass",
+      "dram_efficiency_pct": 57.89,
+      "dram_floor_gb_s": 986.49,
+      "measured_bytes_per_tok_decode": 6604800000,
+      "dram_bound_decode_tok_s": 149.36,
+      "decode_dram_util_pct": 57.89,
+      "decode_dram_util_8k_pct": 63.81,
+      "decode_dram_util_128k_pct": 61.75,
+      "prefill_32k_nax_util_pct": 43.91,
+      "prefill_32k_cold_tok_s": 10243.13,
+      "waivers": [],
+      "note": "0.2.0 roofline PASS (0 waivers): Metal 4 NAX 4096-row prefill reaches 10243.13 tok/s at 32K (43.91% of M5 Ultra NAX BF16 ceiling >= 15% roofline floor; 10.3x vs 3.0e 992 tok/s), undrafted decode reaches 86.46 pooled / 95.3 @8K (57.89% / 63.81% DRAM util >= 40% roofline floor; launches/tok cut 1,832 -> 745.7, blits 0)."
+    }
+  },
+  "anchor": true,
+  "quant_family": "bf16",
+  "numerics_fingerprint": "35134cd01d51dc4f",
+  "performance_fingerprint": "c2d0a22ca68799fd",
+  "thinking_mode": "off"
+}
