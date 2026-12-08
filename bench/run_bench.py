@@ -37,7 +37,12 @@ from urllib.request import Request, urlopen
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+_FABRICTUNE_SRC = _REPO_ROOT / "packages" / "fabrictune" / "src"
+if _FABRICTUNE_SRC.is_dir() and str(_FABRICTUNE_SRC) not in sys.path:
+    sys.path.insert(0, str(_FABRICTUNE_SRC))
+from cli.afd_adapter import schema_bridge  # noqa: E402
 from cli.ports import DEFAULT_API_PORT, DEFAULT_STATS_PORT, default_stats_port  # noqa: E402
+from fabrictune.bench_check import compare_benchmark_vs_prediction  # noqa: E402
 
 DEFAULT_PROMPTS_PATH = Path(__file__).resolve().parent / "prompts.json"
 
@@ -403,6 +408,207 @@ def run_prefill_pair(
     return out
 
 
+def _load_predicted_benchmark(lock_path: str = "", predicted_path: str = "") -> dict[str, Any] | None:
+    """Load `predicted_benchmark.v1` from `--predicted` or `--lock` (`placement_plan.v1`), bridged to `fabrictune.*`."""
+    src = (predicted_path or "").strip() or (lock_path or "").strip()
+    if not src:
+        return None
+    p = Path(src).expanduser()
+    if not p.is_file():
+        raise RuntimeError(f"Prediction/lock file not found: {p}")
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise RuntimeError(f"Prediction/lock file {p} must contain a JSON object.")
+    bridged = schema_bridge(doc, direction="to_fabrictune")
+    if "predicted_benchmark" in bridged and isinstance(bridged["predicted_benchmark"], dict):
+        return bridged["predicted_benchmark"]
+    if "decode_c1" in bridged:
+        return bridged
+    return None
+
+
+def _normalize_afd_stats(afd_stats: dict[str, Any]) -> dict[str, Any]:
+    """Normalize real coordinator `/afd_stats` JSON (scalar/list *_bytes + nested worker_info) to flat GiB & telemetry keys."""
+    if not isinstance(afd_stats, dict):
+        return {}
+    out: dict[str, Any] = dict(afd_stats)
+    wi = afd_stats.get("worker_info") if isinstance(afd_stats.get("worker_info"), dict) else {}
+    mh = afd_stats.get("mac_health") if isinstance(afd_stats.get("mac_health"), dict) else {}
+
+    # 1. GPU VRAM peak (supports flat vram_peak_gib, scalar gpu_vram_peak_bytes, or list [r0, r1])
+    if out.get("vram_peak_gib") is None and "gpu_vram_peak_bytes" in afd_stats:
+        raw_vram = afd_stats.get("gpu_vram_peak_bytes")
+        if isinstance(raw_vram, list):
+            vals = [float(x) / (1024.0 ** 3) for x in raw_vram if isinstance(x, (int, float)) and x > 0]
+            if vals:
+                out["vram_peak_gib_per_rank"] = [round(v, 3) for v in vals]
+                out["vram_peak_gib"] = round(vals[0], 3)
+        elif isinstance(raw_vram, (int, float)) and raw_vram > 0:
+            out["vram_peak_gib"] = round(float(raw_vram) / (1024.0 ** 3), 3)
+
+    # 2. Host RSS (supports flat host_rss_gib or host_rss_bytes)
+    if out.get("host_rss_gib") is None:
+        raw_rss = afd_stats.get("host_rss_bytes")
+        if isinstance(raw_rss, (int, float)) and raw_rss > 0:
+            out["host_rss_gib"] = round(float(raw_rss) / (1024.0 ** 3), 3)
+
+    # 3. Mac wired memory (supports flat mac_wired_gib, worker_info.mac_wired_gib, or mac_phys_peak_bytes)
+    if out.get("mac_wired_gib") is None:
+        wi_mac = wi.get("mac_wired_gib")
+        if isinstance(wi_mac, (int, float)) and wi_mac > 0:
+            out["mac_wired_gib"] = round(float(wi_mac), 3)
+        else:
+            raw_mp = afd_stats.get("mac_phys_peak_bytes") or mh.get("phys_peak_bytes") or afd_stats.get("mac_phys_cur_bytes")
+            if isinstance(raw_mp, (int, float)) and raw_mp > 0:
+                out["mac_wired_gib"] = round(float(raw_mp) / (1024.0 ** 3), 3)
+
+    # 4. Nested worker_info telemetry (swap_used_mb, wired_limit_mb, low_power_mode, tuning_sha256)
+    for k in ("swap_used_mb", "wired_limit_mb", "low_power_mode", "tuning_sha256"):
+        if out.get(k) is None and wi.get(k) is not None:
+            val = wi.get(k)
+            if k == "tuning_sha256" and isinstance(val, str) and not val.strip():
+                continue
+            out[k] = val
+
+    # 5. Tuning loaded flag (CUDA or Metal tuning digest present)
+    if out.get("tuning_loaded") is None:
+        if isinstance(afd_stats.get("cuda_tuning_loaded"), bool):
+            out["tuning_loaded"] = afd_stats["cuda_tuning_loaded"]
+        elif isinstance(out.get("tuning_sha256"), str) and out["tuning_sha256"].strip():
+            out["tuning_loaded"] = True
+
+    return out
+
+
+def evaluate_bench_gut_check(
+    bench_result: dict[str, Any],
+    predicted: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare live `run_bench.py` results + optional `/afd_stats` against `predicted_benchmark.v1`."""
+    afd_stats = _normalize_afd_stats(
+        bench_result.get("afd_stats") if isinstance(bench_result.get("afd_stats"), dict) else {}
+    )
+    c1_pooled = float((bench_result.get("c1") or {}).get("pooled_tok_s") or 0.0)
+    has_spec_pred = isinstance((predicted.get("decode_c1") or {}).get("speculative"), dict)
+    drafter_mode = afd_stats.get("drafter_mode")
+    drafter_off = drafter_mode in ("none", "off", False)
+
+    measured: dict[str, Any] = {}
+    if c1_pooled > 0.0:
+        if has_spec_pred and not drafter_off:
+            measured["decode_c1_speculative_tok_s"] = c1_pooled
+        else:
+            measured["decode_c1_base_tok_s"] = c1_pooled
+
+    batch_map: dict[str, float] = {}
+    for c in bench_result.get("concurrency") or []:
+        if int(c.get("succeeded", 0)) > 0 and float(c.get("agg_tok_s", 0.0)) > 0.0:
+            batch_map[str(c["concurrency"])] = float(c["agg_tok_s"])
+    if batch_map:
+        measured["decode_batch_tok_s"] = batch_map
+
+    pf_map: dict[str, dict[str, Any]] = {}
+    for pf in bench_result.get("prefill") or []:
+        entry: dict[str, Any] = {}
+        if pf.get("cold_ok") and pf.get("cold_prefill_tok_s") is not None:
+            entry["cold_tok_s"] = float(pf["cold_prefill_tok_s"])
+        if pf.get("warm_ok") and pf.get("warm_ttft_s") is not None:
+            entry["warm_ttft_s"] = float(pf["warm_ttft_s"])
+        if entry:
+            if pf.get("target_tokens"):
+                pf_map[str(int(pf["target_tokens"]))] = entry
+            if pf.get("prompt_tokens"):
+                pf_map[str(int(pf["prompt_tokens"]))] = entry
+    if pf_map:
+        measured["prefill"] = pf_map
+
+    node_mem: dict[str, dict[str, Any]] = {}
+    per_rank_vram = afd_stats.get("vram_peak_gib_per_rank")
+    if isinstance(per_rank_vram, list) and per_rank_vram:
+        for idx, vgib in enumerate(per_rank_vram):
+            node_mem[f"gpu{idx}"] = {
+                "device_peak_gib": vgib,
+                "host_rss_gib": afd_stats.get("host_rss_gib") if idx == 0 else None,
+            }
+    elif afd_stats.get("vram_peak_gib") is not None or afd_stats.get("host_rss_gib") is not None:
+        node_mem["gpu0"] = {
+            "device_peak_gib": afd_stats.get("vram_peak_gib"),
+            "host_rss_gib": afd_stats.get("host_rss_gib"),
+        }
+    if afd_stats.get("mac_wired_gib") is not None:
+        node_mem["mac0"] = {"device_peak_gib": afd_stats.get("mac_wired_gib")}
+    if node_mem:
+        measured["node_memory_gib"] = node_mem
+
+    telemetry: dict[str, Any] = {}
+    for tk in ("swap_used_mb", "wired_limit_mb", "low_power_mode", "tuning_sha256", "tuning_loaded", "drafter_mode", "drafter_accept_rate"):
+        if tk in afd_stats and afd_stats[tk] is not None:
+            telemetry[tk] = afd_stats[tk]
+    if has_spec_pred:
+        telemetry["drafter_expected_enabled"] = True
+
+    return compare_benchmark_vs_prediction(measured, predicted, telemetry=telemetry)
+
+
+def resolve_bench_fingerprints(
+    model_id: str,
+    *,
+    quant: str = "",
+    chips: list[str] | None = None,
+    afd_stats: dict[str, Any] | None = None,
+    repo_root: Path = _REPO_ROOT,
+    require_catalog: bool = True,
+) -> dict[str, Any] | None:
+    """Resolve combined + split (numerics/performance) kernel fingerprints for a benchmark run.
+
+    Fails closed on catalog/role/fingerprint errors or missing hardware chip(s) for quant families
+    with per-chip tuning tables (never silently stamping mismatched base-scope fingerprints).
+    Pass `require_catalog=False` only in isolated unit-test environments without `models/catalog.json`.
+    """
+    cat_path = repo_root / "models" / "catalog.json"
+    if not cat_path.is_file():
+        if not require_catalog:
+            return None
+        raise FileNotFoundError(f"models/catalog.json not found at {cat_path}")
+
+    from tools.affected_benchmarks import (
+        compute_kernel_fingerprint,
+        infer_receipt_chips,
+        infer_receipt_quant_family_from_obj,
+        load_catalog_data,
+        normalize_quant,
+    )
+
+    cat = load_catalog_data(catalog_path=cat_path, repo_root=repo_root)
+    q = normalize_quant(quant) if quant.strip() else infer_receipt_quant_family_from_obj(
+        {"id": model_id, "model_slug": model_id, "config": {"model": model_id}},
+        cat.get("models") or (),
+    )
+    if not q:
+        return None
+    resolved_chips: list[str] = sorted({c.strip().lower() for c in (chips or []) if c.strip()})
+    if not resolved_chips and isinstance(afd_stats, dict):
+        resolved_chips = infer_receipt_chips({"rig": afd_stats, "title": str(afd_stats.get("model") or model_id)})
+
+    base = compute_kernel_fingerprint(q, chips=None, repo_root=repo_root, catalog_data=cat)
+    chip_tuning = base.get("chip_tuning_files") or {}
+    if chip_tuning and not resolved_chips:
+        raise ValueError(
+            f"Cannot resolve chip-scoped kernel fingerprints for quant {q!r} without explicit --chip "
+            f"or inferred hardware chip(s) (per-chip tuning tables exist for: {', '.join(sorted(chip_tuning))}); "
+            f"refusing silent base-scope fallback"
+        )
+
+    fp = compute_kernel_fingerprint(q, chips=resolved_chips or None, repo_root=repo_root, catalog_data=cat)
+    return {
+        "quant_family": fp["quant"],
+        "chips": list(fp.get("chips") or resolved_chips),
+        "kernel_fingerprint": fp["short_fingerprint"],
+        "numerics_fingerprint": fp["short_numerics_fingerprint"],
+        "performance_fingerprint": fp["short_performance_fingerprint"],
+    }
+
+
 def detect_model_id(base_url: str, api_key: str) -> str:
     sc, data = http_get_json(f"{base_url}/v1/models", api_key=api_key)
     if sc == 200 and isinstance(data, dict) and data.get("data"):
@@ -411,6 +617,12 @@ def detect_model_id(base_url: str, api_key: str) -> str:
 
 
 def run_suite(args: argparse.Namespace) -> dict[str, Any]:
+    # Fail fast BEFORE running the benchmark suite if --lock or --predicted is missing/invalid (P2-12)
+    pred_doc = _load_predicted_benchmark(
+        lock_path=str(getattr(args, "lock", "") or ""),
+        predicted_path=str(getattr(args, "predicted", "") or ""),
+    )
+
     base_url = args.url.rstrip("/")
     api_key = args.api_key or os.environ.get("HYBRIDAFD_API_KEY", "")
     prompts_doc = json.loads(Path(args.prompts).read_text(encoding="utf-8"))
@@ -545,22 +757,43 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
         and ("copy_rewrite" not in internal_checks or bool(internal_checks["copy_rewrite"].get("ok")))
     )
 
+    ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     result: dict[str, Any] = {
         "ok": suite_ok,
         "schema": "hybridafd.bench_run.v1",
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_utc": ts_utc,
         "url": base_url,
         "model": model_id,
         "c1": c1_summary,
         "concurrency": conc_results,
         "prefill": prefill_results,
     }
+    fp_info = resolve_bench_fingerprints(
+        model_id,
+        quant=str(getattr(args, "quant", "") or ""),
+        chips=list(getattr(args, "chip", None) or []),
+        afd_stats=afd_stats,
+    )
+    if fp_info is not None:
+        result["kernel_fingerprint"] = fp_info["kernel_fingerprint"]
+        result["numerics_fingerprint"] = fp_info["numerics_fingerprint"]
+        result["performance_fingerprint"] = fp_info["performance_fingerprint"]
+        result["provenance"] = {
+            "timestamp_utc": ts_utc,
+            "quant_family": fp_info["quant_family"],
+            "kernel_fingerprint": fp_info["kernel_fingerprint"],
+            "numerics_fingerprint": fp_info["numerics_fingerprint"],
+            "performance_fingerprint": fp_info["performance_fingerprint"],
+        }
     if errors:
         result["errors"] = errors
     if internal_checks:
         result["internal_checks"] = internal_checks
     if afd_stats is not None:
         result["afd_stats"] = afd_stats
+
+    if pred_doc is not None:
+        result["gut_check"] = evaluate_bench_gut_check(result, pred_doc)
     return result
 
 
@@ -589,6 +822,20 @@ def format_human(res: dict[str, Any]) -> str:
             f"  [internal] Copy-Rewrite verification: {rw.get('decode_tok_s')} tok/s "
             f"(tokens={rw.get('completion_tokens')}, sha={rw.get('sha256')})"
         )
+    gc = res.get("gut_check")
+    if isinstance(gc, dict):
+        lines.append(
+            f"  Gut-Check vs Plan : {gc.get('status')} "
+            f"({gc.get('checked_count', 0)} checked, {gc.get('warning_count', 0)} warnings)"
+        )
+        for c_item in gc.get("checks") or []:
+            if c_item.get("status") == "WARN":
+                lines.append(
+                    f"    [WARN] {c_item['metric']}: measured={c_item['measured']} vs predicted={c_item['predicted']} "
+                    f"({c_item['delta_pct']:+.1f}%, threshold ±{c_item['warn_threshold_pct']:.1f}%)"
+                )
+        for culprit in (gc.get("ranked_culprits") or [])[:2]:
+            lines.append(f"    Culprit: [{culprit['code']}] {culprit['detail']}")
     errs = res.get("errors") or []
     if errs:
         lines.append(f"  Errors ({len(errs)})      : {errs[0]}")
@@ -609,8 +856,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=f"Optional AFD stats URL (defaults to :<port+1>/afd_stats, e.g. :{DEFAULT_STATS_PORT}, then <url>/afd_stats).",
     )
+    ap.add_argument(
+        "--lock",
+        default="",
+        help="Optional hybridafd.lock.json (`placement_plan.v1`) for post-benchmark Gut-Check vs predicted performance.",
+    )
+    ap.add_argument(
+        "--predicted",
+        default="",
+        help="Optional standalone `predicted_benchmark.v1` JSON file for post-benchmark Gut-Check.",
+    )
     ap.add_argument("--api-key", default="", help="Optional Bearer API key (defaults to HYBRIDAFD_API_KEY).")
     ap.add_argument("--model", default="", help="Model ID (auto-detected from /v1/models if omitted).")
+    ap.add_argument("--quant", default="", help="Optional quant family slug for split kernel fingerprint provenance.")
+    ap.add_argument("--chip", action="append", default=None, help="Optional hardware chip slug(s) for split kernel fingerprint provenance.")
     ap.add_argument("--prompts", default=str(DEFAULT_PROMPTS_PATH), help="Path to prompts.json.")
     ap.add_argument("--max-tokens", type=int, default=128, help="Decode tokens per C=1 and concurrency prompt.")
     ap.add_argument("--concurrency", default="2,4,8", help="Comma-separated concurrency levels (or 'none').")

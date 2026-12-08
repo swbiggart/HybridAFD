@@ -14,6 +14,7 @@ performs offline validation with zero Hugging Face network calls.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
 
-from cli.catalog import Catalog, model_layer_stats, model_local_layer_bounds
+from cli.catalog import Catalog, model_backbone_layers, model_layer_stats, model_local_layer_bounds
 from cli.errors import HybridAFDError
 from slicer.slice import plan_role_shards
 
@@ -196,8 +197,103 @@ def _resolve_unindexed_plan(
     }
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_optional_drafter(model: dict[str, Any], drafter_id: str | None = None) -> dict[str, Any]:
+    """Select an opt-in drafter entry from `model['optional_drafters']`."""
+    opt = model.get("optional_drafters") or []
+    if not isinstance(opt, list) or not opt:
+        raise HybridAFDError(
+            "ERR_UNSUPPORTED_MODEL",
+            f"Model '{model['slug']}' does not declare any opt-in optional_drafters in models/catalog.json.",
+        )
+    if drafter_id:
+        want = drafter_id.strip().lower()
+        for entry in opt:
+            if str(entry.get("id", "")).strip().lower() == want:
+                return entry
+        avail = [str(e.get("id")) for e in opt]
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"Unknown --drafter-id '{drafter_id}' for {model['slug']} (available: {', '.join(avail)}).",
+        )
+    if len(opt) == 1:
+        return opt[0]
+    avail = [str(e.get("id")) for e in opt]
+    raise HybridAFDError(
+        "ERR_INVALID_ARGS",
+        f"Multiple optional_drafters exist for {model['slug']}; specify --drafter-id ({', '.join(avail)}).",
+    )
+
+
+def validate_drafter_weights(
+    drafter_dir: Path,
+    model: dict[str, Any],
+    *,
+    drafter_entry: dict[str, Any] | None = None,
+    verify_sha256: bool = False,
+) -> dict[str, Any]:
+    """Validate a local speculative drafter checkpoint directory offline."""
+    if not drafter_dir.exists() or not drafter_dir.is_dir():
+        raise HybridAFDError(
+            "ERR_WEIGHTS_MISMATCH",
+            f"Drafter directory does not exist: {drafter_dir}",
+            details={"drafter_dir": str(drafter_dir), "model": model["slug"]},
+        )
+    cfg_path = drafter_dir / "config.json"
+    st_path = drafter_dir / "model.safetensors"
+    missing = [name for name, p in (("config.json", cfg_path), ("model.safetensors", st_path)) if not p.is_file()]
+    if missing:
+        raise HybridAFDError(
+            "ERR_WEIGHTS_MISMATCH",
+            f"Drafter directory {drafter_dir} is missing required file(s): {', '.join(missing)}.",
+            fix=f"Download with `./hybridafd download --model {model['slug']} --role drafter --dir {drafter_dir}`.",
+            details={"drafter_dir": str(drafter_dir), "missing": missing},
+        )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid drafter config.json in {drafter_dir}: {exc}")
+
+    sha_actual: str | None = None
+    expected_sha = (drafter_entry or {}).get("safetensors_sha256")
+    if verify_sha256 and expected_sha:
+        sha_actual = _sha256_file(st_path)
+        if sha_actual.lower() != str(expected_sha).lower():
+            raise HybridAFDError(
+                "ERR_WEIGHTS_MISMATCH",
+                f"Drafter model.safetensors SHA-256 mismatch in {drafter_dir}: expected {expected_sha}, got {sha_actual}.",
+                details={"drafter_dir": str(drafter_dir), "expected_sha256": expected_sha, "actual_sha256": sha_actual},
+            )
+    return {
+        "ok": True,
+        "mode": "offline_validate",
+        "model": model["slug"],
+        "role": "drafter",
+        "weights_dir": str(drafter_dir),
+        "shard_count": 1,
+        "total_gib": round(st_path.stat().st_size / (1024 ** 3), 2),
+        "model_type": cfg.get("model_type", "dflash2"),
+        "sha256": sha_actual,
+    }
+
+
 def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) -> dict[str, Any]:
     """Validate an existing local weights directory offline (zero network calls)."""
+    if role == "drafter":
+        entry = None
+        try:
+            entry = resolve_optional_drafter(model)
+        except HybridAFDError:
+            entry = None
+        return validate_drafter_weights(weights_dir, model, drafter_entry=entry, verify_sha256=False)
+
     if not weights_dir.exists() or not weights_dir.is_dir():
         raise HybridAFDError(
             "ERR_WEIGHTS_MISMATCH",
@@ -231,12 +327,43 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
 
     missing_indexed: list[str] = []
     idx_path = weights_dir / "model.safetensors.index.json"
-    if idx_path.exists():
+    full_idx_path = weights_dir / "model.safetensors.index.full.json"
+    present = {p.name for p in safetensors}
+
+    if role == "standalone":
+        if idx_path.exists():
+            try:
+                cur_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid model.safetensors.index.json in {weights_dir}: {exc}")
+            if (cur_idx.get("metadata") or {}).get("hybridafd_filtered_shards"):
+                raise HybridAFDError(
+                    "ERR_WEIGHTS_MISMATCH",
+                    f"Weights directory {weights_dir} contains a role-sliced index (hybridafd_filtered_shards) and cannot be used for --standalone.",
+                    fix=f"Download the complete unmodified checkpoint with `./hybridafd download --model {model['slug']} --role standalone --dir <dir>`.",
+                    details={"weights_dir": str(weights_dir), "filtered_index": True},
+                )
+        ref_idx_path = full_idx_path if full_idx_path.is_file() else idx_path
+        if ref_idx_path.is_file():
+            try:
+                ref_idx = json.loads(ref_idx_path.read_text(encoding="utf-8"))
+                wmap = ref_idx.get("weight_map") or {}
+                referenced = sorted(set(wmap.values()))
+                missing_indexed = [s for s in referenced if s not in present]
+            except Exception as exc:
+                raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid index {ref_idx_path.name} in {weights_dir}: {exc}")
+            if missing_indexed:
+                raise HybridAFDError(
+                    "ERR_WEIGHTS_MISMATCH",
+                    f"Standalone weights directory {weights_dir} is missing {len(missing_indexed)} shard(s) from {ref_idx_path.name}: {', '.join(missing_indexed[:5])}{'...' if len(missing_indexed) > 5 else ''}.",
+                    fix=f"Download all shards with `./hybridafd download --model {model['slug']} --role standalone --dir {weights_dir}`.",
+                    details={"weights_dir": str(weights_dir), "missing_shards": missing_indexed},
+                )
+    elif idx_path.exists():
         try:
             idx = json.loads(idx_path.read_text(encoding="utf-8"))
             wmap = idx.get("weight_map") or {}
             referenced = sorted(set(wmap.values()))
-            present = {p.name for p in safetensors}
             missing_indexed = [s for s in referenced if s not in present]
         except Exception:
             pass
@@ -311,8 +438,18 @@ def write_filtered_index(
     }
 
 
-def _build_hf_download_cmd(hf_base: list[str], repo: str, target_dir: Path, includes: list[str], excludes: list[str]) -> list[str]:
+def _build_hf_download_cmd(
+    hf_base: list[str],
+    repo: str,
+    target_dir: Path,
+    includes: list[str],
+    excludes: list[str],
+    *,
+    revision: str | None = None,
+) -> list[str]:
     cmd = list(hf_base) + [repo, "--local-dir", str(target_dir)]
+    if revision:
+        cmd.extend(["--revision", revision])
     for pat in includes:
         cmd.extend(["--include", pat])
     for pat in excludes:
@@ -332,8 +469,147 @@ def run_download_cmd(
     cat = catalog or Catalog.load()
     model = cat.get_model(args.model)
     role = str(args.role).lower()
-    if role not in ("mac", "gpu"):
-        raise HybridAFDError("ERR_INVALID_ARGS", f"--role must be 'mac' or 'gpu' (got '{role}').")
+    if role not in ("mac", "gpu", "standalone", "drafter"):
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--role must be 'mac', 'gpu', 'standalone', or 'drafter' (got '{role}').")
+
+    if role == "drafter":
+        if getattr(args, "local_layers", None) is not None:
+            raise HybridAFDError("ERR_INVALID_ARGS", "--local-layers cannot be combined with --role drafter.")
+        drafter_entry = resolve_optional_drafter(model, getattr(args, "drafter_id", None))
+        if getattr(args, "weights", None):
+            return validate_drafter_weights(Path(args.weights).expanduser(), model, drafter_entry=drafter_entry, verify_sha256=True)
+        target_dir_raw = getattr(args, "dir", None)
+        if not target_dir_raw:
+            raise HybridAFDError("ERR_INVALID_ARGS", "Pass `--dir <path>` to download, or `--weights <local-dir>` for offline validation.")
+        target_dir = Path(target_dir_raw).expanduser()
+        dry_run = bool(getattr(args, "dry_run", False))
+        hf_base = _find_hf_cli()
+        cli_base = hf_base or ["hf", "download"]
+        includes = list(drafter_entry["allow_patterns"])
+        cli_cmd = _build_hf_download_cmd(
+            cli_base,
+            drafter_entry["hf_repo"],
+            target_dir,
+            includes,
+            [],
+            revision=drafter_entry["hf_revision"],
+        )
+        third_party_notice = (
+            f"Opt-in third-party drafter checkpoint ({drafter_entry['hf_repo']} @ {drafter_entry['hf_revision'][:12]}, "
+            f"license={drafter_entry.get('license', 'unspecified-upstream')}); default out-of-the-box serving uses official bundled MTP-1."
+        )
+        plan = {
+            "repo": drafter_entry["hf_repo"],
+            "revision": drafter_entry["hf_revision"],
+            "drafter_id": drafter_entry["id"],
+            "drafter_name": drafter_entry["name"],
+            "third_party": bool(drafter_entry.get("third_party", False)),
+            "license": drafter_entry.get("license", "unspecified-upstream"),
+            "role": "drafter",
+            "local_layers": model_backbone_layers(model),
+            "resolution": "pinned_drafter_files",
+            "shards": ["model.safetensors"],
+            "total_shards": 1,
+            "selected_shard_count": 1,
+            "include": includes,
+            "exclude": [],
+            "estimated_download_gib": round(float(drafter_entry["vram_gib"]), 2),
+            "note": third_party_notice,
+        }
+        if dry_run:
+            return {
+                "ok": True,
+                "mode": "dry_run",
+                "model": model["slug"],
+                "role": "drafter",
+                "dir": str(target_dir),
+                "plan": plan,
+                "third_party_notice": third_party_notice,
+                "command": cli_cmd,
+            }
+        if hf_base is None and run_fn is subprocess.run:
+            raise HybridAFDError("ERR_DOWNLOAD_FAILED", "Neither `hf` nor `huggingface-cli` was found in PATH.", details={"command": cli_cmd})
+        target_dir.mkdir(parents=True, exist_ok=True)
+        proc = run_fn(cli_cmd, check=False)
+        if getattr(proc, "returncode", 1) != 0:
+            raise HybridAFDError("ERR_DOWNLOAD_FAILED", f"Hugging Face drafter download failed with exit code {proc.returncode}.", details={"command": cli_cmd, "returncode": proc.returncode})
+        val = validate_drafter_weights(target_dir, model, drafter_entry=drafter_entry, verify_sha256=True)
+        return {
+            "ok": True,
+            "mode": "downloaded",
+            "model": model["slug"],
+            "role": "drafter",
+            "dir": str(target_dir),
+            "plan": plan,
+            "validation": val,
+            "third_party_notice": third_party_notice,
+            "command": cli_cmd,
+        }
+
+    if role == "standalone":
+        if not bool(model.get("standalone_supported", False)):
+            raise HybridAFDError(
+                "ERR_UNSUPPORTED_MODEL",
+                f"Model '{model['slug']}' does not support single-machine --role standalone.",
+            )
+        if getattr(args, "local_layers", None) is not None:
+            raise HybridAFDError("ERR_INVALID_ARGS", "--local-layers cannot be combined with --role standalone (standalone downloads the full unmodified checkpoint).")
+        if getattr(args, "weights", None):
+            return validate_local_weights(Path(args.weights).expanduser(), model, "standalone")
+        target_dir_raw = getattr(args, "dir", None)
+        if not target_dir_raw:
+            raise HybridAFDError("ERR_INVALID_ARGS", "Pass `--dir <path>` to download, or `--weights <local-dir>` for offline validation.")
+        target_dir = Path(target_dir_raw).expanduser()
+        dry_run = bool(getattr(args, "dry_run", False))
+        repo = model["upstream_repo"]
+        hf_base = _find_hf_cli()
+        cli_base = hf_base or ["hf", "download"]
+        backbone_layers = model_backbone_layers(model)
+        cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, [], list(DEFAULT_EXCLUDES))
+        plan = {
+            "repo": repo,
+            "role": "standalone",
+            "local_layers": backbone_layers,
+            "backbone_layers": backbone_layers,
+            "local_moe_layers": backbone_layers,
+            "remote_moe_layers": 0,
+            "remote_layers": 0,
+            "resolution": "standalone_full",
+            "shards": [],
+            "include": [],
+            "exclude": list(DEFAULT_EXCLUDES),
+            "estimated_download_gib": round(float(model["total_gib"]), 1),
+            "estimated_staging_disk_gib": round(float(model["total_gib"]), 1),
+            "note": "Full unmodified official checkpoint (all shards, zero slicing) for single-machine --standalone inference.",
+        }
+        if dry_run:
+            return {
+                "ok": True,
+                "mode": "dry_run",
+                "model": model["slug"],
+                "role": "standalone",
+                "dir": str(target_dir),
+                "plan": plan,
+                "command": cli_cmd,
+            }
+        if hf_base is None and run_fn is subprocess.run:
+            raise HybridAFDError("ERR_DOWNLOAD_FAILED", "Neither `hf` nor `huggingface-cli` was found in PATH.", details={"command": cli_cmd})
+        target_dir.mkdir(parents=True, exist_ok=True)
+        proc = run_fn(cli_cmd, check=False)
+        if getattr(proc, "returncode", 1) != 0:
+            raise HybridAFDError("ERR_DOWNLOAD_FAILED", f"Hugging Face download failed with exit code {proc.returncode}.", details={"command": cli_cmd, "returncode": proc.returncode})
+        val = validate_local_weights(target_dir, model, "standalone")
+        return {
+            "ok": True,
+            "mode": "downloaded",
+            "model": model["slug"],
+            "role": "standalone",
+            "dir": str(target_dir),
+            "plan": plan,
+            "landed_shard_count": val["shard_count"],
+            "validation": val,
+            "command": cli_cmd,
+        }
 
     local_layers = int(
         args.local_layers if args.local_layers is not None else model.get("default_local_layers", 0)
@@ -507,6 +783,36 @@ def run_download_cmd(
     )
 
 
+def check_disk_space_gib(
+    target_dir: Path,
+    required_gib: float,
+    *,
+    margin: float = 1.10,
+    disk_usage_fn: Any = shutil.disk_usage,
+) -> float:
+    """Verify target volume has at least `margin * required_gib` free GiB (raises `ERR_DISK_SPACE` exit 24)."""
+    if required_gib <= 0.0:
+        return 0.0
+    probe_dir = target_dir
+    while not probe_dir.exists() and probe_dir.parent != probe_dir:
+        probe_dir = probe_dir.parent
+    usage = disk_usage_fn(str(probe_dir))
+    free_gib = float(usage.free) / (1024.0 ** 3)
+    needed_gib = float(required_gib) * float(margin)
+    if free_gib < needed_gib:
+        raise HybridAFDError(
+            "ERR_DISK_SPACE",
+            f"Insufficient free disk space at {probe_dir}: {free_gib:.1f} GiB free < {needed_gib:.1f} GiB required ({margin:.2f}x of {required_gib:.1f} GiB).",
+            details={
+                "path": str(probe_dir),
+                "free_gib": round(free_gib, 2),
+                "required_gib": round(float(required_gib), 2),
+                "needed_with_margin_gib": round(needed_gib, 2),
+            },
+        )
+    return free_gib
+
+
 def _execute_shard_download(
     *,
     model: dict[str, Any],
@@ -519,6 +825,7 @@ def _execute_shard_download(
     dry_run: bool,
     run_fn: Any,
     full_index: dict[str, Any] | None = None,
+    disk_usage_fn: Any = shutil.disk_usage,
 ) -> dict[str, Any]:
     if hf_base is None and run_fn is subprocess.run:
         raise HybridAFDError(
@@ -526,6 +833,9 @@ def _execute_shard_download(
             "Neither `hf` nor `huggingface-cli` was found in PATH.",
             details={"command": cli_cmd},
         )
+    est_gib = float(plan.get("estimated_staging_gib") or plan.get("estimated_download_gib") or 0.0)
+    if est_gib > 0.0 and not dry_run and run_fn is subprocess.run:
+        check_disk_space_gib(target_dir, est_gib, disk_usage_fn=disk_usage_fn)
     target_dir.mkdir(parents=True, exist_ok=True)
     proc = run_fn(cli_cmd, check=False)
     if getattr(proc, "returncode", 1) != 0:

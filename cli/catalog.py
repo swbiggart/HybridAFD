@@ -250,6 +250,50 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
             if isinstance(drafter.get("gib"), bool) or not isinstance(drafter.get("gib"), (int, float)):
                 raise CatalogValidationError(f"Model {slug}: drafter.gib must be a number.")
 
+        standalone_sup = model.get("standalone_supported")
+        if standalone_sup is not None and not isinstance(standalone_sup, bool):
+            raise CatalogValidationError(f"Model {slug}: standalone_supported must be a boolean.")
+        for sfield in ("standalone_gpu_min_gib", "standalone_mac_min_gib"):
+            sval = model.get(sfield)
+            if sval is not None:
+                if isinstance(sval, bool) or not isinstance(sval, (int, float)) or float(sval) <= 0:
+                    raise CatalogValidationError(f"Model {slug}: {sfield} must be a positive number.")
+
+        opt_drafters = model.get("optional_drafters")
+        if opt_drafters is not None:
+            if not isinstance(opt_drafters, list):
+                raise CatalogValidationError(f"Model {slug}: optional_drafters must be a list.")
+            seen_dids: set[str] = set()
+            for didx, od in enumerate(opt_drafters):
+                if not isinstance(od, dict):
+                    raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}] must be an object.")
+                for req_s in ("id", "name", "hf_repo", "hf_revision"):
+                    if not isinstance(od.get(req_s), str) or not od[req_s].strip():
+                        raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].{req_s} must be a non-empty string.")
+                if od["id"] in seen_dids:
+                    raise CatalogValidationError(f"Model {slug}: duplicate optional_drafters id {od['id']!r}.")
+                seen_dids.add(od["id"])
+                rev = od["hf_revision"].strip()
+                if len(rev) != 40 or any(ch not in "0123456789abcdefABCDEF" for ch in rev):
+                    raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].hf_revision must be a 40-hex commit SHA.")
+                sha_pin = od.get("safetensors_sha256")
+                if sha_pin is not None:
+                    if not isinstance(sha_pin, str) or len(sha_pin) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in sha_pin):
+                        raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].safetensors_sha256 must be a 64-hex SHA-256 digest.")
+                pats = od.get("allow_patterns")
+                if not isinstance(pats, list) or not pats or not all(isinstance(p, str) and p.strip() for p in pats):
+                    raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].allow_patterns must be a non-empty list of strings.")
+                for nf in ("vram_gib", "base_vram_gib", "per_slot_vram_gib"):
+                    if nf in od and (isinstance(od[nf], bool) or not isinstance(od[nf], (int, float)) or float(od[nf]) < 0):
+                        raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].{nf} must be a non-negative number.")
+                if "vram_gib" not in od or float(od["vram_gib"]) <= 0:
+                    raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].vram_gib must be a positive number.")
+                dd = od.get("default_depth")
+                if isinstance(dd, bool) or not isinstance(dd, int) or dd <= 0:
+                    raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].default_depth must be a positive int.")
+                if "third_party" in od and not isinstance(od["third_party"], bool):
+                    raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].third_party must be a boolean.")
+
         if not model["golden_shas"]:
             raise CatalogValidationError(f"Model {slug}: golden_shas must contain at least one verified digest.")
         for pname, digest in model["golden_shas"].items():
@@ -262,12 +306,61 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
         if not is_lab and not receipts:
             raise CatalogValidationError(f"Model {slug}: public launch model must have at least one measured_receipts entry.")
 
+        anchor_receipts = model.get("anchor_receipts")
+        if anchor_receipts is not None:
+            if not isinstance(anchor_receipts, list) or not all(isinstance(r, str) and r for r in anchor_receipts):
+                raise CatalogValidationError(f"Model {slug}: anchor_receipts must be a list of non-empty strings.")
+
         hw_tiers = model.get("hardware_tiers")
         if hw_tiers is not None:
             if not isinstance(hw_tiers, list) or not hw_tiers or any(t not in ALLOWED_HARDWARE_TIERS for t in hw_tiers):
                 raise CatalogValidationError(
                     f"Model {slug}: hardware_tiers must be a non-empty subset of {ALLOWED_HARDWARE_TIERS}."
                 )
+
+    anchor_registry = data.get("anchor_receipts")
+    if anchor_registry is None:
+        raise CatalogValidationError("Missing required top-level 'anchor_receipts' registry.")
+    seen_anchors: set[str] = set()
+    if isinstance(anchor_registry, dict):
+        if not anchor_registry:
+            raise CatalogValidationError("'anchor_receipts' registry must be non-empty.")
+        for fam, paths in anchor_registry.items():
+            if not isinstance(fam, str) or not fam.strip():
+                raise CatalogValidationError("anchor_receipts family keys must be non-empty strings.")
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+                raise CatalogValidationError(
+                    f"anchor_receipts.{fam} must be a non-empty list of repo-relative paths."
+                )
+            for p in paths:
+                norm_p = p.strip().lstrip("./")
+                if norm_p in seen_anchors:
+                    raise CatalogValidationError(f"Duplicate anchor_receipts entry: {norm_p!r}.")
+                seen_anchors.add(norm_p)
+    elif isinstance(anchor_registry, list):
+        if not anchor_registry or not all(isinstance(p, str) and p.strip() for p in anchor_registry):
+            raise CatalogValidationError("'anchor_receipts' must be a non-empty list of repo-relative paths.")
+        for p in anchor_registry:
+            seen_anchors.add(p.strip().lstrip("./"))
+    else:
+        raise CatalogValidationError("'anchor_receipts' must be a JSON object or list.")
+
+    lab_anchor_registry = data.get("lab_anchor_receipts")
+    if lab_anchor_registry is not None:
+        if not isinstance(lab_anchor_registry, dict):
+            raise CatalogValidationError("'lab_anchor_receipts' must be a JSON object when present.")
+        for fam, paths in lab_anchor_registry.items():
+            if not isinstance(fam, str) or not fam.strip():
+                raise CatalogValidationError("lab_anchor_receipts family keys must be non-empty strings.")
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+                raise CatalogValidationError(
+                    f"lab_anchor_receipts.{fam} must be a non-empty list of repo-relative paths."
+                )
+            for p in paths:
+                norm_p = p.strip().lstrip("./")
+                if norm_p in seen_anchors:
+                    raise CatalogValidationError(f"Duplicate anchor entry across anchor_receipts/lab_anchor_receipts: {norm_p!r}.")
+                seen_anchors.add(norm_p)
 
     kernel_deps = data.get("kernel_deps")
     if kernel_deps is not None:
@@ -287,6 +380,59 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
             sw = kernel_deps["shared_wire"]
             if not isinstance(sw, list) or not all(isinstance(p, str) and p for p in sw):
                 raise CatalogValidationError("kernel_deps.shared_wire must be a list of repo-relative paths.")
+
+        kernel_dep_roles = data.get("kernel_dep_roles")
+        if kernel_dep_roles is None:
+            raise CatalogValidationError(
+                "'kernel_dep_roles' is required whenever 'kernel_deps' is declared (fail-closed numerics vs performance classification)."
+            )
+        if not isinstance(kernel_dep_roles, dict):
+            raise CatalogValidationError("'kernel_dep_roles' must be a JSON object.")
+        unknown_roles = sorted(set(kernel_dep_roles.keys()) - {"numerics", "performance"})
+        if unknown_roles:
+            raise CatalogValidationError(
+                f"kernel_dep_roles contains unsupported role key(s): {unknown_roles} (expected only 'numerics' and 'performance')."
+            )
+        role_sets: dict[str, set[str]] = {}
+        for rname in ("numerics", "performance"):
+            rlist = kernel_dep_roles.get(rname)
+            if not isinstance(rlist, list) or not all(isinstance(p, str) and p.strip() for p in rlist):
+                raise CatalogValidationError(f"kernel_dep_roles.{rname} must be a list of repo-relative paths.")
+            cleaned_r: set[str] = set()
+            dups_r: list[str] = []
+            for p in rlist:
+                norm_p = p.strip().lstrip("./")
+                if norm_p in cleaned_r:
+                    dups_r.append(norm_p)
+                cleaned_r.add(norm_p)
+            if dups_r:
+                raise CatalogValidationError(
+                    f"kernel_dep_roles.{rname} contains duplicate entry(s): {sorted(set(dups_r))}"
+                )
+            role_sets[rname] = cleaned_r
+        overlap = sorted(role_sets["numerics"] & role_sets["performance"])
+        if overlap:
+            raise CatalogValidationError(
+                f"kernel_dep_roles files cannot belong to both numerics and performance: {overlap}"
+            )
+        all_kd_files = {
+            p.strip().lstrip("./")
+            for vals in kernel_deps.values()
+            if isinstance(vals, list)
+            for p in vals
+            if isinstance(p, str) and p.strip()
+        }
+        classified_files = role_sets["numerics"] | role_sets["performance"]
+        unclassified = sorted(all_kd_files - classified_files)
+        if unclassified:
+            raise CatalogValidationError(
+                f"Unclassified kernel_deps file(s) missing from kernel_dep_roles: {unclassified}"
+            )
+        orphans = sorted(classified_files - all_kd_files)
+        if orphans:
+            raise CatalogValidationError(
+                f"Orphan kernel_dep_roles file(s) not present in kernel_deps: {orphans}"
+            )
 
     return data
 
@@ -344,6 +490,10 @@ class Catalog:
     @property
     def kernel_deps(self) -> dict[str, list[str]]:
         return {k: list(v) for k, v in (self.data.get("kernel_deps") or {}).items()}
+
+    @property
+    def kernel_dep_roles(self) -> dict[str, list[str]]:
+        return {k: list(v) for k, v in (self.data.get("kernel_dep_roles") or {}).items()}
 
     def slugs(self, include_lab: bool = False) -> list[str]:
         return [m["slug"] for m in self.public_models(include_lab=include_lab)]

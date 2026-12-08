@@ -62,15 +62,351 @@ from cli.ports import (
     DEFAULT_WORKER_PORT,
     default_stats_port,
 )
+from cli.schemas import BENCHMARK_SCHEMA
+
+try:
+    from cli.horizon_tui import (
+        ANSI_RE,
+        GIB,
+        HORIZON_HEIGHT,
+        HORIZON_WIDTH,
+        PLY_MODES,
+        SPARK_BLOCKS,
+        SVG_DRAWN_GLYPHS,
+        TAPE_COLS,
+        TAPE_VIEWS,
+        VIEW_MODES,
+        HorizonMonitorState,
+        MonitorLockBaseline,
+        StepWaterfallData,
+        TapePollSample,
+        _BIG_DIGITS,
+        _Canvas,
+        _GUTTER,
+        _MAX_CONTENT_WIDTH,
+        _Part,
+        _alloc_bar_widths,
+        _big_rows,
+        _canvas_to_ansi,
+        _plen,
+        _svg_num,
+        _vis_len,
+        canvas_to_svg,
+        derive_median_lock_baseline,
+        layout_monitor_tape_canvas,
+        load_monitor_lock_baseline,
+        next_view,
+        render_too_small,
+        validate_view,
+    )
+    _HORIZON_TUI_AVAILABLE = True
+except ImportError:  # v0.1.0 export without cli/horizon_tui.py
+    _HORIZON_TUI_AVAILABLE = False
+    VIEW_MODES: tuple[str, ...] = ("layers", "spectrum", "quiet", "delta")  # type: ignore[no-redef]
+    TAPE_VIEWS: tuple[str, ...] = ("quiet", "spectrum", "delta")  # type: ignore[no-redef]
+    PLY_MODES: tuple[str, ...] = ("solid", "rows")  # type: ignore[no-redef]
+    HORIZON_WIDTH = 96  # type: ignore[misc]
+    HORIZON_HEIGHT = 22  # type: ignore[misc]
+    _GUTTER = 10  # type: ignore[misc]
+    _MAX_CONTENT_WIDTH = 104  # type: ignore[misc]
+    TAPE_COLS = 60  # type: ignore[misc]
+    SPARK_BLOCKS = "▁▂▃▄▅▆▇█"  # type: ignore[misc]
+    ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")  # type: ignore[misc]
+    GIB = float(1 << 30)  # type: ignore[misc]
+    _Part = tuple  # type: ignore[misc]
+    _BIG_DIGITS: dict[str, tuple[str, str, str]] = {  # type: ignore[no-redef]
+        "0": ("█▀█", "█ █", "▀▀▀"), "1": ("▀█ ", " █ ", "▀▀▀"), "2": ("▀▀█", "▄▀▀", "▀▀▀"),
+        "3": ("▀▀█", " ▀█", "▀▀▀"), "4": ("█ █", "▀▀█", "  ▀"), "5": ("█▀▀", "▀▀█", "▀▀▀"),
+        "6": ("█▀▀", "█▀█", "▀▀▀"), "7": ("▀▀█", "  █", "  ▀"), "8": ("█▀█", "█▀█", "▀▀▀"),
+        "9": ("█▀█", "▀▀█", "▀▀▀"), ".": (" ", " ", "▄"), "-": ("   ", "▀▀▀", "   "),
+    }
+    _FB_SVG_BOTTOM = {"▁": 1, "▂": 2, "▃": 3, "▄": 4, "▅": 5, "▆": 6, "▇": 7, "█": 8}
+    _FB_SVG_TOP = {"▀": 4, "▔": 1}
+    _FB_SVG_QUAD = {"▖": (0, 1), "▗": (1, 1), "▘": (0, 0), "▝": (1, 0), "▌": (0, 2), "▐": (1, 2)}
+    _FB_SVG_RULES = "─┄├┤"
+    SVG_DRAWN_GLYPHS = frozenset(_FB_SVG_BOTTOM) | frozenset(_FB_SVG_TOP) | frozenset(_FB_SVG_QUAD) | frozenset(_FB_SVG_RULES)  # type: ignore[misc]
+    HorizonMonitorState = Any  # type: ignore[misc,assignment]
+    MonitorLockBaseline = Any  # type: ignore[misc,assignment]
+    StepWaterfallData = Any  # type: ignore[misc,assignment]
+    derive_median_lock_baseline = None  # type: ignore[assignment]
+    layout_monitor_tape_canvas = None  # type: ignore[assignment]
+    load_monitor_lock_baseline = None  # type: ignore[assignment]
+    render_too_small = None  # type: ignore[assignment]
+
+    @dataclasses.dataclass
+    class TapePollSample:  # type: ignore[no-redef]
+        timestamp: float = 0.0
+        tok_s: float | None = None
+        prefill_tok_s: float | None = None
+        prefill_busy_pct: float = 0.0
+        prefill_cuda_pct: float = 0.0
+        prefill_mac_pct: float = 0.0
+        accepted: float | None = None
+        l0_ms: float | None = None
+        rtx_upper_ms: float | None = None
+        exposed_wait_ms: float | None = None
+        lm_dspark_ms: float | None = None
+        hidden_ms: float | None = None
+        wire_gbps: float = 0.0
+        rpc_rtt_ms: float | None = None
+        active_slots: int = 0
+        waiting_slots: int = 0
+        answered: bool = True
+        worker_ok: bool = True
+
+        @property
+        def has_datum(self) -> bool:
+            return self.answered and (self.tok_s is not None or self.prefill_busy_pct >= 2.0)
+
+        def to_dict(self) -> dict[str, Any]:
+            return dataclasses.asdict(self)
+
+    def next_view(cur: str) -> str:  # type: ignore[no-redef]
+        return "layers"
+
+    def validate_view(raw: str | None, *, default: str = "layers") -> str:  # type: ignore[no-redef]
+        if raw is None or not str(raw).strip():
+            return default
+        v = str(raw).strip().lower()
+        if v not in VIEW_MODES:
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"--view must be one of {VIEW_MODES} (got {raw!r}).",
+                fix=f"Pass one of: {', '.join(VIEW_MODES)}.",
+            )
+        return v
+
+    def _vis_len(s: str) -> int:  # type: ignore[no-redef]
+        return len(ANSI_RE.sub("", s))
+
+    def _plen(parts: Sequence[_Part]) -> int:  # type: ignore[no-redef]
+        return sum(len(p[0]) for p in parts)
+
+    def _big_rows(text: str) -> list[str]:  # type: ignore[no-redef]
+        rows = ["", "", ""]
+        for i, ch in enumerate(text):
+            g = _BIG_DIGITS.get(ch, _BIG_DIGITS["-"])
+            for r in range(3):
+                rows[r] += (" " if i else "") + g[r]
+        return rows
+
+    def _svg_num(v: float) -> str:  # type: ignore[no-redef]
+        s = f"{v:.1f}"
+        return s[:-2] if s.endswith(".0") else s
+
+    def _alloc_bar_widths(parts: Sequence[float], total_w: int, scale_max: float) -> list[int]:  # type: ignore[no-redef]
+        if total_w <= 0 or scale_max <= 0:
+            return [0] * len(parts)
+        raw = [max(0.0, v) / scale_max * total_w for v in parts]
+        widths = [int(math.floor(x)) for x in raw]
+        for i, v in enumerate(parts):
+            if v > 0 and widths[i] == 0 and sum(widths) < total_w:
+                widths[i] = 1
+        target_sum = min(total_w, int(round(sum(raw))))
+        for i in sorted(range(len(parts)), key=lambda i: raw[i] - math.floor(raw[i]), reverse=True):
+            if sum(widths) >= target_sum:
+                break
+            if parts[i] > 0:
+                widths[i] += 1
+        while sum(widths) > total_w:
+            widths[max(range(len(widths)), key=lambda i: widths[i])] -= 1
+        return widths
+
+    class _Canvas:  # type: ignore[no-redef]
+        def __init__(self, width: int) -> None:
+            self.width = int(width)
+            self.rows: list[list[Any]] = []
+            self.tags: list[str] = []
+            self.lane_tags: list[list[Any]] = []
+
+        def row(self, tag: str = "") -> int:
+            self.rows.append([None] * self.width)
+            self.lane_tags.append([None] * self.width)
+            self.tags.append(tag)
+            return len(self.rows) - 1
+
+        def register_lane(self, rows: Sequence[int], **_: Any) -> str:
+            return f"r{rows[0]}"
+
+        def put(self, r: int, c: int, text: str, tok: str = "INK2", *, bold: bool = False, dim: bool = False, reverse: bool = False, lane: str | None = None) -> int:
+            cells = self.rows[r]
+            for ch in text:
+                if ch != " " and 0 <= c < self.width:
+                    cells[c] = (ch, tok, bool(bold), bool(dim))
+                c += 1
+            return c
+
+        def seq(self, r: int, c: int, parts: Sequence[_Part], *, lane: str | None = None) -> int:
+            for p in parts:
+                c = self.put(r, c, p[0], p[1] if len(p) > 1 else "INK2", bold=bool(p[2]) if len(p) > 2 else False, dim=bool(p[3]) if len(p) > 3 else False)
+            return c
+
+        def right(self, r: int, parts: Sequence[_Part], end: int | None = None) -> int:
+            start = ((self.width - 1) if end is None else end) - _plen(parts)
+            self.seq(r, start, parts)
+            return start
+
+        def free(self, r: int, c: int, n: int) -> bool:
+            if n <= 0 or c < 0 or c + n > self.width - 1:
+                return False
+            return all(cell is None for cell in self.rows[r][max(0, c - 1) : min(self.width, c + n + 1)])
+
+        def place(self, r: int, c: int, parts: Sequence[_Part]) -> bool:
+            if not self.free(r, c, _plen(parts)):
+                return False
+            self.seq(r, c, parts)
+            return True
+
+        def drop(self, tag: str) -> None:
+            keep = [i for i, t in enumerate(self.tags) if t != tag]
+            self.rows = [self.rows[i] for i in keep]
+            self.lane_tags = [self.lane_tags[i] for i in keep]
+            self.tags = [self.tags[i] for i in keep]
+
+    def _canvas_to_ansi(cv: _Canvas, color_mode: str, theme: str) -> str:  # type: ignore[no-redef]
+        lines: list[str] = []
+        for cells in cv.rows:
+            last = max((i for i, x in enumerate(cells) if x is not None), default=-1)
+            out: list[str] = []
+            c = 0
+            while c <= last:
+                cell = cells[c]
+                e = c
+                if cell is None:
+                    while e <= last and cells[e] is None:
+                        e += 1
+                    out.append(" " * (e - c))
+                else:
+                    style = cell[1:]
+                    end = c + 1
+                    while e <= last:
+                        nxt = cells[e]
+                        if nxt is None:
+                            e += 1
+                        elif nxt[1:] == style:
+                            e += 1
+                            end = e
+                        else:
+                            break
+                    e = end
+                    text = "".join(x[0] if x is not None else " " for x in cells[c:e])
+                    out.append(style_text(text, style[0], color_mode, bold=style[1], dim=style[2], theme=theme))
+                c = e
+            lines.append("".join(out))
+        return "\n".join(lines)
+
+    def canvas_to_svg(cv: _Canvas, *, caption: str = "", aria_label: str = "HybridAFD Horizon", width_px: int = 960, theme: str = "dark") -> str:  # type: ignore[no-redef]
+        cols = cv.width
+        cell_w, cell_h, font_px = 9.6, 20.0, 15.8
+        pad_x, pad_y = max(12.0, (width_px - cols * cell_w) / 2.0), 20.0
+        W = int(width_px)
+        cap_y = pad_y + len(cv.rows) * cell_h + 12.0
+        H = int(cap_y + 36.0)
+        font_m = "ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace"
+        font_u = "system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif"
+        esc = lambda s: xml_escape(str(s), {'"': "&quot;", "'": "&#39;"})  # noqa: E731
+        ink2 = TUI_DARK_TOKENS["INK2"].hex
+        def _hex(tok: str) -> str:
+            return TUI_DARK_TOKENS[tok].hex if tok in TUI_DARK_TOKENS else TOKENS[tok].hex
+        def _attrs(tok: str, bold: bool, dim: bool, text: bool) -> str:
+            col = _hex(tok)
+            a = "" if (text and col == ink2) else f' fill="{col}"'
+            if text and bold:
+                a += ' font-weight="700"'
+            if dim:
+                a += ' opacity=".42"'
+            return a
+        out = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="{esc(aria_label)}">',
+            f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="11.5" fill="{C_PLANE}" stroke="{C_LINE2}"/>',
+            f'<g font-family="{font_m}" font-size="{font_px}" fill="{ink2}">',
+        ]
+        for r, cells in enumerate(cv.rows):
+            y0, c = pad_y + r * cell_h, 0
+            while c < cols:
+                cell = cells[c]
+                if cell is None:
+                    c += 1
+                    continue
+                ch, tok, bold, dim = cell
+                style, x0, e = (tok, bold, dim), pad_x + c * cell_w, c
+                if ch in _FB_SVG_BOTTOM or ch in _FB_SVG_TOP:
+                    tbl, top = (_FB_SVG_BOTTOM, False) if ch in _FB_SVG_BOTTOM else (_FB_SVG_TOP, True)
+                    while e < cols and cells[e] is not None and cells[e][0] in tbl and cells[e][1:] == style:
+                        e += 1
+                    edge = y0 if top else y0 + cell_h
+                    d, i = [f"M{_svg_num(x0)} {_svg_num(edge)}"], c
+                    while i < e:
+                        j = i
+                        while j < e and cells[j][0] == cells[i][0]:
+                            j += 1
+                        h = cell_h * tbl[cells[i][0]] / 8.0
+                        d.append(f"V{_svg_num(edge + h if top else edge - h)}H{_svg_num(pad_x + j * cell_w)}")
+                        i = j
+                    d.append(f"V{_svg_num(edge)}Z")
+                    out.append(f'<path d="{"".join(d)}"{_attrs(tok, bold, dim, False)}/>')
+                elif ch in _FB_SVG_QUAD:
+                    while e < cols and cells[e] == cell:
+                        e += 1
+                    dx, vp = _FB_SVG_QUAD[ch]
+                    qy, qh = (y0, cell_h) if vp == 2 else ((y0 + cell_h / 2.0, cell_h / 2.0) if vp == 1 else (y0, cell_h / 2.0))
+                    for i in range(c, e):
+                        out.append(f'<rect x="{_svg_num(pad_x + i * cell_w + dx * cell_w / 2.0)}" y="{_svg_num(qy)}" width="{_svg_num(cell_w / 2.0)}" height="{_svg_num(qh)}"{_attrs(tok, bold, dim, False)}/>')
+                elif ch in "─┄":
+                    while e < cols and cells[e] == cell:
+                        e += 1
+                    dash = ' stroke-dasharray="3 3"' if ch == "┄" else ""
+                    op = ' opacity=".42"' if dim else ""
+                    out.append(f'<path d="M{_svg_num(x0)} {_svg_num(y0 + cell_h / 2.0)}H{_svg_num(pad_x + e * cell_w)}" fill="none" stroke="{_hex(tok)}" stroke-width="1.3"{dash}{op}/>')
+                elif ch in "├┤":
+                    e = c + 1
+                    mx, my, arm = x0 + cell_w / 2.0, y0 + cell_h / 2.0, (x0 + cell_w if ch == "├" else x0)
+                    op = ' opacity=".42"' if dim else ""
+                    out.append(f'<path d="M{_svg_num(mx)} {_svg_num(y0 + 4)}V{_svg_num(y0 + cell_h - 4)}M{_svg_num(mx)} {_svg_num(my)}H{_svg_num(arm)}" fill="none" stroke="{_hex(tok)}" stroke-width="1.3"{op}/>')
+                else:
+                    while e < cols:
+                        nxt = cells[e]
+                        if nxt is None:
+                            ahead = cells[e + 1] if e + 1 < cols else None
+                            if ahead is not None and ahead[1:] == style and ahead[0] not in SVG_DRAWN_GLYPHS:
+                                e += 1
+                                continue
+                            break
+                        if nxt[1:] != style or nxt[0] in SVG_DRAWN_GLYPHS:
+                            break
+                        e += 1
+                    txt = "".join(x[0] if x is not None else " " for x in cells[c:e])
+                    tl = f' textLength="{_svg_num((e - c) * cell_w)}"' if e - c > 1 else ""
+                    out.append(f'<text x="{_svg_num(x0)}" y="{_svg_num(y0 + 14.6)}"{tl}{_attrs(tok, bold, dim, True)}>{esc(txt)}</text>')
+                c = e
+        out.append("</g>")
+        out.append(f'<rect x="20" y="{_svg_num(cap_y)}" width="{W - 40}" height="24" rx="4" fill="{C_SCREEN}"/>')
+        out.append(f'<text x="{W // 2}" y="{_svg_num(cap_y + 16)}" text-anchor="middle" font-family="{font_u}" font-size="11.2" fill="{TUI_DARK_TOKENS["INK3"].hex}">{esc(caption)}</text>')
+        out.append("</svg>\n")
+        return "\n".join(out)
 
 # Binary AFD wire protocol constants (matching proto/afd_protocol.h)
 AFD_PROTO_VERSION = 1
 AFD_WIRE_MAGIC = 0x41464431
 AFD_OP_HEALTH = 1
+AFD_OP_PING = 4
 AFD_OP_MODEL_INFO = 6
 AFD_OP_WORKER_INFO = 7
 AFD_OP_HELLO = 8
+AFD_OP_BENCH_PROBE = 9
+AFD_OP_TUNING_DIGEST = 10
+AFD_OP_ERR = 0xFFFF
+AFD_STATUS_OK = 0
+AFD_STATUS_UNAUTHORIZED = 1
+AFD_STATUS_INVALID_REQ = 2
+AFD_STATUS_INTERNAL_ERR = 3
+AFD_STATUS_BUSY = 4
 AFD_CAP_WORKER_INFO = 0x00000008
+AFD_CAP_AUTH_REQUIRED = 0x00000010
+AFD_CAP_DUAL_STRIPED = 0x00000020
+AFD_CAP_BENCH_PROBE = 0x00000040
+AFD_CAP_TUNING_DIGEST = 0x00000080
+AFD_CAP_PROBE_ONLY = 0x00000100
 AFD_MAX_CTRL_PAYLOAD = 65536
 AFD_HDR_FMT = "<IHHII"
 AFD_HDR_SZ = struct.calcsize(AFD_HDR_FMT)  # 16 bytes
@@ -80,14 +416,11 @@ MODEL_INFO_FMT = "<8I"
 MODEL_INFO_SZ = struct.calcsize(MODEL_INFO_FMT)  # 32 bytes
 MAC_HEALTH_FMT = "<8I14Q"
 MAC_HEALTH_SZ = struct.calcsize(MAC_HEALTH_FMT)  # 144 bytes
-FP4_MODE_NAMES = {0: "mxfp4", 1: "nvfp4", 2: "fp8b128"}
-GIB = float(1 << 30)
-SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+FP4_MODE_NAMES = {0: "mxfp4", 1: "nvfp4", 2: "fp8b128", 3: "bf16"}
 WINDOW_CHOICES = (1, 3, 10)
 DEFAULT_POLL_INTERVAL = 0.5
 MIN_POLL_INTERVAL = 0.25
 MAX_POLL_INTERVAL = 5.0
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LINK_2P5_RX = re.compile(r"2[._p]5\s*g")  # tcp_2_5gbe / tcp_2.5gbe / tcp_2p5gbe
 
 
@@ -137,10 +470,16 @@ class MonitorFrame:
     tok_s: float | None = None
     prefill_tok_s: float | None = None
     prefill_busy_pct: float = 0.0
+    prefill_cuda_pct: float = 0.0
+    prefill_mac_pct: float = 0.0
     sparkline: list[float] = dataclasses.field(default_factory=list)
     prefill_history: list[float] = dataclasses.field(default_factory=list)
     dspark_acc_history: list[float] = dataclasses.field(default_factory=list)
     spark_phases: list[tuple[str, float, float]] = dataclasses.field(default_factory=list)
+    tape_samples: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    last_datum_age_s: float | None = None
+    stalled: bool = False
+    stall_detail: str = ""
     dspark_avg_accepted: float | None = None
     dspark_target_k: int | None = None
     dspark_calls: int | None = None
@@ -185,6 +524,7 @@ class MonitorFrame:
     api_url: str = ""
     stats_url: str = ""
     tuning_loaded: bool | None = None
+    execution_topology: str = "split"
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -518,6 +858,7 @@ class WorkerProbeClient:
                         "total_layers": tlay,
                         "quant": FP4_MODE_NAMES.get(fp4m, f"mode_{fp4m}"),
                         "cap_flags": capf,
+                        "probe_only": bool(capf & AFD_CAP_PROBE_ONLY),
                     }
             except ValueError:
                 raise
@@ -610,6 +951,7 @@ def read_local_macos_swap_mb() -> float | None:
 
 _FALLBACK_METAL_WORKER_NAMES = frozenset({
     "hybridafd-mac-worker",
+    "hybridafd-mac-server",
 })
 
 
@@ -781,9 +1123,11 @@ class MonitorEngine:
         local_is_rig_mac: bool | None = None,
         local_swap_mode: str = "auto",
         local_worker_probe_fn: Callable[[], bool] | None = None,
+        standalone: bool = False,
     ) -> None:
         self.model_slug = model_slug
         self.model_meta = _catalog_model_meta(model_slug)
+        self.standalone = bool(standalone)
         self.window_s = window_s if window_s in WINDOW_CHOICES else 3
         self.poll_interval_s = max(MIN_POLL_INTERVAL, min(MAX_POLL_INTERVAL, float(poll_interval_s)))
         self.poll_hz = round(1.0 / self.poll_interval_s, 2)
@@ -798,6 +1142,8 @@ class MonitorEngine:
         self._tok_history: collections.deque[float] = collections.deque(maxlen=64)
         self._prefill_history: collections.deque[float] = collections.deque(maxlen=64)
         self._acc_history: collections.deque[float] = collections.deque(maxlen=64)
+        self._tape: collections.deque[TapePollSample] = collections.deque(maxlen=TAPE_COLS)
+        self._last_datum_mono: float | None = None
         self._last_active_mono: float | None = None
         self._last_active_frame: MonitorFrame | None = None
         self._last_clean_mac: dict[str, Any] | None = None
@@ -999,7 +1345,14 @@ class MonitorEngine:
 
         drafter_label: str | None = None
         ds_blk = _int_opt(stats, "dspark_block")
-        if ds_blk is not None and ds_blk > 0:
+        active_dr = str(stats.get("active_drafter") or "").strip().lower() if isinstance(stats, dict) else ""
+        if active_dr == "dflash2":
+            drafter_label = "DFlash2"
+        elif active_dr == "mtp1":
+            drafter_label = "MTP-1"
+        elif active_dr == "none":
+            drafter_label = None
+        elif ds_blk is not None and ds_blk > 0:
             drafter_label = f"DSpark-{ds_blk}"
         elif isinstance(self.model_meta.get("drafter"), dict):
             dname = str(self.model_meta["drafter"].get("name") or "").strip()
@@ -1222,20 +1575,27 @@ class MonitorEngine:
         # Only compute prefill_busy_pct from measured us_prefill_* deltas when those counters exist;
         # never override a measured zero delta or synthesize a floor from a potentially stale /health rate.
         prefill_busy_pct = 0.0
+        prefill_cuda_pct = 0.0
+        prefill_mac_pct = 0.0
         has_prefill_timers = isinstance(stats, dict) and ("us_prefill_lower" in stats or "us_prefill_upper_rtx" in stats)
         if has_prefill_timers and isinstance(stats, dict) and prev_sample_with_stats is not None:
             prev_st = prev_sample_with_stats["stats"]
             dt_tick = max(1e-6, now_mono - float(prev_sample_with_stats["t"]))
             if not _stats_reset_detected(prev_st, stats):
-                d_pre_us = (
+                d_pre_cuda_us = (
                     max(0.0, _num(stats, "us_prefill_lower") - _num(prev_st, "us_prefill_lower"))
                     + max(0.0, _num(stats, "us_prefill_upper_rtx") - _num(prev_st, "us_prefill_upper_rtx"))
-                    + max(0.0, _num(stats, "us_prefill_mac_rpc") - _num(prev_st, "us_prefill_mac_rpc"))
                 )
+                d_pre_mac_us = max(0.0, _num(stats, "us_prefill_mac_rpc") - _num(prev_st, "us_prefill_mac_rpc"))
+                d_pre_us = d_pre_cuda_us + d_pre_mac_us
                 if d_pre_us > 0:
                     prefill_busy_pct = min(100.0, (d_pre_us / (dt_tick * 1e6)) * 100.0)
+                    prefill_cuda_pct = prefill_busy_pct * (d_pre_cuda_us / d_pre_us)
+                    prefill_mac_pct = prefill_busy_pct * (d_pre_mac_us / d_pre_us)
         elif not has_prefill_timers and (active_slots or 0) > 0 and (prefill_tok_s or 0.0) > 1.0:
             prefill_busy_pct = min(100.0, (prefill_tok_s or 0.0) / 150.0)
+            prefill_cuda_pct = prefill_busy_pct * 0.6
+            prefill_mac_pct = prefill_busy_pct * 0.4
 
         dspark_calls = _int_opt(stats, "dspark_calls")
         dspark_target_k = _int_opt(stats, "dspark_block") or _int_opt(stats, "dspark_last_target_k")
@@ -1303,6 +1663,50 @@ class MonitorEngine:
         self._tok_history.append(tok_s if tok_s is not None else 0.0)
         self._prefill_history.append(prefill_busy_pct)
         self._acc_history.append(dspark_avg_accepted if dspark_avg_accepted is not None else 0.0)
+
+        # Record 60-slot per-poll tape sample (distinguishing answered 0 vs missed/owed poll)
+        missing_workers = [wid.upper() if re.fullmatch(r"r\d+", wid) else wid for wid, wh in workers.items() if not wh]
+        worker_down = bool(missing_workers)
+        poll_answered = bool(stats_ok or api_ok) and not (
+            worker_down and (active_slots or 0) > 0 and (tok_s or 0.0) <= 0.0 and prefill_busy_pct < 2.0
+        )
+        poll_stalled = (not poll_answered) and (
+            (active_slots or 0) > 0 or (self._last_datum_mono is not None and state != "IDLE")
+        )
+        stall_detail = ""
+        if poll_stalled:
+            if missing_workers:
+                stall_detail = f"{missing_workers[0]} not answering"
+            elif not stats_ok and not api_ok:
+                stall_detail = "coordinator not answering"
+            else:
+                stall_detail = "decode stalled"
+
+        wire_gbps = max(wire_tx_gbps or 0.0, wire_rx_gbps or 0.0)
+        tape_sample = TapePollSample(
+            timestamp=now_mono,
+            tok_s=(tok_s if (poll_answered and state == "ACTIVE" and tok_s is not None and tok_s > 0.0) else None),
+            prefill_tok_s=(prefill_tok_s if (poll_answered and prefill_busy_pct >= 2.0) else None),
+            prefill_busy_pct=(prefill_busy_pct if poll_answered else 0.0),
+            prefill_cuda_pct=(prefill_cuda_pct if poll_answered else 0.0),
+            prefill_mac_pct=(prefill_mac_pct if poll_answered else 0.0),
+            accepted=(dspark_avg_accepted if (poll_answered and state == "ACTIVE" and dspark_avg_accepted is not None) else None),
+            l0_ms=(l0_ms if (poll_answered and has_step_timers and d_windows > 0) else None),
+            rtx_upper_ms=(rtx_up_ms if (poll_answered and has_step_timers and d_windows > 0) else None),
+            exposed_wait_ms=(wait_ms if (poll_answered and has_step_timers and d_windows > 0) else None),
+            lm_dspark_ms=(lm_dsp_ms if (poll_answered and has_step_timers and d_windows > 0) else None),
+            hidden_ms=(hidden_ms if (poll_answered and has_step_timers and d_windows > 0) else None),
+            wire_gbps=(wire_gbps if poll_answered else 0.0),
+            rpc_rtt_ms=(rpc_rtt_ms if (poll_answered and has_rpc) else None),
+            active_slots=int(active_slots or 0),
+            waiting_slots=int(waiting_slots or 0),
+            answered=poll_answered,
+            worker_ok=(not worker_down),
+        )
+        self._tape.append(tape_sample)
+        if tape_sample.has_datum:
+            self._last_datum_mono = now_mono
+        last_datum_age_s = max(0.0, now_mono - self._last_datum_mono) if self._last_datum_mono is not None else None
 
         # Residency rows (GPU0..1 + Mac R0..R1)
         residency: list[ResidencyRow] = []
@@ -1461,12 +1865,27 @@ class MonitorEngine:
         for wid, wh in workers.items():
             sources.append(SourceStatus(wid, bool(wh)))
 
-        cuda_dev_lbl = f"{tp_size}× CUDA (TP={tp_size})" if tp_size > 1 else "CUDA GPU"
-        metal_dev_lbl = f"{ep_world}× Mac (EP={ep_world})" if ep_world > 1 else "Mac Metal"
+        # Positive standalone detection ONLY (explicit --standalone flag OR stats active with remote_layers == 0).
+        # Never infer standalone from missing/404 stats sidecar so split rigs never hide Mac guards.
+        exec_topo = "split"
+        if self.standalone or (stats_ok and isinstance(stats, dict) and stats.get("active") is True and _int_opt(stats, "remote_layers") == 0):
+            raw_topo = str(stats.get("execution_topology") or "").strip() if isinstance(stats, dict) else ""
+            if raw_topo in ("standalone_gpu", "standalone_mac"):
+                exec_topo = raw_topo
+            else:
+                exec_topo = "standalone_mac" if sys.platform == "darwin" else "standalone_gpu"
+
+        cuda_dev_lbl = "Apple Silicon Metal 4 (Standalone)" if exec_topo == "standalone_mac" else (
+            "CUDA GPU (Standalone)" if exec_topo == "standalone_gpu" else (
+                f"{tp_size}× CUDA (TP={tp_size})" if tp_size > 1 else "CUDA GPU"
+            )
+        )
+        metal_dev_lbl = "" if exec_topo != "split" else (f"{ep_world}× Mac (EP={ep_world})" if ep_world > 1 else "Mac Metal")
 
         idle_secs = (now_mono - self._last_active_mono) if (state == "IDLE" and self._last_active_mono is not None) else None
         frame = MonitorFrame(
             mode="live",
+            execution_topology=exec_topo,
             model=model_name,
             local_layers=local_layers,
             total_layers=total_layers,
@@ -1481,9 +1900,15 @@ class MonitorEngine:
             tok_s=tok_s,
             prefill_tok_s=prefill_tok_s,
             prefill_busy_pct=prefill_busy_pct,
+            prefill_cuda_pct=prefill_cuda_pct,
+            prefill_mac_pct=prefill_mac_pct,
             sparkline=list(self._tok_history),
             prefill_history=list(self._prefill_history),
             dspark_acc_history=list(self._acc_history),
+            tape_samples=[dataclasses.asdict(s) for s in self._tape],
+            last_datum_age_s=last_datum_age_s,
+            stalled=poll_stalled,
+            stall_detail=stall_detail,
             dspark_avg_accepted=dspark_avg_accepted,
             dspark_target_k=dspark_target_k,
             dspark_calls=dspark_calls,
@@ -2044,166 +2469,16 @@ def replay_frames_from_receipt(receipt_path: str | Path) -> list[tuple[MonitorFr
 
 
 # =============================================================================
-# Horizon Renderer (one cell canvas feeds the ANSI TUI and the pure-SVG hero)
+# Horizon Renderer (shared `_Canvas` / `_BIG_DIGITS` from `cli/horizon_tui.py`)
 # =============================================================================
 # Grammar: hue = machine (green CUDA above the wire, violet Metal below it, cyan wire),
 # shade = rank (bright rank 0, deep rank 1), glyph weight = work type (thick = full layer,
 # thin = attention only). Every number is drawn once, next to the thing it measures.
-PLY_MODES = ("solid", "rows")
-_BIG_DIGITS: dict[str, tuple[str, str, str]] = {
-    "0": ("█▀█", "█ █", "▀▀▀"),
-    "1": ("▀█ ", " █ ", "▀▀▀"),
-    "2": ("▀▀█", "▄▀▀", "▀▀▀"),
-    "3": ("▀▀█", " ▀█", "▀▀▀"),
-    "4": ("█ █", "▀▀█", "  ▀"),
-    "5": ("█▀▀", "▀▀█", "▀▀▀"),
-    "6": ("█▀▀", "█▀█", "▀▀▀"),
-    "7": ("▀▀█", "  █", "  ▀"),
-    "8": ("█▀█", "█▀█", "▀▀▀"),
-    "9": ("█▀█", "▀▀█", "▀▀▀"),
-    ".": (" ", " ", "▄"),
-    "-": ("   ", "▀▀▀", "   "),
-}
-_GUTTER = 10  # figure x-origin: 2-col margin + 8-col row label
-_MAX_CONTENT_WIDTH = 104
-
-
-def _vis_len(s: str) -> int:
-    return len(ANSI_RE.sub("", s))
-
-
-def _alloc_bar_widths(parts: Sequence[float], total_w: int, scale_max: float) -> list[int]:
-    if total_w <= 0 or scale_max <= 0:
-        return [0] * len(parts)
-    raw = [max(0.0, v) / scale_max * total_w for v in parts]
-    widths = [int(math.floor(x)) for x in raw]
-    # Give at least 1 cell to non-trivial positive parts if room permits
-    for i, v in enumerate(parts):
-        if v > 0 and widths[i] == 0 and sum(widths) < total_w:
-            widths[i] = 1
-    target_sum = min(total_w, int(round(sum(raw))))
-    remainders = sorted(range(len(parts)), key=lambda i: raw[i] - math.floor(raw[i]), reverse=True)
-    for i in remainders:
-        if sum(widths) >= target_sum:
-            break
-        if parts[i] > 0:
-            widths[i] += 1
-    while sum(widths) > total_w:
-        mx = max(range(len(widths)), key=lambda i: widths[i])
-        widths[mx] -= 1
-    return widths
-
-
 def _find_guard(frame: MonitorFrame, label: str) -> GuardItem | None:
     for g in frame.guards:
         if g.label == label:
             return g
     return None
-
-
-_Part = tuple  # (text, token[, bold[, dim]])
-
-
-def _plen(parts: Sequence[_Part]) -> int:
-    return sum(len(p[0]) for p in parts)
-
-
-class _Canvas:
-    """Fixed-width cell grid; each cell is `(char, token, bold, dim)` or None. Writes clip, never overflow."""
-
-    def __init__(self, width: int) -> None:
-        self.width = width
-        self.rows: list[list[Any]] = []
-        self.tags: list[str] = []
-
-    def row(self, tag: str = "") -> int:
-        self.rows.append([None] * self.width)
-        self.tags.append(tag)
-        return len(self.rows) - 1
-
-    def put(self, r: int, c: int, text: str, tok: str = "INK2", *, bold: bool = False, dim: bool = False) -> int:
-        cells = self.rows[r]
-        for ch in text:
-            if ch != " " and 0 <= c < self.width:
-                cells[c] = (ch, tok, bold, dim)
-            c += 1
-        return c
-
-    def seq(self, r: int, c: int, parts: Sequence[_Part]) -> int:
-        for p in parts:
-            c = self.put(r, c, p[0], p[1] if len(p) > 1 else "INK2", bold=bool(p[2]) if len(p) > 2 else False, dim=bool(p[3]) if len(p) > 3 else False)
-        return c
-
-    def right(self, r: int, parts: Sequence[_Part], end: int | None = None) -> int:
-        """Right-align `parts` so they end just before column `end` (default: 1-col right margin)."""
-        stop = (self.width - 1) if end is None else end
-        start = stop - _plen(parts)
-        self.seq(r, start, parts)
-        return start
-
-    def free(self, r: int, c: int, n: int) -> bool:
-        """True when `n` cells from `c` fit inside the right margin with a blank cell on either side."""
-        if n <= 0 or c < 0 or c + n > self.width - 1:
-            return False
-        cells = self.rows[r]
-        return all(cell is None for cell in cells[max(0, c - 1) : min(self.width, c + n + 1)])
-
-    def place(self, r: int, c: int, parts: Sequence[_Part]) -> bool:
-        if not self.free(r, c, _plen(parts)):
-            return False
-        self.seq(r, c, parts)
-        return True
-
-    def drop(self, tag: str) -> None:
-        keep = [i for i, t in enumerate(self.tags) if t != tag]
-        self.rows = [self.rows[i] for i in keep]
-        self.tags = [self.tags[i] for i in keep]
-
-
-def _canvas_to_ansi(cv: _Canvas, color_mode: str, theme: str) -> str:
-    """Serialize the canvas; one SGR run per style change (blanks ride along inside a run, so words never re-escape)."""
-    lines: list[str] = []
-    for cells in cv.rows:
-        last = -1
-        for i, cell in enumerate(cells):
-            if cell is not None:
-                last = i
-        out: list[str] = []
-        c = 0
-        while c <= last:
-            cell = cells[c]
-            e = c
-            if cell is None:
-                while e <= last and cells[e] is None:
-                    e += 1
-                out.append(" " * (e - c))
-            else:
-                style = cell[1:]
-                end = c + 1  # exclusive end of the last styled glyph in this run
-                while e <= last:
-                    nxt = cells[e]
-                    if nxt is None:
-                        e += 1
-                    elif nxt[1:] == style:
-                        e += 1
-                        end = e
-                    else:
-                        break
-                e = end
-                text = "".join(x[0] if x is not None else " " for x in cells[c:e])
-                out.append(style_text(text, style[0], color_mode, bold=style[1], dim=style[2], theme=theme))
-            c = e
-        lines.append("".join(out))
-    return "\n".join(lines)
-
-
-def _big_rows(text: str) -> list[str]:
-    rows = ["", "", ""]
-    for i, ch in enumerate(text):
-        glyph = _BIG_DIGITS.get(ch, _BIG_DIGITS["-"])
-        for r in range(3):
-            rows[r] += (" " if i else "") + glyph[r]
-    return rows
 
 
 def _link_label(frame: MonitorFrame) -> str:
@@ -2364,7 +2639,7 @@ def _layout_horizon(
     cv.seq(r_hdr, brand_end, chosen[0])
     cv.right(r_hdr, badge + chosen[1])
 
-    # ---- Hero: 3-row block digits, captions, one-row history trace -------------------------------
+    # ---- Hero (pinned right across ALL 4 views) + left-side 1-row trace (rows 2..5) -------------
     cv.row("gapA")
     prefill_hero = (
         frame.state == "ACTIVE"
@@ -2374,47 +2649,62 @@ def _layout_horizon(
     if prefill_hero:
         hero_txt = f"{min(99999.0, float(frame.prefill_tok_s or 0.0)):.0f}"
         hero_tok = "CYAN"
-        unit: list[_Part] = [("prefill tok/s", "CYAN", True)]
+        unit_p: _Part = ("prefill tok/s", "CYAN", True)
+        if frame.prefill_busy_pct > 0.0:
+            cap_opts: list[list[_Part]] = [
+                [(f"{max(0.0, min(100.0, frame.prefill_busy_pct)):.0f}%", "INK2"), (" busy ", "INK3"), unit_p],
+                [unit_p],
+            ]
+        else:
+            cap_opts = [[unit_p]]
     else:
         tv = frame.tok_s
         hero_txt = "-.-" if tv is None else (f"{tv:.1f}" if tv < 999.95 else f"{min(99999.0, tv):.0f}")
         quiet = idle or offline or tv is None
         hero_tok = "INK4" if quiet else "INK1"
-        unit = [("tok/s", "INK3" if quiet else "INK1", not quiet)]
+        unit_p = ("tok/s", "INK3" if quiet else "INK1", not quiet)
+        if offline:
+            cap_opts = [[("offline · ", "INK3"), unit_p]]
+        elif frame.state == "PAUSED":
+            cap_opts = [[("paused · ", "WARN"), unit_p]]
+        elif idle:
+            idle_lbl = f"idle {int(frame.idle_seconds)}s · " if frame.idle_seconds is not None else "idle · "
+            cap_opts = [[(idle_lbl, "INK3"), unit_p]]
+        else:
+            wl = (frame.window_label or "").strip()
+            avg_p: list[_Part] = [(f"{wl} ", "INK3")] if wl else []
+            cap_opts = [avg_p + [unit_p], [unit_p]]
+            if frame.tok_s is not None and frame.active_slots and frame.active_slots > 0:
+                cap_opts.insert(0, [(f"{frame.tok_s / frame.active_slots:.1f}", "INK2"), ("/req · ", "INK3")] + avg_p + [unit_p])
+                cap_opts.insert(1, [(f"{frame.tok_s / frame.active_slots:.1f}", "INK2"), ("/req · ", "INK3"), unit_p])
     big = _big_rows(hero_txt)
-    field = max(17, len(big[0]))
-    cap_col = 2 + field + 3
-    cap2: list[_Part] = []
-    if offline:
-        cap2 = [("offline", "INK3")]
-    elif frame.state == "PAUSED":
-        cap2 = [("paused", "WARN")]
-    elif idle:
-        cap2 = [(f"idle {int(frame.idle_seconds)}s" if frame.idle_seconds is not None else "idle", "INK3")]
-    elif prefill_hero:
-        if frame.prefill_busy_pct > 0.0:
-            cap2 = [(f"{max(0.0, min(100.0, frame.prefill_busy_pct)):.0f}%", "INK2"), (" busy", "INK3")]
-    elif frame.tok_s is not None and frame.active_slots and frame.active_slots > 0:
-        cap2 = [(f"{frame.tok_s / frame.active_slots:.1f}", "INK2"), (" / request", "INK3")]
-    cap3: list[_Part] = [(frame.window_label, "INK3")] if frame.window_label else []
+    hero_x = max(2, cw - 1 - len(big[0]))
     hero_rows = [cv.row("hero"), cv.row("hero"), cv.row("hero")]
-    for i, caps in enumerate((unit, cap2, cap3)):
-        cv.put(hero_rows[i], 2, big[i], hero_tok, bold=True)
-        cv.seq(hero_rows[i], cap_col, caps)
+    for i in range(3):
+        cv.put(hero_rows[i], hero_x, big[i], hero_tok, bold=True)
+    # Row 5 (`heroCap` / former `gapB`): right-aligned hero caption under big digits; left stays quiet
+    r_hcap = cv.row("heroCap")
+    chosen_cap = next((c for c in cap_opts if _plen(c) <= max(23, cw - 1 - X)), cap_opts[-1])
+    cv.right(r_hcap, chosen_cap)
+
     if frame.state == "ACTIVE" and not prefill_hero and frame.prefill_busy_pct >= 2.0:
         pre: list[_Part] = [("prefill ", "CYAN"), (f"{min(100.0, frame.prefill_busy_pct):.0f}%", "INK1", True), (" busy", "CYAN")]
         if (frame.prefill_tok_s or 0.0) > 0.0:
             pre += [(" · ", "INK4"), (f"{float(frame.prefill_tok_s or 0.0) / 1000.0:.1f}k", "INK1", True), (" tok/s", "CYAN")]
-        if cv.free(hero_rows[0], cw - 1 - _plen(pre), _plen(pre)):
-            cv.right(hero_rows[0], pre)
+        if X + _plen(pre) + 2 <= hero_x:
+            cv.seq(hero_rows[0], X, pre)
     if frame.sparkline:
         if frame.mode == "replay" and frame.spark_phases:
             p0, p1 = frame.spark_phases[0][0], frame.spark_phases[-1][0]
-            trace_lbl = p0 if p0 == p1 else f"{p0}→{p1}"
+            if p0 == p1:
+                trace_lbl = p0
+            elif len(f"{p0}→{p1}") > 7 and p0.startswith("C=") and p1.startswith("C="):
+                trace_lbl = f"{p0}→{p1[2:]}"
+            else:
+                trace_lbl = f"{p0}→{p1}"
         else:
             trace_lbl = ""
-        spark_x0 = cap_col + 20
-        avail = cw - 1 - spark_x0 - 2 - max(len(trace_lbl), 4)
+        avail = min(TAPE_COLS, max(0, hero_x - 2 - X))
         if avail >= 8:
             vals = [max(0.0, float(v)) for v in frame.sparkline]
             if len(vals) > avail:
@@ -2422,15 +2712,14 @@ def _layout_horizon(
             if not trace_lbl:
                 trace_lbl = f"{max(1, int(round(len(vals) / max(0.01, frame.poll_hz))))}s"
             peak = max(vals)
-            x0 = cw - 1 - len(trace_lbl) - 2 - len(vals)
+            cv.put(hero_rows[2], 2, trace_lbl[:7], "INK3")
+            lid = cv.register_lane((hero_rows[2],), kind="decode", x0=X, n=len(vals))
             for i, v in enumerate(vals):
                 ch = "▁" if (peak <= 0 or v <= 0) else SPARK_BLOCKS[max(0, min(7, int(round(v / peak * 7))))]
                 newest = i == len(vals) - 1 and not idle and v > 0
-                cv.put(hero_rows[2], x0 + i, ch, "INK2" if newest else "INK4")
-            cv.right(hero_rows[2], [(trace_lbl, "INK3")])
+                cv.put(hero_rows[2], X + i, ch, "INK2" if newest else "INK4", lane=lid)
 
     # ---- Placement: one row per rank, 1 column = 1 layer, the wire is the horizon ----------------
-    cv.row("gapB")
     cuda_res = [r for r in frame.residency if r.kind == "cuda"][:4]
     metal_res = [r for r in frame.residency if r.kind != "cuda"][:4]
     gpu_rows: list[tuple[str, ResidencyRow | None]] = [(r.label, r) for r in cuda_res]
@@ -2762,14 +3051,16 @@ def _layout_horizon(
     if frame.mode == "replay":
         if show_help:
             left_ftr: list[list[_Part]] = [
-                [("Keys: q quit · p pause · n next · r rows · t theme · ? close", "INK1")],
-                [("Keys: q quit · p pause · n next · r/t · ? close", "INK1")],
-                [("Keys: q · p · n · r · t · ? close", "INK1")],
+                [("Keys: q quit · p pause · v view · n next · r rows · t theme · ? close", "INK1")],
+                [("Keys: q quit · p pause · v · n next · r/t · ? close", "INK1")],
+                [("Keys: q · p · v · n · r · t · ? close", "INK1")],
             ]
         else:
             left_ftr = [
+                [("q quit · p pause · v view · r rows · t theme · ? keys", "INK3")],
+                [("q quit · p pause · v · r rows · t theme · ?", "INK3")],
                 [("q quit · p pause · r rows · t theme · ? keys", "INK3")],
-                [("q quit · p pause · r/t · ? keys", "INK3")],
+                [("q quit · p pause · v · r/t · ?", "INK3")],
                 [("q quit · p · r/t · ?", "INK3")],
             ]
     else:
@@ -2780,12 +3071,14 @@ def _layout_horizon(
             w_opts.append((f"{s}s", "INK1", True) if s == frame.window_s else (f"{s}s", "INK3"))
         if show_help:
             left_ftr = [
-                [("Keys: q quit · p pause · w ", "INK1")] + w_opts + [(" · r rows · t theme · ? close", "INK1")],
-                [("Keys: q quit · p · w ", "INK1")] + w_opts + [(" · r/t · ? close", "INK1")],
+                [("Keys: q quit · p pause · v view · w ", "INK1")] + w_opts + [(" · r rows · t theme · ? close", "INK1")],
+                [("Keys: q quit · p · v · w ", "INK1")] + w_opts + [(" · r/t · ? close", "INK1")],
             ]
         else:
             left_ftr = [
+                [("q quit · p pause · v · w ", "INK3")] + w_opts + [(" · r rows · t theme · ? keys", "INK3")],
                 [("q quit · p pause · w ", "INK3")] + w_opts + [(" · r rows · t theme · ? keys", "INK3")],
+                [("q quit · p pause · v · w ", "INK3")] + w_opts + [(" · r/t · ?", "INK3")],
                 [("q quit · p pause · w ", "INK3")] + w_opts + [(" · r/t · ?", "INK3")],
                 [("q quit · p · w ", "INK3")] + w_opts + [(" · ?", "INK3")],
             ]
@@ -2826,14 +3119,121 @@ def _layout_horizon(
 
     # ---- Short panes: shed spacer rows first, then secondary step rows; never the footer -----------
     if height is not None:
-        for tag in ("gapD", "gapA", "gapC", "gapB", "vals", "steplbl", "axis"):
+        for tag in ("gapD", "gapA", "gapC", "vals", "steplbl", "axis", "heroCap"):
             if len(cv.rows) <= height:
                 break
             cv.drop(tag)
         if len(cv.rows) > height >= 2:
             cv.rows = cv.rows[: height - 1] + [cv.rows[-1]]
+            cv.lane_tags = cv.lane_tags[: height - 1] + [cv.lane_tags[-1]]
             cv.tags = cv.tags[: height - 1] + [cv.tags[-1]]
     return cv
+
+
+def monitor_state_from_frame(
+    frame: MonitorFrame,
+    *,
+    lock: MonitorLockBaseline | None = None,
+    tape: Sequence[TapePollSample] | None = None,
+) -> HorizonMonitorState:
+    """Convert a `MonitorFrame` (+ optional `--lock` baseline / tape) into a `HorizonMonitorState`."""
+    poll_s = 1.0 / max(0.2, float(frame.poll_hz or 2.0))
+    tape_list: list[TapePollSample] = []
+    if tape is not None:
+        tape_list = list(tape[-TAPE_COLS:])
+    elif frame.tape_samples:
+        valid_fields = {f.name for f in dataclasses.fields(TapePollSample)}
+        for item in frame.tape_samples[-TAPE_COLS:]:
+            if isinstance(item, TapePollSample):
+                tape_list.append(item)
+            elif isinstance(item, dict):
+                tape_list.append(TapePollSample(**{k: v for k, v in item.items() if k in valid_fields}))
+    elif frame.sparkline:
+        # Synthesize per-poll tape slots from sparkline/prefill/accept histories (e.g. --replay)
+        vals = list(frame.sparkline[-TAPE_COLS:])
+        pf_hist = list(frame.prefill_history[-len(vals):]) if frame.prefill_history else []
+        acc_hist = list(frame.dspark_acc_history[-len(vals):]) if frame.dspark_acc_history else []
+        pf_off = len(vals) - len(pf_hist)
+        acc_off = len(vals) - len(acc_hist)
+        for idx, v in enumerate(vals):
+            pf_b = float(pf_hist[idx - pf_off]) if idx >= pf_off else (frame.prefill_busy_pct if idx == len(vals) - 1 else 0.0)
+            acc_v = float(acc_hist[idx - acc_off]) if (idx >= acc_off and acc_hist[idx - acc_off] > 0) else frame.dspark_avg_accepted
+            tok_v = float(v) if float(v) > 0.0 else None
+            tape_list.append(
+                TapePollSample(
+                    timestamp=idx * poll_s,
+                    tok_s=tok_v,
+                    prefill_tok_s=frame.prefill_tok_s if pf_b >= 2.0 else None,
+                    prefill_busy_pct=pf_b,
+                    prefill_cuda_pct=pf_b * 0.6,
+                    prefill_mac_pct=pf_b * 0.4,
+                    accepted=acc_v if tok_v is not None else None,
+                    l0_ms=frame.l0_to_k_ms if (frame.has_step_timers and tok_v is not None) else None,
+                    rtx_upper_ms=frame.rtx_upper_ms if (frame.has_step_timers and tok_v is not None) else None,
+                    exposed_wait_ms=frame.exposed_wait_ms if (frame.has_step_timers and tok_v is not None) else None,
+                    lm_dspark_ms=frame.lm_dspark_ms if (frame.has_step_timers and tok_v is not None) else None,
+                    hidden_ms=frame.hidden_ms if (frame.has_step_timers and tok_v is not None) else None,
+                    wire_gbps=max(frame.wire_tx_gbps or 0.0, frame.wire_rx_gbps or 0.0),
+                    rpc_rtt_ms=frame.rpc_rtt_ms if frame.has_rpc else None,
+                    active_slots=int(frame.active_slots or 0),
+                    waiting_slots=int(frame.waiting_slots or 0),
+                    answered=True,
+                    worker_ok=True,
+                )
+            )
+
+    step_data: StepWaterfallData | None = None
+    if frame.has_step_timers and frame.serial_ms > 0 and frame.actual_ms > 0:
+        step_data = StepWaterfallData(
+            k=frame.local_layers,
+            total_layers=frame.total_layers,
+            l0_ms=frame.l0_to_k_ms,
+            upper_ms=frame.rtx_upper_ms,
+            wait_ms=frame.exposed_wait_ms,
+            lm_ms=frame.lm_dspark_ms,
+            hidden_ms=frame.hidden_ms,
+            mac_wall_ms=frame.mac_wall_ms,
+            hidden_pct=frame.hidden_pct,
+            speedup_x=frame.speedup_x,
+            predicted=False,
+            drafter=frame.drafter,
+            stale=bool(frame.step_stale) or frame.state == "IDLE",
+        )
+
+    rig = " + ".join(x for x in (frame.cuda_device_label, frame.metal_device_label) if x)
+    return HorizonMonitorState(
+        model=frame.model,
+        rig_label=rig,
+        mode=frame.mode,
+        state=frame.state,
+        activity_badge=frame.activity_badge or "DECODE",
+        idle_seconds=frame.idle_seconds,
+        active_slots=frame.active_slots,
+        max_slots=frame.max_slots,
+        waiting_slots=frame.waiting_slots,
+        tok_s=frame.tok_s,
+        prefill_tok_s=frame.prefill_tok_s,
+        prefill_busy_pct=frame.prefill_busy_pct,
+        window_label=frame.window_label,
+        window_s=frame.window_s,
+        poll_interval_s=poll_s,
+        drafter=frame.drafter,
+        dspark_avg_accepted=frame.dspark_avg_accepted,
+        dspark_target_k=frame.dspark_target_k,
+        tape=tape_list,
+        lock=lock,
+        step=step_data,
+        has_rpc=frame.has_rpc,
+        rpc_rtt_ms=frame.rpc_rtt_ms,
+        rpc_gpu_ms=frame.rpc_gpu_ms,
+        rpc_worker_ms=frame.rpc_worker_ms,
+        rpc_wire_ms=frame.rpc_wire_ms,
+        guards=_guard_items(frame, include_wire=True),
+        sources=[(s.name, s.ok, s.detail) for s in frame.sources],
+        last_datum_age_s=frame.last_datum_age_s,
+        stalled=bool(frame.stalled),
+        stall_detail=frame.stall_detail,
+    )
 
 
 def render_monitor_text(
@@ -2845,153 +3245,131 @@ def render_monitor_text(
     theme: str = "dark",
     show_help: bool = False,
     ply_mode: str = "solid",
+    view: str = "layers",
+    lock: MonitorLockBaseline | None = None,
 ) -> str:
-    """Render the Horizon monitor (`92+` cols full, `72–91` cols tight; `22` rows full down to `16`).
+    """Render the Horizon monitor (`quiet`, `spectrum`, `delta`, or `layers`; `92+` cols full, `72–91` tight).
 
     `ply_mode="solid"` fuses each backend's two ranks into one half-block band (needs line-height 1.0);
     `ply_mode="rows"` keeps every rank on its own ¾-height bar for terminals that add line spacing.
     With `color_mode="none"` Metal plies switch to stripes so CUDA and Metal never merge.
     """
     w = max(72, int(width))
-    cv = _layout_horizon(
-        frame,
-        width=w,
-        height=height,
-        mono=(color_mode == "none"),
-        ply_mode=ply_mode if ply_mode in PLY_MODES else "solid",
-        show_help=show_help,
-    )
+    v = validate_view(view, default="layers")
+    pmode = ply_mode if ply_mode in PLY_MODES else "solid"
+    if v in TAPE_VIEWS and _HORIZON_TUI_AVAILABLE:
+        h_state = monitor_state_from_frame(frame, lock=lock)
+        cv = layout_monitor_tape_canvas(
+            h_state,
+            view=v,
+            width=w,
+            height=height if height is not None else HORIZON_HEIGHT,
+            mono=(color_mode == "none"),
+            ply_mode=pmode,
+            show_help=show_help,
+        )
+    else:
+        cv = _layout_horizon(
+            frame,
+            width=w,
+            height=height,
+            mono=(color_mode == "none"),
+            ply_mode=pmode,
+            show_help=show_help,
+        )
     return _canvas_to_ansi(cv, color_mode, theme)
 
 
 # =============================================================================
-# Pure-SVG Hero Renderer (same cell canvas + cli/palette.py, zero Unicode drift)
+# Pure-SVG Hero Renderer (shared `canvas_to_svg` + `cli/palette.py`, zero drift)
 # =============================================================================
-_SVG_BOTTOM = {"▁": 1, "▂": 2, "▃": 3, "▄": 4, "▅": 5, "▆": 6, "▇": 7, "█": 8}
-_SVG_TOP = {"▀": 4, "▔": 1}
-_SVG_QUAD = {"▖": (0, 1), "▗": (1, 1), "▘": (0, 0), "▝": (1, 0), "▌": (0, 2), "▐": (1, 2)}
-_SVG_RULES = "─┄├┤"
-SVG_DRAWN_GLYPHS = frozenset(_SVG_BOTTOM) | frozenset(_SVG_TOP) | frozenset(_SVG_QUAD) | frozenset(_SVG_RULES)
+def _receipt_peak_agg_tok_s(rec: dict[str, Any]) -> float:
+    """Return peak aggregate decode tok/s across concurrency, opt-in drafter concurrency, and C=1."""
+    metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+    best = 0.0
+    for c_row in metrics.get("concurrency") or ():
+        if isinstance(c_row, dict):
+            try:
+                best = max(best, float(c_row.get("agg_tok_s") or 0.0))
+            except (TypeError, ValueError):
+                pass
+    opt = metrics.get("opt_in_drafter") if isinstance(metrics.get("opt_in_drafter"), dict) else {}
+    for c_row in opt.get("concurrency") or ():
+        if isinstance(c_row, dict):
+            try:
+                best = max(best, float(c_row.get("agg_tok_s") or 0.0))
+            except (TypeError, ValueError):
+                pass
+    c1 = metrics.get("c1") if isinstance(metrics.get("c1"), dict) else {}
+    try:
+        best = max(best, float(c1.get("pooled_tok_s") or 0.0))
+    except (TypeError, ValueError):
+        pass
+    opt_c1 = opt.get("c1") if isinstance(opt.get("c1"), dict) else {}
+    for opt_val in (opt_c1.get("pooled_tok_s"), opt.get("c1_pooled_tok_s")):
+        try:
+            best = max(best, float(opt_val or 0.0))
+        except (TypeError, ValueError):
+            pass
+    return best
 
 
-def _svg_num(v: float) -> str:
-    s = f"{v:.1f}"
-    return s[:-2] if s.endswith(".0") else s
+def select_peak_hero_receipt(receipts_dir: Path | str) -> tuple[Path | None, float]:
+    """Select the multi-machine HybridAFD receipt with the highest peak aggregate decode tok/s."""
+    rdir = Path(receipts_dir)
+    if not rdir.is_dir():
+        return None, 0.0
+    best_path: Path | None = None
+    best_tok_s = -1.0
+    for p in sorted(rdir.glob("*.json")):
+        if p.name.startswith("standalone_"):
+            continue
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(rec, dict) or rec.get("schema") != BENCHMARK_SCHEMA:
+            continue
+        rig = rec.get("rig") if isinstance(rec.get("rig"), dict) else {}
+        nodes = (rec.get("topology") or {}).get("nodes") if isinstance(rec.get("topology"), dict) else None
+        node_count = int(rig.get("node_count") or (len(nodes) if isinstance(nodes, list) else 0) or 0)
+        if node_count < 2:
+            continue
+        peak = _receipt_peak_agg_tok_s(rec)
+        if peak > best_tok_s:
+            best_tok_s = peak
+            best_path = p
+    return best_path, (best_tok_s if best_path is not None else 0.0)
 
 
-def render_monitor_svg(frame: MonitorFrame) -> str:
+def render_monitor_svg(
+    frame: MonitorFrame,
+    *,
+    view: str = "layers",
+    theme: str = "dark",
+    lock: MonitorLockBaseline | None = None,
+) -> str:
     """Render the Horizon monitor as a crisp pure-vector SVG (block glyphs become paths; text stays text)."""
-    cols = 94
-    cv = _layout_horizon(frame, width=cols, height=None, mono=False, ply_mode="solid")
-    cell_w, cell_h, font_px = 9.6, 20, 15.8
-    pad_x, pad_y = 28.8, 20
-    W = 960
-    body_h = len(cv.rows) * cell_h
-    cap_y = pad_y + body_h + 12
-    H = int(cap_y + 24 + 12)
-    font_m = "ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace"
-    font_u = "system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif"
-    esc = lambda s: xml_escape(str(s), {'"': "&quot;", "'": "&#39;"})  # noqa: E731
-    ink2 = TUI_DARK_TOKENS["INK2"].hex
-
-    def _attrs(tok: str, bold: bool, dim: bool, text: bool) -> str:
-        col = TUI_DARK_TOKENS[tok].hex if tok in TUI_DARK_TOKENS else TOKENS[tok].hex
-        out_a = "" if (text and col == ink2) else f' fill="{col}"'
-        if text and bold:
-            out_a += ' font-weight="700"'
-        if dim:
-            out_a += ' opacity=".42"'
-        return out_a
-
-    out: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" '
-        f'aria-label="HybridAFD monitor — {esc(frame.model)} Horizon">',
-        f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="11.5" fill="{C_PLANE}" stroke="{C_LINE2}"/>',
-        f'<g font-family="{font_m}" font-size="{font_px}" fill="{ink2}">',
-    ]
-    for r, cells in enumerate(cv.rows):
-        y0 = pad_y + r * cell_h
-        c = 0
-        while c < cols:
-            cell = cells[c]
-            if cell is None:
-                c += 1
-                continue
-            ch, tok, bold, dim = cell
-            style = (tok, bold, dim)
-            x0 = pad_x + c * cell_w
-            e = c
-            if ch in _SVG_BOTTOM or ch in _SVG_TOP:
-                table = _SVG_BOTTOM if ch in _SVG_BOTTOM else _SVG_TOP
-                top = ch in _SVG_TOP
-                while e < cols and cells[e] is not None and cells[e][0] in table and cells[e][1:] == style:
-                    e += 1
-                edge = y0 if top else y0 + cell_h
-                d = [f"M{_svg_num(x0)} {_svg_num(edge)}"]
-                i = c
-                while i < e:
-                    j = i
-                    while j < e and cells[j][0] == cells[i][0]:
-                        j += 1
-                    h = cell_h * table[cells[i][0]] / 8.0
-                    d.append(f"V{_svg_num(edge + h if top else edge - h)}H{_svg_num(pad_x + j * cell_w)}")
-                    i = j
-                d.append(f"V{_svg_num(edge)}Z")
-                out.append(f'<path d="{"".join(d)}"{_attrs(tok, bold, dim, False)}/>')
-            elif ch in _SVG_QUAD:
-                while e < cols and cells[e] == cell:
-                    e += 1
-                dx, vpos = _SVG_QUAD[ch]
-                qy, qh = (y0, cell_h) if vpos == 2 else ((y0 + cell_h / 2.0, cell_h / 2.0) if vpos == 1 else (y0, cell_h / 2.0))
-                for i in range(c, e):
-                    out.append(
-                        f'<rect x="{_svg_num(pad_x + i * cell_w + dx * cell_w / 2.0)}" y="{_svg_num(qy)}" '
-                        f'width="{_svg_num(cell_w / 2.0)}" height="{_svg_num(qh)}"{_attrs(tok, bold, dim, False)}/>'
-                    )
-            elif ch in "─┄":
-                while e < cols and cells[e] == cell:
-                    e += 1
-                dash = ' stroke-dasharray="3 3"' if ch == "┄" else ""
-                col = TUI_DARK_TOKENS[tok].hex if tok in TUI_DARK_TOKENS else TOKENS[tok].hex
-                out.append(
-                    f'<path d="M{_svg_num(x0)} {_svg_num(y0 + cell_h / 2.0)}H{_svg_num(pad_x + e * cell_w)}" fill="none" '
-                    f'stroke="{col}" stroke-width="1.3"{dash}{" opacity=" + chr(34) + ".42" + chr(34) if dim else ""}/>'
-                )
-            elif ch in "├┤":
-                e = c + 1
-                col = TUI_DARK_TOKENS[tok].hex if tok in TUI_DARK_TOKENS else TOKENS[tok].hex
-                mid_x = x0 + cell_w / 2.0
-                mid_y = y0 + cell_h / 2.0
-                arm = x0 + cell_w if ch == "├" else x0
-                out.append(
-                    f'<path d="M{_svg_num(mid_x)} {_svg_num(y0 + 4)}V{_svg_num(y0 + cell_h - 4)}M{_svg_num(mid_x)} {_svg_num(mid_y)}H{_svg_num(arm)}" '
-                    f'fill="none" stroke="{col}" stroke-width="1.3"{" opacity=" + chr(34) + ".42" + chr(34) if dim else ""}/>'
-                )
-            else:
-                while e < cols:
-                    nxt = cells[e]
-                    if nxt is None:
-                        ahead = cells[e + 1] if e + 1 < cols else None
-                        if ahead is not None and ahead[1:] == style and ahead[0] not in SVG_DRAWN_GLYPHS:
-                            e += 1
-                            continue
-                        break
-                    if nxt[1:] != style or nxt[0] in SVG_DRAWN_GLYPHS:
-                        break
-                    e += 1
-                txt = "".join(x[0] if x is not None else " " for x in cells[c:e])
-                tl = f' textLength="{_svg_num((e - c) * cell_w)}"' if e - c > 1 else ""
-                out.append(f'<text x="{_svg_num(x0)}" y="{_svg_num(y0 + 14.6)}"{tl}{_attrs(tok, bold, dim, True)}>{esc(txt)}</text>')
-            c = e
-    out.append("</g>")
+    v = validate_view(view, default="layers")
+    if v in TAPE_VIEWS and _HORIZON_TUI_AVAILABLE:
+        cv = layout_monitor_tape_canvas(
+            monitor_state_from_frame(frame, lock=lock),
+            view=v,
+            width=HORIZON_WIDTH,
+            height=HORIZON_HEIGHT,
+            mono=False,
+            ply_mode="solid",
+        )
+    else:
+        cv = _layout_horizon(frame, width=94, height=None, mono=False, ply_mode="solid")
     cap = frame.caption or f"./hybridafd monitor --model {frame.model}"
-    out.append(f'<rect x="20" y="{_svg_num(cap_y)}" width="{W - 40}" height="24" rx="4" fill="{C_SCREEN}"/>')
-    out.append(
-        f'<text x="{W // 2}" y="{_svg_num(cap_y + 16)}" text-anchor="middle" font-family="{font_u}" font-size="11.2" '
-        f'fill="{TUI_DARK_TOKENS["INK3"].hex}">{esc(cap)}</text>'
+    return canvas_to_svg(
+        cv,
+        caption=cap,
+        aria_label=f"HybridAFD monitor — {frame.model} Horizon",
+        width_px=960,
+        theme=theme,
     )
-    out.append("</svg>\n")
-    return "\n".join(out)
 
 
 # =============================================================================
@@ -3306,6 +3684,11 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
     render_svg_path = getattr(args, "render_svg", None)
     want_json = bool(getattr(args, "json", False))
     once_flag = bool(getattr(args, "once", False))
+    no_tui = bool(getattr(args, "no_tui", False))
+    raw_view = getattr(args, "view", None)
+    explicit_view = validate_view(raw_view, default="layers") if raw_view is not None else None
+    lock_raw = getattr(args, "lock", None)
+    lock_baseline = load_monitor_lock_baseline(lock_raw) if (lock_raw and load_monitor_lock_baseline is not None) else None
     window_s = int(getattr(args, "window", 3) or 3)
     if window_s not in WINDOW_CHOICES:
         raise HybridAFDError("ERR_INVALID_ARGS", f"--window must be one of {WINDOW_CHOICES} (got {window_s}).")
@@ -3319,6 +3702,8 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
     width_opt = getattr(args, "width", None)
     height_opt = getattr(args, "height", None)
     color_req = str(getattr(args, "color", "auto") or "auto")
+    if no_tui and color_req == "auto":
+        color_req = "none"
     theme_req = str(getattr(args, "theme", "auto") or "auto")
     ply_req = "rows" if getattr(args, "separate_rows", False) else str(getattr(args, "ply_mode", None) or "auto")
     if ply_req not in ("auto",) + PLY_MODES:
@@ -3335,7 +3720,10 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             is_fg = os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
         except OSError:
             is_fg = True
-    interactive = is_tty and is_fg and not once_flag and not is_dumb
+    interactive = is_tty and is_fg and not once_flag and not no_tui and not is_dumb
+    # Default view: `layers` everywhere (live interactive TTY, --once, --replay, --render-svg);
+    # pressing `v` cycles cleanly through layers -> spectrum -> quiet -> delta.
+    cur_view = explicit_view if explicit_view is not None else "layers"
     # One-shot prints are never cut to the terminal height; only an explicit --height compacts them.
     once_height = _detect_height(height_opt) if height_opt is not None else None
 
@@ -3346,9 +3734,9 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             requested=theme_req,
             probe_osc11=(interactive and cmode != "none"),
         )
-        return theme_hint if confirmed else "adaptive"
+        return theme_hint if confirmed else "dark"
 
-    def _render_interactive(frm: MonitorFrame, cmode: str, theme: str, show_help: bool, pmode: str) -> str:
+    def _render_interactive(frm: MonitorFrame, cmode: str, theme: str, show_help: bool, pmode: str, view_name: str) -> str:
         if width_opt is None and height_opt is None:
             raw_sz = _raw_terminal_size()
             if raw_sz is not None and (raw_sz[0] < 72 or raw_sz[1] < 16):
@@ -3361,6 +3749,8 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             theme=theme,
             show_help=show_help,
             ply_mode=pmode,
+            view=view_name,
+            lock=lock_baseline,
         )
 
     # 1. Zero-hardware --replay mode
@@ -3369,7 +3759,8 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
         if render_svg_path:
             svg_out = Path(render_svg_path)
             svg_out.parent.mkdir(parents=True, exist_ok=True)
-            svg_text = render_monitor_svg(frame)
+            svg_view = explicit_view or "layers"
+            svg_text = render_monitor_svg(frame, view=svg_view, lock=lock_baseline)
             svg_out.write_text(svg_text, encoding="utf-8")
             return {
                 "ok": True,
@@ -3392,11 +3783,13 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                     color_mode=cmode,
                     theme=resolved_theme,
                     ply_mode=ply_mode,
+                    view=cur_view,
+                    lock=lock_baseline,
                 ) + "\n",
             )
             sys.stdout.flush()
             return {"ok": True, "_banner_printed": True, **frame.to_dict()}
-        # Interactive replay preview cycling real measured phases (q quit, p pause, r rows, t theme, ? keys)
+        # Interactive replay preview cycling real measured phases (q quit, p pause, v view, r rows, t theme, ? keys)
         replay_seq = replay_frames_from_receipt(replay_path)
         phase_idx = 0
         show_help = False
@@ -3408,7 +3801,7 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             while not term.stop_requested:
                 cur_frame, cur_hold = replay_seq[phase_idx]
                 display_frame = dataclasses.replace(cur_frame, state="PAUSED") if paused else cur_frame
-                term.paint(_render_interactive(display_frame, cmode, resolved_theme, show_help, ply_mode))
+                term.paint(_render_interactive(display_frame, cmode, resolved_theme, show_help, ply_mode, cur_view))
                 term.resize_pending = False
                 while not term.stop_requested and not term.resize_pending:
                     now = time.monotonic()
@@ -3425,6 +3818,9 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                         paused = not paused
                         if not paused:
                             phase_deadline = time.monotonic() + cur_hold
+                        break
+                    if key in ("v", "V"):
+                        cur_view = next_view(cur_view)
                         break
                     if key in (" ", "n", "N") and len(replay_seq) > 1:
                         phase_idx = (phase_idx + 1) % len(replay_seq)
@@ -3466,6 +3862,7 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
         api_url=api_health_url,
         stats_url=stats_url,
         local_swap_mode=local_swap_mode,
+        standalone=bool(getattr(args, "standalone", False)),
     )
 
     last_worker_poll_mono: float | None = None
@@ -3537,7 +3934,8 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             frame = _poll_once(once_mode=True)
             svg_out = Path(render_svg_path)
             svg_out.parent.mkdir(parents=True, exist_ok=True)
-            svg_text = render_monitor_svg(frame)
+            svg_view = explicit_view or "layers"
+            svg_text = render_monitor_svg(frame, view=svg_view, lock=lock_baseline)
             svg_out.write_text(svg_text, encoding="utf-8")
             return {
                 "ok": True,
@@ -3564,6 +3962,8 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                     color_mode=cmode,
                     theme=resolved_theme,
                     ply_mode=ply_mode,
+                    view=cur_view,
+                    lock=lock_baseline,
                 ) + "\n",
             )
             sys.stdout.flush()
@@ -3584,7 +3984,7 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                     next_poll = time.monotonic() + poll_interval_s
                 if last_frame is not None:
                     display_frame = dataclasses.replace(last_frame, state="PAUSED") if paused else last_frame
-                    term.paint(_render_interactive(display_frame, cmode, resolved_theme, show_help, ply_mode))
+                    term.paint(_render_interactive(display_frame, cmode, resolved_theme, show_help, ply_mode, cur_view))
                 term.resize_pending = False
                 deadline = next_poll if not paused else time.monotonic() + 0.25
                 while not term.stop_requested and not term.resize_pending:
@@ -3599,6 +3999,9 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                         paused = not paused
                         if not paused:
                             next_poll = min(next_poll, time.monotonic() + MIN_POLL_INTERVAL)
+                        break
+                    if key in ("v", "V"):
+                        cur_view = next_view(cur_view)
                         break
                     if key in ("w", "W"):
                         new_w = engine.cycle_window()

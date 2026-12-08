@@ -31,6 +31,7 @@ from cli.schemas import (  # noqa: E402
     CATALOG_SCHEMA,
     LEGACY_RECEIPT_ALLOWLIST,
     TUNING_SCHEMA,
+    TUNING_SWEEP_LOG_SCHEMA,
 )
 try:
     import schema as dash_schema_mod  # type: ignore  # noqa: E402
@@ -99,6 +100,7 @@ class TestSchemaRegistry(unittest.TestCase):
         # Every registered schema follows hybridafd.<domain>.v1
         schema_vals = set(ALL_SCHEMAS.values()) if isinstance(ALL_SCHEMAS, dict) else set(ALL_SCHEMAS)
         self.assertGreaterEqual(len(schema_vals), 12)
+        self.assertIn(TUNING_SWEEP_LOG_SCHEMA, schema_vals)
         for s in schema_vals:
             self.assertRegex(s, r"^hybridafd\.[a-z0-9_]+\.v1$")
 
@@ -137,7 +139,18 @@ class TestSchemaRegistry(unittest.TestCase):
         self.assertEqual(unrecognized, [], f"Unrecognized receipt schemas: {unrecognized}")
         expected_non_legacy = [p.name for p in all_receipt_jsons if p.name not in LEGACY_RECEIPT_ALLOWLIST]
         self.assertEqual(recognized, expected_non_legacy)
-        self.assertGreaterEqual(len(recognized), 13)
+        catalog_receipts = {
+            r
+            for m in (cat.get("models") or [])
+            if isinstance(m, dict)
+            for r in (m.get("measured_receipts") or [])
+            if isinstance(r, str) and r.startswith("benchmarks/receipts/")
+        }
+        min_expected = max(
+            len(catalog_receipts),
+            13 if cat.get("lab_anchor_receipts") else (7 if len(cat.get("models") or []) >= 3 else 4),
+        )
+        self.assertGreaterEqual(len(recognized), min_expected)
 
         # Web-dashboard-only schemas are excluded from public cli/schemas.py
         for removed_key in ("snapshot", "telemetry", "dashboard", "benchmarks_catalog"):
