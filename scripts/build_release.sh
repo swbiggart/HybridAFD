@@ -20,7 +20,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="v0.1.0"
+VERSION="v$(tr -d '[:space:]' < "$(cd "$(dirname "$0")/.." && pwd)/VERSION" 2>/dev/null || echo '0.2.0')"
 TARGET="auto"
 OUT_BASE="${REPO_ROOT}/dist"
 BUILD_FIRST=0
@@ -104,7 +104,11 @@ case "${TARGET}" in
     if [[ "${BUILD_FIRST}" == "1" ]]; then
       HYBRIDAFD_RELEASE_BUILD=1 bash "${REPO_ROOT}/scripts/build_mac.sh" --cpu apple_m1
     fi
-    for b in hybridafd-mac-worker hybridafd-tune-metal; do
+    mac_bins=(hybridafd-mac-worker hybridafd-tune-metal)
+    if [[ -d "${REPO_ROOT}/coordinators/qwen4" ]]; then
+      mac_bins+=(hybridafd-mac-server)
+    fi
+    for b in "${mac_bins[@]}"; do
       src="${REPO_ROOT}/.build/bin/${b}"
       if [[ ! -x "${src}" ]]; then
         echo "ERROR: missing ${src}. Run 'bash scripts/build_mac.sh' or pass --build." >&2
@@ -117,7 +121,14 @@ case "${TARGET}" in
     if [[ "${BUILD_FIRST}" == "1" ]]; then
       HYBRIDAFD_RELEASE_BUILD=1 bash "${REPO_ROOT}/scripts/build_cuda.sh" --cpu baseline
     fi
-    for b in hybridafd-dsv41-server hybridafd-dsv41-rank1 tf-dsv41-engram-pack tf-dsv41-token-map p2p_probe; do
+    linux_bins=(hybridafd-dsv41-server hybridafd-dsv41-rank1 tf-dsv41-engram-pack tf-dsv41-token-map p2p_probe)
+    for d in "${REPO_ROOT}/coordinators/"*; do
+      if [[ -d "${d}" && "$(basename "${d}")" != "deepseek_v41" ]]; then
+        linux_bins+=(hybridafd-server)
+        break
+      fi
+    done
+    for b in "${linux_bins[@]}"; do
       src="${REPO_ROOT}/.build/bin/${b}"
       if [[ ! -x "${src}" ]]; then
         echo "ERROR: missing ${src}. Run 'bash scripts/build_cuda.sh' or pass --build." >&2

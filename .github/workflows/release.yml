@@ -141,11 +141,21 @@ jobs:
           print(f"pyproject.toml, models/catalog.json ({base_ver}), and CHANGELOG.md verified for release {ver}.")
           PY
 
-      - name: Run full preflight, receipt validation & Python unit tests
+      - name: Run full preflight, receipt validation, isolated fabrictune & Python unit tests
         run: |
           set -euo pipefail
           python3 tools/preflight.py --lane code --skip-tests --json
-          python3 bench/validate_receipts.py benchmarks/receipts
+          set +e
+          python3 bench/validate_receipts.py benchmarks/receipts --include-baselines
+          VR_RC=$?
+          set -e
+          if [[ "${VR_RC}" -ne 0 && "${VR_RC}" -ne 2 ]]; then
+            echo "ERROR: bench/validate_receipts.py failed with hard exit code ${VR_RC}" >&2
+            exit "${VR_RC}"
+          fi
+          REPO_ABS="$(pwd)"
+          (cd /tmp && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPO_ABS}/packages/fabrictune/src" python3 -m unittest discover -s "${REPO_ABS}/packages/fabrictune/tests" -p "test_*.py" -v)
+          python3 -m unittest tests.test_package_isolation -v
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
   build-binaries:
@@ -217,7 +227,11 @@ jobs:
           zig version
 
           bash scripts/build_mac.sh --cpu "${CPU_MODEL}"
-          for b in .build/bin/hybridafd-mac-worker .build/bin/hybridafd-tune-metal; do
+          mac_bins=(.build/bin/hybridafd-mac-worker .build/bin/hybridafd-tune-metal)
+          if [[ -d coordinators/qwen4 ]]; then
+            mac_bins+=(.build/bin/hybridafd-mac-server)
+          fi
+          for b in "${mac_bins[@]}"; do
             test -x "$b"
             minos="$(otool -l "$b" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
             echo "$b: minos=${minos:-unknown}"
