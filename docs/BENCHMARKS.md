@@ -1,39 +1,34 @@
-# HybridAFD Benchmarks & Receipts (`v0.1.0`)
+# HybridAFD Benchmarks & Receipts (`v0.2.0`)
 
-HybridAFD `v0.1.0` ships with **[DeepSeek-V4.1-Flash](models/deepseek-v41-flash.md) (`685B` total / `37B` active, MXFP4 + Adaptive DSpark-7)** across **13 exact-parity hardware profiles**. Every throughput figure in [`README.md`](../README.md), [`docs/models/deepseek-v41-flash.md`](models/deepseek-v41-flash.md), and `./hybridafd plan --list-presets` is backed 1-to-1 by a **Roofline-verified** JSON receipt in `benchmarks/receipts/` (empirical DRAM/wire/DVFS roofline + concurrency scaling + warm-prefix cache bounds validated by [`bench/validate_receipts.py`](../bench/validate_receipts.py)). Configurations without an exact committed receipt are reported as `unmeasured` by `./hybridafd plan`.
+HybridAFD `v0.2.0` ships a curated **2-family portfolio** (**[DeepSeek-V4.1-Flash](models/deepseek-v41-flash.md)**, **[Qwen4-35B-A3B](models/qwen4-35b.md)**) backed by **12 verified hybrid + standalone benchmark receipts**. Every throughput figure in [`README.md`](../README.md), [`docs/HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md), per-model guides, and `./hybridafd plan --list-presets` is backed 1-to-1 by a Roofline-verified JSON receipt validated by [`bench/validate_receipts.py`](../bench/validate_receipts.py). Configurations without an exact committed receipt are reported as `unmeasured` by `./hybridafd plan`.
 
-*More models and hardware profiles are planned for later releases.*
+---
 
-## 1. Uncapped Hardware Receipts (`4` Profiles)
+## 1. DeepSeek-V4.1-Flash (`685B` / `37B` Active, `MXFP4` + Adaptive DSpark-7)
 
-Both the NVIDIA Blackwell GPU host(s) and Apple Silicon Mac(s) ran at native, uncapped memory capacity (`0.00 MB` Mac swap, lossless BF16 TCP wire, exact parity vs. undrafted decode on the same engine and `K` split):
+| Rig & Interconnect | Split (`K` Local / Remote) | `C=1` Pooled (OFF) | `C=2 / 4 / 8 / 16` | `8K` / `32K` Cold Prefill (`32K` Warm) | Peak GPU / Mac | Receipt |
+|---|---:|---:|---:|---:|---|---|
+| 2× RTX PRO 6000 (`192 GiB`) + 2× 512 GB M5 Ultra *(10GbE + 4× TB5 RDMA EP=2, Async-NVMe)* | `K=22` (`22 / 18`) | **142.1** (`63.0`) | 174.9 / 203.2 / 211.7 / **284.1** | 7,221 / **11,470 tok/s** (`0.09s`) | `186.1 GiB` / `61.2 GiB`/Mac | [`workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json) |
+| 1× RTX PRO 6000 (`96 GiB`, TP=1) + sim-256 GB M5 Ultra *(`215 GiB` cap, 10GbE, Async-NVMe)* | `K=10` (`10 / 30`) | **97.7** (`42.2`) | 135.7 / 144.2 / 156.5 / **197.3** | 2,289 / **2,630 tok/s** (`0.08s`) | `93.7 GiB` / `207.2 GiB` Mac | [`workstation_deepseek_v41_flash_1x6000_tp1.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json) |
+| **SIM 1× RTX 5090** (`31.8 GiB` cap, TP=1) + 512 GB M5 Ultra *(10GbE, Async-NVMe)* | `K=0` (`0 / 40`) | **81.7** (`35.7`) | 120.7 / 134.7 / 147.0 / **202.9** | 1,418 / **1,541 tok/s** (`0.09s`) | `23.8 GiB` / `276.2 GiB` Mac | [`sim5090_deepseek_v41_flash_tp1.json`](../benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json) |
+| 2× DGX Spark GB10 (`243.4 GiB`, 400G RoCEv2) + 128 GB M5 Max *(2.5GbE, Async-NVMe)* | `K=25` (`25 / 15`) | **37.1** (`16.0`) | 50.6 / 53.3 / **65.0** / — | 1,410 / **2,080 tok/s** (`0.27s`) | `235.8 GiB` / `101.4 GiB` Mac | [`workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json`](../benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json) |
 
-| Rig & Interconnect | Split (`K` Local / Remote) | Engram Mode (Host RSS) | `C=1` Pooled | `C=2 / 4 / 8` (Peak) | `8K` / `32K` True-Cold Prefill (`8K` Warm TTFT) | Receipt |
-|---|---:|---|---:|---:|---:|---|
-| 2× RTX PRO 6000 (`192 GiB`) + 2× 512 GB M5 Ultra *(10GbE + 4× TB5 RDMA EP=2, `67.9 GiB`/Mac)* | `K=20` (`20 / 20`) | RTX RAM (`185.1 GiB`) | **134.4 tok/s** | 160.2 / 183.7 / 202.6 (**257.0** @ C=16) | 5,614 / **10,698 tok/s** (`0.13s`) | [`workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json) |
-| 2× RTX PRO 6000 (`192 GiB`) + 2× 512 GB M5 Ultra *(Dual 10GbE Striped, zero TB5, EP=2, `67.9 GiB`/Mac)* | `K=20` (`20 / 20`) | RTX RAM (`185.4 GiB`) | **130.6 tok/s** | 172.2 / 190.6 / 213.6 (**262.5** @ C=16) | 4,966 / **9,778 tok/s** (`0.12s`) | [`workstation_deepseek_v41_flash_2mac_dual10gbe_dspark7.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_dual10gbe_dspark7.json) |
-| 2× RTX PRO 6000 (`192 GiB`) + 1× 512 GB M5 Ultra *(10GbE, `138.2 GiB` Mac)* | `K=20` (`20 / 20`) | RTX RAM (`185.4 GiB`) | **126.3 tok/s** | 169.6 / 188.7 / 188.2 (**234.1** @ C=16) | 5,841 / **10,492 tok/s** (`0.13s`) | [`workstation_deepseek_v41_flash_1mac_dspark7.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_1mac_dspark7.json) |
-| 2× DGX Spark GB10 (`243.4 GiB` usable / `256 GB` nominal, 400G RoCEv2) + Real 128 GB M5 Max *(2.5GbE, `101.4 GiB` Mac)* | `K=25` (`25 / 15`) | **Async-NVMe (`6.77 GiB`)** | **37.5 tok/s** | 40.7 / 54.6 / **61.7** | 1,456 / **2,396 tok/s** (`0.23s`) | [`workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json`](../benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json) |
+## 2. Qwen4-35B-A3B (`FP8-B128` & Lossless `BF16` + Official `MTP-1` + Opt-In `DFlash2`)
 
-## 2. Enforced Capacity-Cap Receipts (`9` Profiles)
+| Rig & Interconnect | Quant & Split | `C=1` (`MTP-1` / OFF / DFlash2) | `C=2 / 4 / 8` (Peak Batch) | `8K` / `32K` Cold Prefill (`32K` Warm) | Peak GPU / Mac | Receipt |
+|---|---|---:|---:|---:|---|---|
+| **1× RTX PRO 6000** (`96 GiB`) *(Standalone GPU Baseline, CUDA Graphs)* | FP8 Solo | **252.4** (`180.5` / **350.1**) | 291.8 / 333.4 / 352.3 (**375.0** `C=8` DF2) | 16,230 / **18,506 tok/s** (`0.04s`) | `63.1 GiB` VRAM | [`standalone_rtx6000_96g_qwen4_fp8.json`](../benchmarks/baselines/standalone_rtx6000_96g_qwen4_fp8.json) |
+| **512 GB M5 Ultra** *(Standalone Mac Baseline, Metal 4 NAX)* | FP8 Solo | **140.7** (`109.9` / **174.4**) | 158.1 / 188.1 / 177.3 (**191.8** `C=8` DF2) | 8,487 / **9,242 tok/s** (`0.10s`) | `83.1 GiB` unified | [`standalone_m5ultra_512g_qwen4_fp8.json`](../benchmarks/baselines/standalone_m5ultra_512g_qwen4_fp8.json) |
+| **512 GB M5 Ultra** *(Standalone Mac Baseline, Metal 4 NAX)* | BF16 Solo | **118.8** (`86.5` / **142.4**) | 133.5 / 147.5 / 158.4 (**170.7** `C=8` DF2) | 8,827 / **10,243 tok/s** (`0.10s`) | `115.2 GiB` unified | [`standalone_m5ultra_512g_qwen4_bf16.json`](../benchmarks/baselines/standalone_m5ultra_512g_qwen4_bf16.json) |
+| 1× RTX PRO 6000 (`96 GiB`) + sim-96 GB M5 Ultra *(`78G` cap, 10GbE, `2× 1M`)* | BF16 `K=20` | **118.5** (`77.2` / **156.4**) | 136.7 / 151.7 / 143.3 (**186.0** `C=2` DF2) | 3,211 / **4,040 tok/s** (`0.17s`) | `93.6 GiB` / `30.2 GiB` Mac | [`qwen4_35b_bf16_1x6000_m5ultra_1m.json`](../benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_1m.json) |
+| **SIM 1× RTX 5090** (`31.8 GiB` cap) + sim-96 GB M5 Ultra *(`78G` cap, 10GbE)* | BF16 `K=10` | **103.6** (`65.4` / **128.1**) | 124.2 / **165.8** / 156.3 (`157.3` `C=8` DF2) | 2,818 / **2,906 tok/s** (`0.17s`) | `31.6 GiB` / `45.2 GiB` Mac | [`qwen4_35b_bf16_sim5090_m5ultra_10gbe.json`](../benchmarks/receipts/qwen4_35b_bf16_sim5090_m5ultra_10gbe.json) |
+| **128 GB M5 Max** *(Standalone Mac Baseline, Metal 4 NAX, NVMe PLE)* | FP8 Solo | **99.1** (`74.1` / **123.6**) | 110.9 / **122.4** / 107.9 (`117.8` `C=2` DF2) | **4,613** / 4,340 tok/s (`0.11s`) | `44.7 GiB` unified | [`standalone_m5max_128g_qwen4_fp8.json`](../benchmarks/baselines/standalone_m5max_128g_qwen4_fp8.json) |
+| **SIM 1× RTX 5090** (`31.8 GiB` cap) + 128 GB M5 Max *(2.5GbE)* | FP8 `K=21` | **95.7** (`75.2` / **143.8**) | 104.3 / 136.2 / 139.5 (**148.7** `C=8` DF2) | 1,372 / **1,452 tok/s** (`0.19s`) | `31.6 GiB` / `14.5 GiB` Mac | [`qwen4_35b_fp8_sim5090_m5max128.json`](../benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json) |
+| 1× RTX PRO 6000 (`96 GiB`) + 128 GB M5 Max *(2.5GbE, `4× 648K`)* | FP8 `K=20` | **94.7** (`73.8` / **147.0**) | 103.2 / 142.6 / 130.7 (**152.4** `C=4` DF2) | 1,317 / **1,407 tok/s** (`0.20s`) | `93.5 GiB` / `15.2 GiB` Mac | [`qwen4_35b_fp8_1x6000_m5max128.json`](../benchmarks/receipts/qwen4_35b_fp8_1x6000_m5max128.json) |
 
-Every run below enforced a hard memory/VRAM cap in the worker or coordinator on either the Apple Silicon Mac (`96 GB` / `78.0 GiB` wired cap or `256 GB` / `215.0 GiB` wired cap on `512 GB M5 Ultra` hardware sharing the identical `1,228 GB/s` unified memory bus, with `0.00 MB` swap and `0` overflows) or the GPU (`31.8 GiB` VRAM cap on Blackwell GB202 `RTX PRO 6000`, labeled **`SIM 1× RTX 5090`**). For `1× RTX PRO 6000` `K=10`, the Mac worker loaded only the active `L10..39` slice (`207.2 GiB <= 215.0 GiB` cap). Exact cap metadata is recorded in each JSON receipt. All `2× DGX Spark GB10` runs reflect `243.4 GiB` usable combined unified memory (`256 GB` nominal).
-
-| Rig (With Explicit Cap Disclosure) | Split (`K` Local / Remote) | Engram Mode (Host RSS) | `C=1` Pooled | `C=2 / 4 / 8` (Peak) | `8K` / `32K` (+ `126K`) True-Cold Prefill (`8K` Warm TTFT) | Receipt |
-|---|---:|---|---:|---:|---:|---|
-| 2× RTX PRO 6000 (`192 GiB`) + 2× 96+ GB M5 Ultra *(`78 GiB` cap, 10GbE + 4× TB5 RDMA auto-GID EP=2, `67.9 GiB`/Mac)* | `K=20` (`20 / 20`) | **Async-NVMe (`1.7` C=1 / `4.8 GiB` peak)** | **133.6 tok/s** | 161.7 / 184.4 / 201.7 (**250.4** @ C=16) | 5,651 / 10,459 / **12,025** @ 126K (`0.13s`, `0.43s` @ 126K) | [`workstation_deepseek_v41_flash_2mac_tb5_rdma_nvme.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_nvme.json) |
-| 2× RTX PRO 6000 (`192 GiB`) + 2× 96+ GB M5 Ultra *(`78 GiB` cap, Dual 10GbE Striped, zero TB5, EP=2, `67.9 GiB`/Mac)* | `K=20` (`20 / 20`) | **Async-NVMe (`1.7` C=1 / `3.2 GiB` peak)** | **130.8 tok/s** | 171.9 / 193.8 / 205.8 (**266.6** @ C=16) | 4,909 / **9,658 tok/s** (`0.13s`) | [`workstation_deepseek_v41_flash_2mac_dual10gbe_nvme.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_dual10gbe_nvme.json) |
-| 2× RTX PRO 6000 (`192 GiB`) + 1× 256+ GB M5 Ultra *(`215 GiB` cap, 10GbE, `138.2 GiB` Mac)* | `K=20` (`20 / 20`) | **Async-NVMe (`1.7` C=1 / `3.1 GiB` peak)** | **124.8 tok/s** | 160.2 / 181.4 / 181.4 (**233.4** @ C=16) | 5,702 / **10,115 tok/s** (`0.13s`) | [`workstation_deepseek_v41_flash_nvme_engram.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_nvme_engram.json) |
-| 2× RTX PRO 6000 (`192 GiB`) + 2× 96+ GB M5 Ultra *(`78 GiB` cap, 10GbE + TB5 Plain TCP `--ep-transport tcp`, zero `rdma_ctl`, `67.9 GiB`/Mac)* | `K=20` (`20 / 20`) | **Async-NVMe (`1.7` C=1 / `3.1 GiB` peak)** | **124.3 tok/s** | 167.2 / 197.6 / 204.7 (**260.1** @ C=16) | 5,730 / **10,267 tok/s** (`0.12s`) | [`workstation_deepseek_v41_flash_2mac_tb5_tcp_nvme.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_tcp_nvme.json) |
-| 1× RTX PRO 6000 (`96 GiB`, TP=1) + 1× 256+ GB M5 Ultra *(`215 GiB` cap, 10GbE, `L10..39` sliced, `207.2 GiB` Mac)* | `K=10` (`10 / 30`) | **Async-NVMe (`1.0` C=1 / `2.1 GiB` peak)** | **94.9 tok/s** | 126.6 / 147.3 / **144.6** | 2,157 / **2,588 tok/s** (`0.14s`) | [`workstation_deepseek_v41_flash_1x6000_tp1.json`](../benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json) |
-| **SIM 1× RTX 5090** (`31.8 GiB` CAP, `22.14 GiB` peak VRAM, TP=1) + 1× 512 GB M5 Ultra *(10GbE, `276.2 GiB` Mac)* | `K=0` (`0 / 40`) | **Async-NVMe (`1.0` C=1 / `2.1 GiB` peak)** | **79.5 tok/s** | 109.9 / 132.8 / **142.1** | 1,376 / **1,544 tok/s** (`0.15s`) | [`sim5090_deepseek_v41_flash_tp1.json`](../benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json) |
-| 2× DGX Spark GB10 (`243.4 GiB` usable) + 1× 256+ GB M5 Ultra *(`215 GiB` cap, 2.5GbE, `138.2 GiB` Mac)* | `K=20` (`20 / 20`) | **Async-NVMe (`6.76 GiB`)** | **40.2 tok/s** | 52.2 / 59.0 / **68.8** | 536 / **2,335 tok/s** (`0.21s`) | [`workstation_2spark_256g_deepseek_v41_flash_v2.json`](../benchmarks/receipts/workstation_2spark_256g_deepseek_v41_flash_v2.json) |
-| 2× DGX Spark GB10 (`243.4 GiB` usable) + 2× 96+ GB M5 Ultra *(`78 GiB` cap, 4× TB5 RDMA EP=2, `67.9 GiB`/Mac, 2.5GbE)* | `K=20` (`20 / 20`) | **Async-NVMe (`6.78 GiB`)** | **41.1 tok/s** | 53.8 / 61.0 / **69.7** | 1,489 / **2,410 tok/s** (`0.24s`) | [`workstation_2spark_2x96g_tb5_rdma_deepseek_v41_flash_v2.json`](../benchmarks/receipts/workstation_2spark_2x96g_tb5_rdma_deepseek_v41_flash_v2.json) |
-| 2× DGX Spark GB10 (`243.4 GiB` usable) + 2× 256+ GB M5 Ultra *(`215 GiB` cap, 4× TB5 RDMA EP=2, `108.2 GiB`/Mac, 2.5GbE)* | `K=8` (`8 / 32`) | **Async-NVMe (`6.74 GiB`)** | **39.6 tok/s** | 57.4 / 61.6 / **65.8** | 601 / **703 tok/s** (`0.25s`) | [`workstation_2spark_2x256g_tb5_rdma_deepseek_v41_flash_v2.json`](../benchmarks/receipts/workstation_2spark_2x256g_tb5_rdma_deepseek_v41_flash_v2.json) |
+---
 
 ## 3. Reproducing Benchmarks
-
-Run the self-contained public benchmark harness against any running HybridAFD coordinator (or standalone OpenAI-compatible server):
 
 ```bash
 # Full certification suite: 7 C=1 prompts, C=2/4/8 concurrency, and 8K/32K cold/warm prefill
@@ -46,27 +41,9 @@ python3 bench/run_bench.py --url http://<gpu-ip>:28130 --no-thinking --api-key "
 python3 bench/run_bench.py --url http://127.0.0.1:28130 --no-thinking --quick
 ```
 
-## 4. Methodology, Precision & Per-Receipt Kernel Fingerprints
-
-### Zero-Swap Residency, Prompts & Unified `v0.1.0` `mxfp4` Fingerprint (`2235597dde2b5d88`)
+## 4. Methodology, Exact Parity & Per-Chip Kernel Fingerprints
 
 - **Zero-swap residency:** Every Mac worker run enforces `0.00 MB` swap delta (`sudo sysctl iogpu.wired_limit_mb=0`) and verifies `mac_reserve_overflows == 0` and `mac_max_mid_pass_growth == 0` via `/afd_stats`.
-- **Unified `v0.1.0` certification (all `13/13` receipts):** All `9` RTX PRO 6000 profiles (`6` Async-NVMe + `3` RTX RAM) and all `4` `2× DGX Spark GB10` TP=2 profiles were freshly re-certified end-to-end on the staged `v0.1.0` public export tree (`kernel_fingerprint=2235597dde2b5d88`, verified identical between lab and public export), with live-verified Mac Metal 4 autotuning (`AFD_OP_WORKER_INFO` `tuning_loaded=true`) and CUDA autotuning (`sm_120_mxfp4.json` / `sm_121_mxfp4.json`), unique per-context prompt nonces (`cold_cached_tokens == 0`), and fresh measured post-refactor empirical roofline floors (`tune_metal --mode bench-parity-cost`).
-- **Prompts & smoke scripts:** Exact certification prompts are published in [`bench/prompts.json`](../bench/prompts.json); standalone OpenAI smoke verification lives in [`bench/smoke_openai.py`](../bench/smoke_openai.py).
-
-### 13/13 Exact Parity Scope & Arithmetic Caveats
-
-- **Drafted vs. undrafted parity:** All TCP wire transfers use lossless raw BF16. All `13/13` `v0.1.0` receipts verify SHA-256 bit-exact greedy parity (`8/8`: `7/7` `C=1` prompts + `512`-token copy-rewrite) comparing **Adaptive DSpark-7 == undrafted** on the same HybridAFD engine and `K` split.
-- **Prefix-cache parity:** `8K` identical-prompt `cold == warm` bit-exact parity is verified live on all **`13/13` receipts** (`9` RTX + `4` DGX Spark), plus `126K` (`128K` tier) cold/warm prefill & cache-hit verification on `2mac_tb5_rdma_nvme`. See the per-receipt table in [`docs/models/deepseek-v41-flash.md`](models/deepseek-v41-flash.md#6-receipt-exact-parity-matrix).
-- **Cross-backend & split caveats:** Because CUDA and Metal use different floating-point reduction orders, HybridAFD is **not** bit-identical to an all-CUDA or all-Metal single-machine run, and changing `--local-layers` (`K`) or `TP` size can shift near-tie greedy tokens.
-
-## 5. Machine-Enforced Fast Context Policy
-
-All release-certification receipts are validated against HybridAFD's machine-enforced Fast Context Policy across [`bench/validate_receipts.py`](../bench/validate_receipts.py), [`tools/pr_receipt_diff.py`](../tools/pr_receipt_diff.py), and [`tools/preflight.py`](../tools/preflight.py):
-
-1. **No `512K` or `1M` cold prefill sweeps** in standard release certification.
-2. **Non-waivable minimum context rows:** Every full Roofline-verified receipt must include `>= 2` measured context rows across `metrics.context` or `metrics.long_context[]`, including labels matching `^8k\b` and `^32k\b` (case-insensitive).
-3. **50% warm-cache gate on both schemas:** `warm_ttft_s <= 50%` of `cold_ttft_s` is enforced identically across both `metrics.context` and `metrics.long_context[]` for prompts `>= 7,500` tokens.
-4. **Active-model `default_context` coverage:** Every active release model in `models/catalog.json` must have at least one measured receipt containing a context row with `prompt_tokens >= 0.9 * default_context`.
-5. **Machine-checkable `>= 262K` capacity proof:** Receipts declaring `config.max_context >= 262144` or `claims_long_context: true` must include non-waivable `metrics.capacity_proof: { "context_tokens": int, "kv_alloc_gib": float, "swap_mb": 0.0 }` (rendered on the benchmark SVG card).
-6. **Any-section anti-restamp check:** When `kernel_fingerprint` changes without a valid structured `parity_reverified_at_kernel_fingerprint` evidence block (`{ fingerprint, verified_utc, smoke_rig, matched_shas, c1_tok_s }`), any byte-identical non-null section across `c1`, `concurrency`, `breakdown`, `context`, or `long_context` is rejected as an unmeasured restamp.
+- **Unified `v0.2.0` per-chip kernel fingerprints:** Every exported receipt and standalone baseline matches the stage-tree chip-scoped kernel fingerprints computed by [`tools/affected_benchmarks.py`](../tools/affected_benchmarks.py) (`12/12 fresh`, zero waivers).
+- **Exact parity scope:** All TCP transfers use lossless raw BF16. Drafted profiles verify `8/8` SHA-256 bit-exact greedy parity (`draft ON == OFF`) on the same engine and `K` split, plus identical-prompt `cold == warm` prefix-cache parity (`8K` and `32K`). Because CUDA and Metal use different floating-point reduction orders, HybridAFD is not bit-identical to an all-CUDA or all-Metal single-machine run, and changing `--local-layers` (`K`) or `TP` size can shift near-tie greedy tokens.
+- **Machine-enforced fast context policy:** Every full receipt includes `>= 2` measured context rows (`8K` and `32K`), enforces `warm_ttft_s <= 50%` of `cold_ttft_s` for prompts `>= 7,500` tokens, and rejects any unmeasured restamp across `c1`, `concurrency`, `breakdown`, `context`, or `long_context`.

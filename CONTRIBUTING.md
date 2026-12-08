@@ -2,17 +2,17 @@
 
 > **Pre-1.0 note:** HybridAFD is pre-1.0 and CUDA/Metal kernels and engine internals are actively evolving. Please open an issue to discuss before starting kernel work so we can coordinate cleanly.
 
-Bug reports, documentation or CLI fixes, and real-hardware benchmark receipts (especially `SIM -> REAL` promotions on real RTX 5090, RTX PRO 6000, DGX Spark, or Apple Silicon rigs) are very welcome.
+Bug reports, documentation or CLI fixes, and focused engineering PRs are very welcome.
 
 ## Pull Request Structure (Small, Composable Stacked PRs)
 
 Prefer small, single-concern PRs that stack cleanly in architectural order rather than monolithic multi-layer diffs:
 
 1. **Wire & Protocol (`proto/`):** Header/contract changes and protocol safety tests first.
-2. **Kernels, Workers & Parity Proof (`metal/`, `cuda/`, `tuning/`, affected receipts):** Quant codecs, kernel changes, and autotuning tables isolated per family — **must include exact-parity verification (`./hybridafd tune --quant <family> --verify-only` / `tune_metal --mode bench-parity-cost`) and updated certified receipt(s)** before acceptance so numerical parity and roofline floors are verified before landing.
+2. **Kernels, Workers & Parity Proof (`metal/`, `cuda/`, `tuning/`):** Quant codecs, kernel changes, and autotuning tables isolated per family — **must include exact-parity verification (`./hybridafd tune --quant <family> --verify-only` / `tune_metal --mode bench-parity-cost`)** so numerical parity is verified before maintainer-coordinated receipt re-verification.
 3. **Coordinator & Runtime (`coordinators/`, `scripts/`, `docker/`):** Engine wiring, scheduling, and build/packaging updates stacked on the verified kernel layer.
 4. **CLI, Monitor & Tooling (`cli/`, `bench/`, `tools/`, `tests/`):** User-facing subcommands, telemetry, and test coverage.
-5. **Additional Hardware Receipts & Docs (`benchmarks/receipts/`, `docs/`, `README.md`):** New rig profiles (`SIM -> REAL` promotions), generated cards, and documentation updates on top.
+5. **Maintainer Receipts & Docs (`benchmarks/receipts/`, `docs/`, `README.md`):** Verified hardware profiles, generated cards, and documentation updates on top.
 
 Each PR in a stack should build and pass `python3 tools/preflight.py` independently, target a clear base branch, and keep one logical change per PR.
 
@@ -28,9 +28,12 @@ python3 tools/preflight.py
 python3 bench/validate_receipts.py benchmarks/receipts/<slug>.json
 ```
 
-## Replacing a `SIM` Cell
+## Hardware Results & Benchmark Receipts
 
-Cells tagged **SIM** in [`README.md`](README.md) were measured under simulated VRAM caps. If you have the real target hardware and your run passes `bench/validate_receipts.py` (`rig.simulated == false`, `0.00 MB` Mac swap, exact parity), open a PR adding your receipt under `benchmarks/receipts/`.
+Committed files under `benchmarks/receipts/` are intentionally kept to a small, maintainer-verified set of reproducible hardware profiles so every kernel or runtime change can be re-verified end-to-end without stale receipts accumulating.
+
+- Please **do not** open unsolicited PRs adding new hardware receipts or replacing `SIM` cells.
+- If you run HybridAFD on native hardware and want to share measurements, report a discrepancy against a `SIM` profile, or offer a tuning table for an uncovered Apple Silicon / CUDA chip, **open a GitHub Issue first** so we can coordinate cleanly.
 
 ## Versioning & Contracts
 

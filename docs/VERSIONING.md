@@ -1,4 +1,4 @@
-# Versioning, Schemas & Compatibility (`v0.1.0`)
+# Versioning, Schemas & Compatibility (`v0.2.0`)
 
 This document defines HybridAFD's public versioning guarantees, JSON schema lifecycle, binary wire protocol contract, environment variable surface, kernel naming conventions, and native binary `--version` reporting.
 
@@ -8,10 +8,10 @@ This document defines HybridAFD's public versioning guarantees, JSON schema life
 
 HybridAFD follows [Semantic Versioning 2.0.0](https://semver.org/):
 
-- **Public `v0.1.0` Baseline:** Every public contract — CLI commands (`./hybridafd --help-json`), JSON artifact envelopes, AFD TCP wire framing, and `/afd_stats` telemetry — starts cleanly at **`v1` / `0.1.0`**.
-- **Within `0.1.x` (patch releases):** Bug fixes, tuning-table updates, new hardware profiles/receipts, and backward-compatible model additions will not break existing `v1` schemas, CLI flags, or `AFD_PROTO_VERSION = 1` wire compatibility.
+- **Public `v0.1.0+` Baseline:** Every public contract — CLI commands (`./hybridafd --help-json`), JSON artifact envelopes, AFD TCP wire framing, and `/afd_stats` telemetry — starts cleanly at **`v1` / `0.1.0`** and remains backward-compatible in **`v0.2.0`**.
+- **Within `0.x.y` (patch releases):** Bug fixes, tuning-table updates, new hardware profiles/receipts, and backward-compatible model additions will not break existing `v1` schemas, CLI flags, or `AFD_PROTO_VERSION = 1` wire compatibility.
 - **Minor bumps (`0.x.0`):** Breaking changes to public schemas or wire framing are accompanied by an explicit schema version bump (`v1` → `v2`) or protocol version bump (`AFD_PROTO_VERSION`), release notes in [`CHANGELOG.md`](../CHANGELOG.md), and fail-closed version checks.
-- **Version Single Source of Truth:** `pyproject.toml`, `cli/__init__.py`, `models/catalog.json`, and `CHANGELOG.md` are verified by CI (`release_version_consistency`) to carry the exact same release version string.
+- **Version Single Source of Truth:** Root `VERSION` (`metal/common/version.zig` + `-DHYBRIDAFD_VERSION`), `pyproject.toml`, `cli/__init__.py`, `models/catalog.json`, and `CHANGELOG.md` are verified by CI (`release_version_consistency`) to carry the exact same release version string without invalidating kernel fingerprints on version bumps.
 
 ---
 
@@ -72,7 +72,8 @@ All in-tree native binaries accept `--version` (and `-V`) and print a determinis
 
 | Binary | Output Format |
 |---|---|
-| `hybridafd-mac-worker` | `hybridafd-mac-worker 0.1.0 (proto=v1, target=darwin-arm64)` |
-| `hybridafd-tune-metal` | `hybridafd-tune-metal 0.1.0 (proto=v1, target=darwin-arm64)` |
-| `hybridafd-dsv41-rank1` | `hybridafd-dsv41-rank1 0.1.0 (proto=v1, target=linux-x86_64\|linux-aarch64)` |
+| `hybridafd-mac-worker` | `hybridafd-mac-worker 0.2.0 (proto=v1, target=darwin-arm64)` |
+| `hybridafd-mac-server` | `hybridafd-mac-server 0.2.0 (proto=v1, target=darwin-arm64)` |
+| `hybridafd-tune-metal` | `hybridafd-tune-metal 0.2.0 (proto=v1, target=darwin-arm64)` |
+| `hybridafd-dsv41-rank1` | `hybridafd-dsv41-rank1 0.2.0 (proto=v1, target=linux-x86_64\|linux-aarch64)` |
 | `hybridafd-dsv41-server` / `hybridafd-server` | Upstream TensorFold engine (`tensorfold-native <ver>`) |
