@@ -1,6 +1,6 @@
 .{
     .name = .hybridafd,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .fingerprint = 0xf865f1b055b44c47,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

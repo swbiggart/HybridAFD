@@ -15,7 +15,7 @@
     ]
   },
   "release": {
-    "version": "0.2.0",
+    "version": "0.2.1",
     "source_submodule": "third_party/tensorfold",
     "bootstrap_script": "scripts/bootstrap.sh",
     "mac_build_script": "scripts/build_mac.sh",
@@ -425,6 +425,7 @@
       "public_release": "0.1.0",
       "default_wire_format": "bf16",
       "measured_receipts": [
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
         "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
         "benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
         "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json",
@@ -642,6 +643,7 @@
       "public_release": "0.2.0",
       "default_wire_format": "bf16",
       "measured_receipts": [
+        "benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json",
         "benchmarks/receipts/qwen4_35b_bf16_sim5090_m5ultra_10gbe.json",
         "benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_1m.json"
       ]
