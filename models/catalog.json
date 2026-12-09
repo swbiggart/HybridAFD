@@ -4,18 +4,22 @@
     "deepseek_v41": [
       "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
       "benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
-      "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json",
+      "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
       "benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json"
     ],
-    "qwen4": [
+    "qwen4_fp8": [
+      "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
       "benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json",
-      "benchmarks/receipts/qwen4_35b_bf16_sim5090_m5ultra_10gbe.json",
-      "benchmarks/baselines/standalone_m5ultra_512g_qwen4_bf16.json",
       "benchmarks/baselines/standalone_rtx6000_96g_qwen4_fp8.json"
+    ],
+    "qwen4_bf16": [
+      "benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json",
+      "benchmarks/receipts/qwen4_35b_bf16_sim5090_m5ultra_10gbe.json",
+      "benchmarks/baselines/standalone_m5ultra_512g_qwen4_bf16.json"
     ]
   },
   "release": {
-    "version": "0.2.1",
+    "version": "0.2.2",
     "source_submodule": "third_party/tensorfold",
     "bootstrap_script": "scripts/bootstrap.sh",
     "mac_build_script": "scripts/build_mac.sh",
@@ -535,6 +539,7 @@
       "public_release": "0.2.0",
       "default_wire_format": "bf16",
       "measured_receipts": [
+        "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
         "benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json",
         "benchmarks/receipts/qwen4_35b_fp8_1x6000_m5max128.json"
       ]
