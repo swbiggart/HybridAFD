@@ -1314,7 +1314,12 @@ class MonitorEngine:
                 tuning_loaded = bool(wi["tuning_loaded"])
         if len(workers) >= 2:
             ep_world = max(ep_world, len(workers))
-        if isinstance(stats, dict) and stats.get("link_topology") == "dual_10gbe_striped":
+        if isinstance(stats, dict) and str(stats.get("link_topology") or "").strip().lower() in (
+            "dual_10gbe_striped",
+            "dual_25gbe_striped",
+            "dual_100gbe_striped",
+            "dual_40g_usb4",
+        ):
             ep_world = max(ep_world, 2)
 
         local_layers = _int_opt(stats, "local_layers")
@@ -1611,14 +1616,29 @@ class MonitorEngine:
         explicit_gbps = _as_float_opt(stats.get("link_gbps")) if isinstance(stats, dict) else None
         link_cap_gbps: float | None = explicit_gbps if (explicit_gbps is not None and explicit_gbps > 0.0) else None
         ep_transport_label = ""
-        if "dual_40g" in link_topo:
+        if "dual_100gbe" in link_topo:
+            link_cap_gbps = link_cap_gbps or 200.0
+            ep_transport_label = "Dual 100GbE"
+        elif "100gbe" in link_topo:
+            link_cap_gbps = link_cap_gbps or 100.0
+        elif "dual_40g" in link_topo:
             link_cap_gbps = link_cap_gbps or 80.0
             ep_transport_label = "Dual 40G USB4"
         elif "40g" in link_topo or "usb4" in link_topo:
             link_cap_gbps = link_cap_gbps or 40.0
+        elif "dual_25gbe" in link_topo:
+            link_cap_gbps = link_cap_gbps or 50.0
+            ep_transport_label = "Dual 25GbE"
+        elif "25gbe" in link_topo:
+            link_cap_gbps = link_cap_gbps or 25.0
         elif "dual_10gbe_striped" in link_topo:
-            # Engine enum covers both dual-10GbE and dual-USB4 striped links; don't guess speed.
-            ep_transport_label = "Dual striped"
+            # Engine enum covers dual-10GbE, dual-25GbE, dual-100GbE, and dual-USB4 striped links; don't guess speed.
+            if link_cap_gbps is not None and link_cap_gbps >= 90.0:
+                ep_transport_label = "Dual 100GbE"
+            elif link_cap_gbps is not None and 20.0 <= link_cap_gbps < 35.0:
+                ep_transport_label = "Dual 25GbE"
+            else:
+                ep_transport_label = "Dual striped"
         elif "dual_10gbe" in link_topo:
             link_cap_gbps = link_cap_gbps or 20.0
             ep_transport_label = "Dual 10GbE"
@@ -1626,8 +1646,8 @@ class MonitorEngine:
             link_cap_gbps = link_cap_gbps or 2.5
         elif "tcp_10gbe" in link_topo:
             link_cap_gbps = link_cap_gbps or 10.0
-        # Note: engine's generic `single_10gbe` enum covers 2.5GbE, 10GbE, and USB4 40G alike,
-        # so leave `link_cap_gbps = None` (renders neutral "link" instead of fabricating "10GbE").
+        # Note: engine's generic `single_10gbe` enum covers 2.5GbE, 10GbE, 25GbE, 100GbE, and USB4 40G alike,
+        # so leave `link_cap_gbps = None` unless `stats.link_gbps` was reported (renders neutral "link" instead of fabricating "10GbE").
 
         # State determination (never infer ACTIVE from cumulative lifetime window_calls when b_st is None!)
         is_online = stats_ok or api_ok or any(bool(v) for v in workers.values())
@@ -2237,6 +2257,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     link_cap_gbps: float | None = None
     ep_transport_label = ""
     tcp_links = 0
+    tcp_link_gbps: list[float] = []
     for lnk in (topo.get("links") or []):
         if not isinstance(lnk, dict):
             continue
@@ -2246,11 +2267,23 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
             ep_transport_label = "TB5 RDMA"
         elif "tb5_tcp" in tr:
             ep_transport_label = "TB5 TCP"
+        elif "100gbe" in tr:
+            tcp_links += 1
+            eff_g = lg if lg > 0 else 100.0
+            tcp_link_gbps.append(eff_g)
+            link_cap_gbps = eff_g
+        elif "25gbe" in tr:
+            tcp_links += 1
+            eff_g = lg if lg > 0 else 25.0
+            tcp_link_gbps.append(eff_g)
+            link_cap_gbps = eff_g
         elif _LINK_2P5_RX.search(tr):
             link_cap_gbps = lg if lg > 0 else 2.5
         elif "tcp_10gbe" in tr or "10gbe" in tr:
             tcp_links += 1
-            link_cap_gbps = lg if lg > 0 else 10.0
+            eff_g = lg if lg > 0 else 10.0
+            tcp_link_gbps.append(eff_g)
+            link_cap_gbps = eff_g
         elif "usb4" in tr or "40g" in tr:
             if lg > 0:
                 link_cap_gbps = lg
@@ -2259,8 +2292,9 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
         elif lg > 0 and link_cap_gbps is None:
             link_cap_gbps = lg
     if not ep_transport_label and ep_world > 1 and tcp_links >= 2:
-        ep_transport_label = "Dual 10GbE"
-        link_cap_gbps = max(link_cap_gbps or 0.0, 20.0)
+        per_link = tcp_link_gbps[0] if tcp_link_gbps else (link_cap_gbps or 10.0)
+        ep_transport_label = f"Dual {per_link:g}GbE"
+        link_cap_gbps = max(link_cap_gbps or 0.0, per_link * 2.0)
 
     # Compact hardware titles for CUDA and Metal cards
     cuda_dev_lbl = f"{tp_size}× CUDA" if tp_size > 1 else "CUDA GPU"
@@ -2490,7 +2524,9 @@ def _link_label(frame: MonitorFrame) -> str:
         return ep
     if frame.link_cap_gbps is not None and frame.link_cap_gbps > 0:
         cap = float(frame.link_cap_gbps)
-        return f"{cap:g}GbE" if cap <= 25.0 else f"{cap:g}G"
+        if cap <= 25.0 or cap in (50.0, 100.0, 200.0, 400.0):
+            return f"{cap:g}GbE"
+        return f"{cap:g}G"
     return "link"
 
 

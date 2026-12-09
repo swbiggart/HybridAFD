@@ -529,7 +529,7 @@ def audit_canvas(
     expected_w: int = HORIZON_WIDTH,
     expected_h: int = HORIZON_HEIGHT,
 ) -> dict[str, Any]:
-    """Programmatic cell-grid audit matching Fable's `96×22` reference invariant check."""
+    """Programmatic cell-grid audit verifying the `96×22` reference layout invariants."""
     issues: list[str] = []
     if len(cv.rows) != expected_h or any(len(r) != expected_w for r in cv.rows):
         issues.append(f"grid is {cv.width}x{len(cv.rows)}, expected {expected_w}x{expected_h}")

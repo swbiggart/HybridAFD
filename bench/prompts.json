@@ -53,20 +53,20 @@
     }
   ],
   "concurrency_prompts": [
-    "Write a Rust function that reverses the words of a sentence, with a unit test.",
-    "What is 17 times 23? Show the steps.",
-    "Give me three tips for sleeping better.",
-    "Solve for x: 3x + 7 = 31, then check the answer by substitution, and explain each step to a student who is new to algebra.",
-    "Describe a quiet morning in a small fishing village.",
-    "Explain what a SQL LEFT JOIN returns compared with an INNER JOIN, with a tiny example table.",
-    "A rectangle is 12 cm by 7 cm. Find its area, its perimeter and the length of its diagonal.",
-    "Write a bash one-liner that counts the lines of every .py file under the current directory and prints the total."
+    "Write a complete Rust module implementing a generic thread-safe bounded ring buffer with push, pop, len, capacity, and thorough unit tests covering wrap-around and full/empty conditions.",
+    "Implement a Python asyncio task scheduler with priority queues, per-task timeouts, exponential backoff retries, graceful cancellation, and unit tests in clean documented code.",
+    "Write a complete C11 fixed-capacity LRU cache using an intrusive doubly linked list and open-addressed hash table, with get, put, evict, and assertion-based unit tests.",
+    "Solve the system of linear equations 3x + 2y - z = 11, 2x - y + 4z = 15, and x + 3y + 2z = 14 using Gaussian elimination step by step, verify every variable by substitution, and show the LU factorization.",
+    "Implement a TypeScript token-bucket rate limiter supporting per-key burst capacity, refill rates, deterministic clock injection, and Vitest unit tests covering steady-state and burst behavior.",
+    "Write a SQL schema and query suite demonstrating INNER JOIN, LEFT JOIN, RIGHT JOIN, FULL OUTER JOIN, and LATERAL JOIN with sample INSERT rows and expected output tables.",
+    "Implement a Go worker pool with bounded job queues, context cancellation, structured error collection, and table-driven unit tests covering backpressure and clean shutdown.",
+    "Write a C++17 lock-free single-producer single-consumer (SPSC) queue using std::atomic acquire/release memory ordering, cache-line padding, and a multi-threaded stress test."
   ],
   "prefill": {
     "line_template": "Entry {idx:05d}: module=afd_wire_router layer={layer:02d} experts_active=8 transport=tcp_bf16 checksum=0x{chk:08x} status=ok",
-    "approx_tokens_per_line": 28,
+    "approx_tokens_per_line": 38,
     "cold_question": "Which entry number immediately follows Entry 00042? Reply with just the entry number and module name.",
-    "warm_question": "Which entry number immediately follows Entry 00108? Reply with just the entry number and module name.",
+    "warm_question": "Which entry number immediately follows Entry 00042? Reply with just the entry number and module name.",
     "max_tokens": 64
   },
   "copy_rewrite_verification": {

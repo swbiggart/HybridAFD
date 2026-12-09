@@ -76,6 +76,7 @@ def stream_openai(
     *,
     api_key: str = "",
     timeout: float = 600.0,
+    include_timestamps: bool = False,
 ) -> dict[str, Any]:
     """Stream an OpenAI `/v1/chat/completions` or `/v1/completions` SSE request."""
     parsed = urllib.parse.urlparse(url)
@@ -104,7 +105,9 @@ def stream_openai(
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     usage: dict[str, Any] = {}
+    t_first_token: float | None = None
     ttft_s: float | None = None
+    chunk_times: list[float] = []
     content_chunks = 0
 
     try:
@@ -134,13 +137,21 @@ def stream_openai(
                 txt = ch.get("text")
             rc = delta.get("reasoning_content") or delta.get("reasoning")
             if rc:
-                if ttft_s is None:
-                    ttft_s = time.perf_counter() - t0
+                now = time.perf_counter()
+                if t_first_token is None:
+                    t_first_token = now
+                    ttft_s = t_first_token - t0
+                if include_timestamps:
+                    chunk_times.append(now)
                 content_chunks += 1
                 reasoning_parts.append(rc)
             if txt:
-                if ttft_s is None:
-                    ttft_s = time.perf_counter() - t0
+                now = time.perf_counter()
+                if t_first_token is None:
+                    t_first_token = now
+                    ttft_s = t_first_token - t0
+                if include_timestamps:
+                    chunk_times.append(now)
                 content_chunks += 1
                 text_parts.append(txt)
     except (http.client.HTTPException, TimeoutError, OSError) as exc:
@@ -148,7 +159,8 @@ def stream_openai(
     finally:
         conn.close()
 
-    wall_s = time.perf_counter() - t0
+    t_end = time.perf_counter()
+    wall_s = t_end - t0
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or content_chunks)
     cached_tokens = int(
@@ -157,7 +169,7 @@ def stream_openai(
         or 0
     )
 
-    if ttft_s is None or content_chunks == 0:
+    if ttft_s is None or t_first_token is None or content_chunks == 0:
         return {
             "ok": False,
             "status": status,
@@ -174,7 +186,7 @@ def stream_openai(
             "text_preview": "",
         }
 
-    decode_s = max(1e-6, wall_s - ttft_s)
+    decode_s = max(1e-6, t_end - t_first_token)
 
     # Throughput follows standard (N - 1) / decode_s when N > 1 (token 1 completes at TTFT)
     eff_dec_toks = max(1, completion_tokens - 1) if completion_tokens > 1 else completion_tokens
@@ -184,7 +196,7 @@ def stream_openai(
     full_text = "".join(reasoning_parts) + "".join(text_parts)
     sha16 = hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:16]
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "status": 200,
         "prompt_tokens": prompt_tokens,
@@ -198,6 +210,11 @@ def stream_openai(
         "sha256": sha16,
         "text_preview": full_text[:80],
     }
+    if include_timestamps:
+        out["t_first_token"] = t_first_token
+        out["t_end"] = t_end
+        out["chunk_times"] = chunk_times
+    return out
 
 
 def run_single_prompt(
@@ -249,7 +266,7 @@ def run_concurrency_level(
     prompts: list[str],
     level: int,
     *,
-    max_tokens: int = 128,
+    max_tokens: int = 256,
     api_key: str = "",
     disable_thinking: bool = False,
 ) -> dict[str, Any]:
@@ -272,7 +289,12 @@ def run_concurrency_level(
         barrier.wait()
         if idx == 0:
             t_start[0] = time.perf_counter()
-        return stream_openai(f"{base_url}/v1/chat/completions", body, api_key=api_key)
+        return stream_openai(
+            f"{base_url}/v1/chat/completions",
+            body,
+            api_key=api_key,
+            include_timestamps=True,
+        )
 
     with ThreadPoolExecutor(max_workers=level) as pool:
         futs = [pool.submit(worker, i) for i in range(level)]
@@ -280,16 +302,91 @@ def run_concurrency_level(
     wall_s = max(1e-6, time.perf_counter() - t_start[0])
 
     ok_outs = [o for o in outs if o.get("ok")]
-    total_out = sum(int(o.get("completion_tokens", 0)) for o in ok_outs)
+    comp_counts = [int(o.get("completion_tokens", 0)) for o in ok_outs]
+    total_out = sum(comp_counts)
+    agg_wall_tok_s = round(total_out / wall_s, 2) if total_out > 0 else 0.0
+
+    # Apples-to-apples pure decode-window aggregate throughput (excludes TCP connect & TTFT/prefill,
+    # matching C=1's (N - 1) / (t_end - t_first_token) definition).
+    dec_outs = [
+        o for o in ok_outs
+        if o.get("t_first_token") is not None
+        and o.get("t_end") is not None
+        and int(o.get("completion_tokens", 0)) > 0
+    ]
+    if dec_outs:
+        total_dec_toks = sum(
+            max(1, int(o["completion_tokens"]) - 1) if int(o["completion_tokens"]) > 1 else int(o["completion_tokens"])
+            for o in dec_outs
+        )
+        t_dec_start = min(float(o["t_first_token"]) for o in dec_outs)
+        t_dec_end = max(float(o["t_end"]) for o in dec_outs)
+        decode_span_s = max(1e-6, t_dec_end - t_dec_start)
+        agg_span_tok_s = round(total_dec_toks / decode_span_s, 2) if total_dec_toks > 0 else 0.0
+
+        # Steady-state peak-active decode window (sweep-line over [t_first_i, t_end_i]):
+        # counts ONLY tokens emitted during intervals where active_streams(t) == peak_active,
+        # eliminating TTFT/prefill skew, wave-transition gaps (C > parallel_slots), and
+        # speculative-decoding straggler tails when fast code prompts finish before prose.
+        # Falls back to the full decode span when steady-state time is <25% of decode_span_s.
+        all_have_chunks = all(len(o.get("chunk_times") or []) >= 2 for o in dec_outs)
+        events: list[tuple[float, int]] = []
+        for o in dec_outs:
+            events.append((float(o["t_first_token"]), 1))
+            events.append((float(o["t_end"]), -1))
+        events.sort(key=lambda e: (e[0], e[1]))
+        cur_active = 0
+        peak_active = 0
+        raw_intervals: list[tuple[float, float, int]] = []
+        for idx_ev in range(len(events) - 1):
+            cur_active += events[idx_ev][1]
+            if cur_active > peak_active:
+                peak_active = cur_active
+            t_a, t_b = events[idx_ev][0], events[idx_ev + 1][0]
+            if t_b > t_a and cur_active > 0:
+                raw_intervals.append((t_a, t_b, cur_active))
+
+        steady_intervals = [(a, b) for a, b, cnt in raw_intervals if cnt == peak_active]
+        steady_s = sum(b - a for a, b in steady_intervals)
+        steady_decode_tok_s: float | None = None
+        if level > 1 and peak_active >= 2 and all_have_chunks and steady_s >= max(0.25 * decode_span_s, 0.02):
+            ov_toks = 0.0
+            for o in dec_outs:
+                cts = o["chunk_times"]
+                eff_n = max(1, int(o["completion_tokens"]) - 1) if int(o["completion_tokens"]) > 1 else int(o["completion_tokens"])
+                w = float(eff_n) / float(max(1, len(cts) - 1))
+                in_win = sum(1 for ts in cts[1:] if any(a < ts <= b for a, b in steady_intervals))
+                ov_toks += in_win * w
+            if ov_toks > 0.0:
+                steady_decode_tok_s = round(ov_toks / steady_s, 2)
+        decode_window_s = decode_span_s
+    else:
+        total_dec_toks = 0
+        peak_active = 0
+        decode_window_s = wall_s
+        agg_span_tok_s = agg_wall_tok_s
+        steady_decode_tok_s = None
+
     per_user = [float(o.get("decode_tok_s", 0.0)) for o in ok_outs if o.get("decode_tok_s")]
-    return {
+    out_row: dict[str, Any] = {
         "concurrency": level,
         "succeeded": len(ok_outs),
+        "peak_active_streams": peak_active,
+        "agg_method": "wall",
         "total_out_tokens": total_out,
+        "total_decode_tokens": total_dec_toks,
+        "min_completion_tokens": min(comp_counts) if comp_counts else 0,
+        "max_completion_tokens": max(comp_counts) if comp_counts else 0,
+        "decode_window_s": round(decode_window_s, 4),
         "wall_s": round(wall_s, 4),
-        "agg_tok_s": round(total_out / wall_s, 2) if total_out > 0 else 0.0,
+        "agg_tok_s": agg_wall_tok_s,
+        "agg_wall_tok_s": agg_wall_tok_s,
+        "agg_decode_span_tok_s": agg_span_tok_s,
         "per_user_tok_s": round(statistics.mean(per_user), 2) if per_user else 0.0,
     }
+    if steady_decode_tok_s is not None:
+        out_row["steady_decode_tok_s"] = steady_decode_tok_s
+    return out_row
 
 
 def build_prefill_document(
@@ -681,6 +778,9 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
         for x in conc_raw.split(",")
         if x.strip() and x.strip().lower() != "none"
     ]
+    conc_max_tokens = getattr(args, "concurrency_max_tokens", None)
+    if conc_max_tokens is None:
+        conc_max_tokens = args.max_tokens if args.quick else max(256, int(args.max_tokens))
     conc_results: list[dict[str, Any]] = []
     for lvl in conc_levels:
         conc_results.append(
@@ -689,7 +789,7 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                 model_id,
                 prompts_doc["concurrency_prompts"],
                 lvl,
-                max_tokens=args.max_tokens,
+                max_tokens=int(conc_max_tokens),
                 api_key=api_key,
                 disable_thinking=args.no_thinking,
             )
@@ -804,9 +904,10 @@ def format_human(res: dict[str, Any]) -> str:
         f"(code={res['c1'].get('code_tok_s')}, math={res['c1'].get('math_tok_s')}, prose={res['c1'].get('prose_tok_s')})",
     ]
     for c in res.get("concurrency", []):
+        wall_note = f", wall={c['agg_wall_tok_s']:.2f}" if c.get("agg_wall_tok_s") is not None else ""
         lines.append(
             f"  C={c['concurrency']:<2d} Concurrent    : {c['agg_tok_s']:.2f} agg tok/s "
-            f"({c['per_user_tok_s']:.2f} tok/s per user, {c['succeeded']}/{c['concurrency']} ok)"
+            f"({c['per_user_tok_s']:.2f} tok/s per user{wall_note}, {c['succeeded']}/{c['concurrency']} ok)"
         )
     for pf in res.get("prefill", []):
         cold_cached = int(pf.get("cold_cached_tokens") or 0)
@@ -871,7 +972,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--quant", default="", help="Optional quant family slug for split kernel fingerprint provenance.")
     ap.add_argument("--chip", action="append", default=None, help="Optional hardware chip slug(s) for split kernel fingerprint provenance.")
     ap.add_argument("--prompts", default=str(DEFAULT_PROMPTS_PATH), help="Path to prompts.json.")
-    ap.add_argument("--max-tokens", type=int, default=128, help="Decode tokens per C=1 and concurrency prompt.")
+    ap.add_argument("--max-tokens", type=int, default=128, help="Decode tokens per C=1 prompt (and concurrency fallback in --quick mode).")
+    ap.add_argument(
+        "--concurrency-max-tokens",
+        type=int,
+        default=None,
+        help="Decode tokens per concurrent request (defaults to max(256, --max-tokens), or --max-tokens in --quick mode).",
+    )
     ap.add_argument("--concurrency", default="2,4,8", help="Comma-separated concurrency levels (or 'none').")
     ap.add_argument("--context", default="8k,32k", help="Comma-separated prefill context lengths (e.g. '8k,32k', '4k', or 'none').")
     ap.add_argument("--quick", action="store_true", help="Fast smoke subset (3 C=1 prompts, C=2/4, 4K cold/warm).")

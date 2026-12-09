@@ -2175,6 +2175,42 @@ def _recv_afd_frame(sock: socket.socket, *, expected_magic: int = AFD_MAGIC) -> 
     return op, seq_id, payload
 
 
+_MACOS_LINK_SPEED_PATTERNS: tuple[tuple[re.Pattern[str], float], ...] = (
+    (re.compile(r"(?<![0-9])100gbase", re.IGNORECASE), 100.0),
+    (re.compile(r"(?<![0-9])50gbase", re.IGNORECASE), 50.0),
+    (re.compile(r"(?<![0-9])40gbase", re.IGNORECASE), 40.0),
+    (re.compile(r"(?<![0-9])25gbase", re.IGNORECASE), 25.0),
+    (re.compile(r"(?<![0-9])10gbase", re.IGNORECASE), 10.0),
+    (re.compile(r"(?<![0-9])(?:5000base|5gbase)", re.IGNORECASE), 5.0),
+    (re.compile(r"(?<![0-9])2500base", re.IGNORECASE), 2.5),
+    (re.compile(r"(?<![0-9])1000base", re.IGNORECASE), 1.0),
+)
+
+
+def parse_macos_link_gbps(ifconfig_out: str) -> float:
+    """Case-insensitively parse macOS `ifconfig` media speed (`100GBase` -> `100.0` down to `1000base` -> `1.0`)."""
+    text = ifconfig_out or ""
+    for rx, gbps in _MACOS_LINK_SPEED_PATTERNS:
+        if rx.search(text):
+            return gbps
+    return 0.0
+
+
+def detect_macos_mlx5_ifaces(ioreg_out: str) -> set[str]:
+    """Extract BSD interface names (e.g. `en12`) backed by macOS `AppleEthernetMLX5` DriverKit."""
+    found: set[str] = set()
+    if not ioreg_out:
+        return found
+    in_mlx5 = False
+    for line in ioreg_out.splitlines():
+        if "AppleEthernetMLX5" in line or "mlx5" in line.lower():
+            in_mlx5 = True
+        m_bsd = re.search(r'"BSD Name"\s*=\s*"([^"]+)"', line)
+        if m_bsd and in_mlx5:
+            found.add(m_bsd.group(1).strip())
+    return found
+
+
 def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
     """Read-only Linux/macOS egress NIC detection (`iface`, `media`, `mtu`, `is_wifi`, `link_gbps`)."""
     sys_name = platform.system().lower()
@@ -2183,6 +2219,8 @@ def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
     is_wifi = False
     media = "wired"
     link_gbps = 0.0
+    driver: Optional[str] = None
+    is_tb5_pcie = False
     if sys_name == "linux":
         try:
             proc = subprocess.run(
@@ -2222,18 +2260,42 @@ def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
             if m:
                 iface = m.group(1)
                 p2 = subprocess.run(["ifconfig", iface], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3.0, check=False)
-                m_mtu = re.search(r"mtu\s+(\d+)", p2.stdout or "")
+                if_out = p2.stdout or ""
+                m_mtu = re.search(r"mtu\s+(\d+)", if_out)
                 if m_mtu:
                     mtu = int(m_mtu.group(1))
-                if "10Gbase" in (p2.stdout or ""):
-                    link_gbps = 10.0
-                elif "2500base" in (p2.stdout or ""):
-                    link_gbps = 2.5
-                elif "1000base" in (p2.stdout or ""):
-                    link_gbps = 1.0
+                link_gbps = parse_macos_link_gbps(if_out)
+                try:
+                    p3 = subprocess.run(
+                        ["ioreg", "-r", "-c", "AppleEthernetMLX5", "-d", "4"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    if iface in detect_macos_mlx5_ifaces(p3.stdout or ""):
+                        driver = "AppleEthernetMLX5"
+                        is_tb5_pcie = True
+                except Exception:
+                    pass
+                if not is_tb5_pcie and link_gbps >= 25.0 and mtu == 2034:
+                    driver = "AppleEthernetMLX5"
+                    is_tb5_pcie = True
         except Exception:
             pass
-    return {"iface": iface, "media": media, "mtu": mtu, "is_wifi": is_wifi, "link_gbps": link_gbps}
+    out: dict[str, Any] = {
+        "iface": iface,
+        "media": media,
+        "mtu": mtu,
+        "is_wifi": is_wifi,
+        "link_gbps": link_gbps,
+    }
+    if driver is not None:
+        out["driver"] = driver
+    if is_tb5_pcie:
+        out["is_tb5_pcie"] = True
+    return out
 
 
 class AfdFabricTransport:
@@ -2600,10 +2662,17 @@ def build_offline_cluster_and_fabric(
                 fix=f"Pass one of: {', '.join(sorted(classes))}.",
             )
         lcls = link_class
+    elif link_gbps >= 90.0:
+        is_apple_worker = (mac_count > 0) and (
+            m_sku_id.startswith("apple_") or (not m_sku_id and mac_ram_gib > 0.0)
+        )
+        lcls = "tb5_pcie_100gbe" if (is_apple_worker and "tb5_pcie_100gbe" in classes) else "100gbe"
     elif link_gbps >= 60.0:
         lcls = "80g_tb5"
     elif link_gbps >= 30.0:
         lcls = "40g_usb4"
+    elif link_gbps >= 20.0:
+        lcls = "25gbe"
     elif link_gbps >= 8.0:
         lcls = "10gbe"
     elif link_gbps >= 2.0:
