@@ -110,6 +110,46 @@ class ProvenPreset:
     link_topology: str = "single_10gbe"
     engram_offload: str = "auto"
     ep_transport: str = "rdma"
+    gpu_sku: str | None = None
+    mac_sku: str | None = None
+    link_class: str | None = None
+
+
+def _preset_default_skus(preset: ProvenPreset) -> tuple[str | None, str | None, str | None]:
+    """Resolve committed FabricTune hardware receipt SKUs and link class for a ProvenPreset."""
+    gpu_sku = preset.gpu_sku
+    if not gpu_sku:
+        gpu_sku = "nvidia_dgx_spark_gb10" if preset.gpu_arch == "sm_121" else "nvidia_rtx_pro_6000_maxq"
+
+    mac_sku = preset.mac_sku
+    if not mac_sku:
+        desc_l = f"{preset.description} {preset.measured_label} {preset.receipt}".lower()
+        if "m4 pro" in desc_l or "m4pro" in desc_l:
+            mac_sku = "apple_m4_pro_20c"
+        elif "m5 max" in desc_l or "m5max" in desc_l:
+            mac_sku = "apple_m5_max_40c"
+        elif "m5 ultra" in desc_l or "m5ultra" in desc_l or preset.mac_ram_gib >= 192.0:
+            mac_sku = "apple_m5_ultra_80c"
+        elif preset.mac_ram_gib >= 60.0:
+            mac_sku = "apple_m5_max_40c"
+        else:
+            mac_sku = "apple_m4_pro_20c"
+
+    link_class = preset.link_class
+    if not link_class:
+        desc_l = f"{preset.description} {preset.measured_label} {preset.receipt}".lower()
+        if "100gbe" in desc_l or "25g+ tb5" in desc_l or "tb5_pcie_100gbe" in desc_l:
+            link_class = "tb5_pcie_100gbe"
+        elif "2.5 gbe" in desc_l or "2.5gbe" in desc_l:
+            link_class = "2.5gbe"
+        elif "10 gbe" in desc_l or "10gbe" in desc_l:
+            link_class = "10gbe"
+        elif preset.gpu_arch == "sm_121" or mac_sku in ("apple_m5_max_40c", "apple_m4_pro_20c"):
+            link_class = "2.5gbe"
+        else:
+            link_class = "10gbe"
+
+    return gpu_sku, mac_sku, link_class
 
 
 PROVEN_PRESETS: dict[str, ProvenPreset] = {
@@ -919,6 +959,57 @@ def _extract_active_c1_from_prediction(pred: dict[str, Any] | None) -> tuple[flo
     return float(base.get("tok_s") or 0.0), float(base.get("band_pct") or 12.0)
 
 
+_MAC_SKU_TO_TUNING_CHIP: dict[str, str] = {
+    "apple_m5_ultra_80c": "apple_m5_ultra",
+    "apple_m5_max_40c": "apple_m5_max",
+    "apple_m4_pro_20c": "apple_m4_pro",
+}
+
+
+def _load_bundled_sku_tuning_digest(
+    mac_sku: str | None,
+    quant_family: str,
+    shape_slug: str,
+) -> dict[str, Any] | None:
+    """Load committed `tuning/<chip>_<quant>.json` digest for a known Apple Silicon SKU (zero live probes)."""
+    if not mac_sku or not quant_family or not shape_slug:
+        return None
+    chip = _MAC_SKU_TO_TUNING_CHIP.get(str(mac_sku).strip().lower())
+    if not chip:
+        return None
+    q_norm = str(quant_family).strip().lower()
+    tpath = REPO_ROOT / "tuning" / f"{chip}_{q_norm}.json"
+    if not tpath.is_file():
+        return None
+    try:
+        tdoc = json.loads(tpath.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    entries = [
+        {
+            "shape": str(e["shape"]),
+            "op": str(e["op"]),
+            "batch": int(e["batch"]),
+            "n_uniq": int(e["n_uniq"]),
+            "pairs": int(e["pairs"]),
+            "tuned_us": float(e["tuned_us"]),
+            "tuned_gbps": float(e["tuned_gbps"]),
+        }
+        for e in (tdoc.get("entries") or [])
+        if str(e.get("shape")) == shape_slug and e.get("n_uniq") and e.get("pairs") and e.get("tuned_us")
+    ]
+    if not entries:
+        return None
+    return {
+        "tuned": True,
+        "source_table": f"tuning/{chip}_{q_norm}.json",
+        "quant": q_norm,
+        "shape": shape_slug,
+        "dram_floor_GB_s": None,
+        "entries": entries,
+    }
+
+
 def _attach_prediction(
     split_res: dict[str, Any],
     model: dict[str, Any],
@@ -927,6 +1018,7 @@ def _attach_prediction(
     gpu_sku: str | None = None,
     mac_sku: str | None = None,
     link_class: str | None = None,
+    ep_transport: str = "rdma",
     lock_doc: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach `quality_tier` and `predicted_benchmark` (`hybridafd.predicted_benchmark.v1`) to a split result."""
@@ -966,14 +1058,26 @@ def _attach_prediction(
         for n in lock_doc.get("nodes") or []:
             if isinstance(n, dict) and isinstance(n.get("tuning_digest"), dict):
                 tuning_digests[str(n.get("id") or "mac0")] = n["tuning_digest"]
+    elif mac_sku:
+        bundled_td = _load_bundled_sku_tuning_digest(
+            mac_sku,
+            str(model.get("quant_family") or ""),
+            str(graph.get("shape_slug") or ""),
+        )
+        if bundled_td is not None:
+            for i in range(mac_count):
+                tuning_digests[f"mac{i}"] = bundled_td
 
     drafter_info = graph.get("drafter") or {}
+    eff_link_topo = str(hw.get("link_topology") or "single_10gbe")
+    if mac_count == 2 and eff_link_topo == "single_10gbe":
+        eff_link_topo = "tb5_tcp" if ep_transport == "tcp" else "tb5_rdma"
     cand = {
         "K": int(sp["local_layers"]),
         "K1_asym": int(sp["rank1_local_layers"]) if sp.get("rank1_local_layers") is not None else int(sp["local_layers"]),
         "tp": gpus,
         "ep": mac_count,
-        "link_topology": str(hw.get("link_topology") or "single_10gbe"),
+        "link_topology": eff_link_topo,
         "offload_mode": str(sp.get("engram_offload") or "auto"),
         "slots": int(sp.get("slots") or 4),
         "max_context": int(sp.get("context_tokens") or 32768),
@@ -1039,6 +1143,24 @@ def _plan_model_with_solver(
         base["upstream_repo"] = str(model.get("upstream_repo") or model["slug"])
         return base
 
+    # Resolve SKU / link-class defaults from explicit or matched receipt-backed preset
+    matched_preset = preset
+    if matched_preset is None and (base.get("performance") or {}).get("source") == "measured":
+        m_rec = str((base.get("performance") or {}).get("receipt") or "")
+        for p_cand in active_presets.values():
+            if p_cand.receipt == m_rec:
+                matched_preset = p_cand
+                break
+    eff_gpu_sku = gpu_sku
+    eff_mac_sku = mac_sku
+    eff_link_class = link_class
+    eff_ep_transport = matched_preset.ep_transport if matched_preset is not None else "rdma"
+    if matched_preset is not None:
+        p_gpu_sku, p_mac_sku, p_link_class = _preset_default_skus(matched_preset)
+        eff_gpu_sku = eff_gpu_sku or p_gpu_sku
+        eff_mac_sku = eff_mac_sku or p_mac_sku
+        eff_link_class = eff_link_class or p_link_class
+
     # When neither preset nor explicit K is pinned, optimize K via `fabrictune.solver.solve_placement`
     if preset is None and requested_k is None and requested_rank1_k is None:
         sp = base["split"]
@@ -1050,10 +1172,10 @@ def _plan_model_with_solver(
             gpu_count=gpus,
             mac_count=mac_count,
             host_ram_gib=host_ram_gib,
-            gpu_sku=gpu_sku,
-            mac_sku=mac_sku,
+            gpu_sku=eff_gpu_sku,
+            mac_sku=eff_mac_sku,
             gpu_arch=gpu_arch,
-            link_class=link_class,
+            link_class=eff_link_class,
             link_gbps=2.5 if gpu_arch == "sm_121" else 10.0,
             lock_doc=lock_doc,
             model_shape_slug=str(graph.get("shape_slug") or ""),
@@ -1064,6 +1186,15 @@ def _plan_model_with_solver(
             for n in lock_doc.get("nodes") or []:
                 if isinstance(n, dict) and isinstance(n.get("tuning_digest"), dict):
                     tuning_digests[str(n.get("id") or "mac0")] = n["tuning_digest"]
+        elif eff_mac_sku:
+            bundled_td = _load_bundled_sku_tuning_digest(
+                eff_mac_sku,
+                str(model.get("quant_family") or ""),
+                str(graph.get("shape_slug") or ""),
+            )
+            if bundled_td is not None:
+                for i in range(mac_count):
+                    tuning_digests[f"mac{i}"] = bundled_td
 
         solver_goal = goal if goal in PHYSICS_GOALS else "balanced"
         constraints = {
@@ -1101,6 +1232,7 @@ def _plan_model_with_solver(
                 "goal": solver_goal,
                 "constraints": constraints,
                 "tuning_digests": tuning_digests or None,
+                "calibration_tier": _cal_tier,
             }
             if incumbent_cand is not None:
                 solve_kwargs["incumbent_candidate"] = incumbent_cand
@@ -1180,9 +1312,10 @@ def _plan_model_with_solver(
         base,
         model,
         host_ram_gib=host_ram_gib,
-        gpu_sku=gpu_sku,
-        mac_sku=mac_sku,
-        link_class=link_class,
+        gpu_sku=eff_gpu_sku,
+        mac_sku=eff_mac_sku,
+        link_class=eff_link_class,
+        ep_transport=eff_ep_transport,
         lock_doc=lock_doc,
     )
 
