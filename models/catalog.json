@@ -433,7 +433,11 @@
         "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
         "benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
         "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json",
-        "benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json"
+        "benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2x6000_1mac256_tb5nic.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2x6000_1mac256_10gbe.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2x6000_1mac256_2p5gbe.json",
+        "benchmarks/receipts/workstation_deepseek_v41_flash_2x6000_1mac256_1gbe.json"
       ]
     },
     {

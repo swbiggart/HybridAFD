@@ -323,7 +323,19 @@ class TestPredictorCalibrationGate(unittest.TestCase):
         return tier_errs, pooled_hits, fam_lock_errs, fam_pooled_hits
 
     def test_02_unified_calibration_mape_and_pooled_3tier_coverage_gate(self) -> None:
-        tier_errs, pooled_hits, fam_lock_errs, fam_pooled_hits = self._evaluate_entries(self.manifest["entries"])
+        # Separate single-rig link-scaling study variants (tagged `link-scaling-study`) from the
+        # pooled 3-tier coverage denominator so 4 points on one K=22 split do not 4x-overweight it,
+        # while still enforcing dedicated lock_digest MAPE & feasibility gates on all study entries.
+        primary_entries: list[dict[str, Any]] = []
+        study_entries: list[dict[str, Any]] = []
+        for entry in self.manifest["entries"]:
+            rec = json.loads((REPO_ROOT / entry["receipt_path"]).read_text(encoding="utf-8"))
+            if "link-scaling-study" in (rec.get("tags") or []):
+                study_entries.append(entry)
+            else:
+                primary_entries.append(entry)
+
+        tier_errs, pooled_hits, fam_lock_errs, fam_pooled_hits = self._evaluate_entries(primary_entries)
 
         # Assert PLAN §3.3 numeric MAPE & median memory gates (including per-rank multi-GPU VRAM!)
         self.assertLessEqual(statistics.mean(tier_errs["lock_digest"]["base_c1"]), 10.0)
@@ -347,6 +359,13 @@ class TestPredictorCalibrationGate(unittest.TestCase):
                 cov_floor,
                 f"Pooled 3-tier coverage for {metric} fell below {cov_floor:.0f}%: {hit}/{tot} ({cov:.1f}%)",
             )
+
+        if study_entries:
+            s_errs, _, _, _ = self._evaluate_entries(study_entries)
+            self.assertLessEqual(statistics.mean(s_errs["lock_digest"]["base_c1"]), 10.0)
+            self.assertLessEqual(statistics.mean(s_errs["lock_digest"]["batch"]), 20.0)
+            self.assertLessEqual(statistics.mean(s_errs["lock_digest"]["prefill"]), 20.0)
+            self.assertLessEqual(statistics.median(s_errs["lock_digest"]["mem"]), 3.0)
 
     def test_02b_all_certified_anchors_feasible_and_nemotron_asym_tp2_per_rank_accuracy(self) -> None:
         """P1-B & P2-1: Every committed certified receipt passes is_feasible() and asym-TP2 per-rank GPU peaks match <= 3%."""
