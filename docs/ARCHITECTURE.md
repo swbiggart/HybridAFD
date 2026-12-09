@@ -1,4 +1,4 @@
-# HybridAFD Architecture (`v0.2.0`)
+# HybridAFD Architecture (`v0.2.1`)
 
 ## 1. Attention-FFN Disaggregation (AFD)
 
@@ -33,7 +33,7 @@ Split the `384` routed experts evenly across two Apple Silicon Macs (`192` exper
 
 ## 2. Single-Source-of-Truth Build Layout
 
-HybridAFD `v0.2.0` imports upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (`v1.3.8`, commit `fb00ac31e`, verified via `third_party/TENSORFOLD_PIN`) as a thin Zig module (`build.zig` + single `270`-line module-export patch) and keeps all HybridAFD code owned in-tree:
+HybridAFD `v0.2.1` imports upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (`v1.3.8`, commit `fb00ac31e`, verified via `third_party/TENSORFOLD_PIN`) as a thin Zig module (`build.zig` + single `270`-line module-export patch) and keeps all HybridAFD code owned in-tree:
 
 | Path | Ownership |
 |---|---|
