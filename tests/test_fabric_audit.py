@@ -601,6 +601,15 @@ class TestFabricAuditAndHighSpeedNetworking(unittest.TestCase):
             self.assertEqual(mon._link_label(f), exp_lbl, st)
             self.assertNotIn("10GbE", mon._link_label(f), st)
 
+        # Replay of a Mac tb5_pcie_100gbe receipt must render "25G+ TB5 NIC" (never "100GbE") in monitor SVG
+        hero_receipt = REPO_ROOT / "benchmarks" / "receipts" / "workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json"
+        if hero_receipt.is_file():
+            f_tb5 = mon.frame_from_receipt(hero_receipt)
+            self.assertEqual(mon._link_label(f_tb5), "25G+ TB5 NIC")
+            svg_tb5 = mon.render_monitor_svg(f_tb5)
+            self.assertIn("25G+ TB5 NIC", svg_tb5)
+            self.assertNotIn("100GbE", svg_tb5)
+
         # card_svg._classify_link never mislabels tb5_pcie_100gbe as TB5 RDMA or single_100gbe as 10GbE
         if _classify_link is not None:
             c_tb5_100 = _classify_link(

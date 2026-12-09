@@ -484,6 +484,7 @@ class MonitorFrame:
     dspark_target_k: int | None = None
     dspark_calls: int | None = None
     link_cap_gbps: float | None = None
+    host_link_label: str = ""
     ep_transport_label: str = ""
     poll_hz: float = 2.0
     activity_badge: str = ""
@@ -2255,6 +2256,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
 
     # Link capacity and honest EP transport label from topology.links (never fabricate TB5/RDMA or 10GbE!)
     link_cap_gbps: float | None = None
+    host_link_label = ""
     ep_transport_label = ""
     tcp_links = 0
     tcp_link_gbps: list[float] = []
@@ -2267,6 +2269,12 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
             ep_transport_label = "TB5 RDMA"
         elif "tb5_tcp" in tr:
             ep_transport_label = "TB5 TCP"
+        elif "tb5_pcie" in tr:
+            tcp_links += 1
+            eff_g = _num(lnk, "effective_gbps", 0.0) or (lg if lg > 0 else 25.0)
+            tcp_link_gbps.append(eff_g)
+            link_cap_gbps = eff_g
+            host_link_label = "25G+ TB5 NIC"
         elif "100gbe" in tr:
             tcp_links += 1
             eff_g = lg if lg > 0 else 100.0
@@ -2346,6 +2354,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
         dspark_target_k=dspark_target_k,
         dspark_calls=dspark_calls_val,
         link_cap_gbps=link_cap_gbps,
+        host_link_label=host_link_label,
         ep_transport_label=ep_transport_label,
         poll_hz=2.0,
         activity_badge="DECODE",
@@ -2519,6 +2528,8 @@ def _link_label(frame: MonitorFrame) -> str:
     """Host link label from measured capacity (never fabricates 10GbE when capacity is unknown or offline)."""
     if frame.state == "OFFLINE":
         return ""
+    if (frame.host_link_label or "").strip():
+        return frame.host_link_label.strip()
     ep = (frame.ep_transport_label or "").strip()
     if ep.lower().startswith("dual"):
         return ep
