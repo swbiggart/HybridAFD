@@ -60,6 +60,7 @@ _IGNORED_DIRS = {
     ".venv",
     "venv",
     "node_modules",
+    "lab",
 }
 
 

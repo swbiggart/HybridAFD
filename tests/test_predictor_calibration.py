@@ -876,6 +876,178 @@ class TestPredictorCalibrationGate(unittest.TestCase):
                 cov = 100.0 * hit / tot
                 self.assertGreaterEqual(cov, 80.0, f"LOFO out-of-sample band coverage for {metric} too low: {hit}/{tot} ({cov:.1f}%)")
 
+    def test_04_user_facing_preset_sku_resolution_and_displayed_coverage(self) -> None:
+        """User-facing `--preset` path resolves committed silicon SKUs (`sku_only`) and >= 90% displayed-interval coverage."""
+        from cli.plan_cmd import _active_presets
+
+        active_presets = _active_presets(self.catalog)
+        self.assertGreater(len(active_presets), 0, "Expected at least one active receipt-backed preset")
+
+        entries_by_receipt = {str(e["receipt_path"]): e for e in self.manifest["entries"]}
+        disp_hits = 0
+        disp_total = 0
+        all_hits = 0
+        all_total = 0
+        prefill_scored = 0
+        mem_hits = 0
+        mem_total = 0
+        checked_presets = 0
+
+        for pname, pr in active_presets.items():
+            rp = REPO_ROOT / pr.receipt
+            if not rp.is_file():
+                continue
+            checked_presets += 1
+            res = run_plan_cmd(argparse.Namespace(preset=pname), catalog=self.catalog)
+            self.assertTrue(res.get("ok"), f"plan --preset {pname} failed: {res}")
+            sel = res["selected"]
+            pb = sel.get("predicted_benchmark") or {}
+            self.assertEqual(
+                pb.get("calibration_tier"),
+                "sku_only",
+                f"Preset {pname} fell back to {pb.get('calibration_tier')!r} instead of 'sku_only'",
+            )
+
+            rec = json.loads(rp.read_text(encoding="utf-8"))
+            dc1 = pb.get("decode_c1") or {}
+            spec_p = dc1.get("speculative")
+            base_p = dc1.get("base") or {}
+            entry = entries_by_receipt.get(pr.receipt)
+            gt = (entry or {}).get("ground_truth") or {}
+
+            # Check actual displayed-interval coverage: |meas - pred| <= pred * (band_pct / 100)
+            # (uses `pred` in the denominator, matching the interval [pred*(1-p), pred*(1+p)] shown to users)
+            def _in_band(meas_val: float, pred_val: float, band_pct: float) -> bool:
+                return abs(float(meas_val) - float(pred_val)) <= float(pred_val) * (float(band_pct) / 100.0)
+
+            def _record(
+                meas_val: float | None,
+                pred_val: float | None,
+                band_pct: float | None,
+                *,
+                core: bool = True,
+                kind: str = "other",
+            ) -> None:
+                nonlocal disp_hits, disp_total, all_hits, all_total, prefill_scored, mem_hits, mem_total
+                if meas_val is None or pred_val is None or band_pct is None or pred_val <= 0.0:
+                    return
+                ok = _in_band(meas_val, pred_val, band_pct)
+                all_total += 1
+                if ok:
+                    all_hits += 1
+                if core:
+                    disp_total += 1
+                    if ok:
+                        disp_hits += 1
+                if kind == "prefill":
+                    prefill_scored += 1
+                elif kind == "memory":
+                    mem_total += 1
+                    if ok:
+                        mem_hits += 1
+
+            # 1. C=1 headline (drafter-matched: bundled MTP-1 for Qwen4, Adaptive DSpark-7 for DS41, etc.)
+            meas_c1 = _resolve_json_path(rec, gt["spec_c1_path"]) if gt.get("spec_c1_path") else _resolve_json_path(rec, "metrics.c1.pooled_tok_s")
+            if isinstance(spec_p, dict) and spec_p.get("tok_s"):
+                _record(meas_c1, spec_p["tok_s"], spec_p["band_pct"])
+                # Verify drafter mode consistency: bundled MTP-1 headline is closer than opt-in DFlash2
+                opt_c1 = _resolve_json_path(rec, "metrics.opt_in_drafter.c1.pooled_tok_s")
+                if isinstance(opt_c1, (int, float)) and isinstance(meas_c1, (int, float)):
+                    self.assertLess(
+                        abs(float(spec_p["tok_s"]) - float(meas_c1)),
+                        abs(float(spec_p["tok_s"]) - float(opt_c1)),
+                        f"Preset {pname} speculative prediction {spec_p['tok_s']} matched opt-in drafter ({opt_c1}) instead of bundled drafter ({meas_c1})",
+                    )
+            else:
+                _record(meas_c1, base_p.get("tok_s"), base_p.get("band_pct"))
+
+            # 2. Undrafted C=1 base when present
+            base_gt = _resolve_json_path(rec, gt["base_c1_path"]) if gt.get("base_c1_path") else _resolve_json_path(rec, "metrics.c1.undrafted_pooled_tok_s")
+            if isinstance(base_gt, (int, float)) and base_gt > 0:
+                _record(base_gt, base_p.get("tok_s"), base_p.get("band_pct"))
+
+            # 3. Concurrency batch decode: score every displayed batch row with a measurement
+            # (core gate covers manifest C=4/C=8 levels; all_total also includes C=2/C=16)
+            dbatch = pb.get("decode_batch") or {}
+            conc_rows = _resolve_json_path(rec, gt.get("concurrency_path") or "metrics.concurrency") or []
+            conc_by_c = {
+                int(r["concurrency"]): r
+                for r in conc_rows
+                if isinstance(r, dict) and r.get("concurrency") is not None
+            }
+            core_levels = {int(c) for c in (gt.get("concurrency_levels") or (4, 8))}
+            for c_lvl in sorted(conc_by_c.keys()):
+                crow = conc_by_c.get(int(c_lvl))
+                p_b = dbatch.get(str(c_lvl))
+                if crow and isinstance(p_b, dict):
+                    meas_b = crow.get("agg_tok_s") or crow.get("total_tok_s")
+                    if isinstance(meas_b, (int, float)) and meas_b > 0:
+                        _record(meas_b, p_b.get("tok_s"), p_b.get("band_pct"), core=(int(c_lvl) in core_levels))
+
+            # 4. Prefill cold_tok_s at 8K / 32K (map measured prompt length to nearest nominal displayed bucket)
+            pf_rows_pred = [r for r in (pb.get("prefill") or []) if isinstance(r, dict) and r.get("prompt_tokens")]
+            for pf_spec in gt.get("prefill") or []:
+                ptoks = int(pf_spec["prompt_tokens"])
+                meas_pf = _resolve_json_path(rec, pf_spec["path"])
+                if not isinstance(meas_pf, (int, float)) or not pf_rows_pred:
+                    continue
+                nominal_bucket = 8192 if ptoks <= 16384 else 32768
+                prow = next((r for r in pf_rows_pred if int(r["prompt_tokens"]) == nominal_bucket), None)
+                if prow is None:
+                    prow = min(pf_rows_pred, key=lambda r: abs(int(r["prompt_tokens"]) - ptoks))
+                _record(meas_pf, prow.get("cold_tok_s"), prow.get("band_pct"), kind="prefill")
+
+            # 5. Node memory peak_gib (GPU + Mac, handling aggregate 2-GPU receipt nodes)
+            nm = pb.get("node_memory_gib") or {}
+            mem_nodes = _resolve_json_path(rec, "metrics.memory.nodes") or []
+            cuda_nodes = [nd for nd in mem_nodes if isinstance(nd, dict) and str(nd.get("kind") or "").lower() == "cuda"]
+            metal_nodes = [nd for nd in mem_nodes if isinstance(nd, dict) and str(nd.get("kind") or "").lower() == "metal"]
+            pred_gpus = [nm[k] for k in sorted(nm) if k.startswith("gpu") and isinstance(nm.get(k), dict)]
+            pred_macs = [nm[k] for k in sorted(nm) if k.startswith("mac") and isinstance(nm.get(k), dict)]
+
+            if len(cuda_nodes) == 1 and len(pred_gpus) > 1:
+                mv = cuda_nodes[0].get("peak_gib") if cuda_nodes[0].get("peak_gib") is not None else cuda_nodes[0].get("used_gib")
+                p_sum = sum(float(pg.get("device_peak_gib") or 0.0) for pg in pred_gpus)
+                p_band = max(float(pg.get("band_pct") or 0.0) for pg in pred_gpus)
+                if isinstance(mv, (int, float)) and mv > 0:
+                    _record(mv, p_sum, p_band, kind="memory")
+            else:
+                for idx_g, nd in enumerate(cuda_nodes):
+                    if idx_g < len(pred_gpus):
+                        mv = nd.get("peak_gib") if nd.get("peak_gib") is not None else nd.get("used_gib")
+                        if isinstance(mv, (int, float)) and mv > 0:
+                            _record(mv, pred_gpus[idx_g].get("device_peak_gib"), pred_gpus[idx_g].get("band_pct"), kind="memory")
+            for idx_m, nd in enumerate(metal_nodes):
+                if idx_m < len(pred_macs):
+                    mv = nd.get("peak_gib") if nd.get("peak_gib") is not None else nd.get("used_gib")
+                    if isinstance(mv, (int, float)) and mv > 0:
+                        _record(mv, pred_macs[idx_m].get("device_peak_gib"), pred_macs[idx_m].get("band_pct"), kind="memory")
+
+        self.assertGreater(checked_presets, 0)
+        self.assertGreater(disp_total, 0)
+        self.assertGreaterEqual(
+            prefill_scored,
+            2 * checked_presets,
+            f"Expected >= {2 * checked_presets} displayed prefill rows scored across presets, got {prefill_scored}",
+        )
+        self.assertEqual(
+            mem_hits,
+            mem_total,
+            f"Memory displayed-interval coverage must be 100%: {mem_hits}/{mem_total}",
+        )
+        cov_pct = 100.0 * disp_hits / disp_total
+        self.assertGreaterEqual(
+            cov_pct,
+            90.0,
+            f"User-facing preset displayed-interval coverage (C=1, C=4/C=8, 8K/32K prefill, memory; pred ± p%) fell below 90%: {disp_hits}/{disp_total} ({cov_pct:.1f}%)",
+        )
+        all_cov_pct = 100.0 * all_hits / max(1, all_total)
+        self.assertGreaterEqual(
+            all_cov_pct,
+            88.0,
+            f"User-facing preset full displayed-interval coverage (incl. C=2/C=16; pred ± p%) fell below 88%: {all_hits}/{all_total} ({all_cov_pct:.1f}%)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
