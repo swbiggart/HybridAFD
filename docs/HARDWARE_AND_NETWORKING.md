@@ -6,16 +6,19 @@ HybridAFD runs over standard TCP/IP. For full attention/MoE overlap with sub-mil
 
 ### 1.1 Single-Mac Link Requirements
 
-- **Recommended:** Direct 10GbE Ethernet (Cat6a / SFP+ DAC) between the Apple Silicon Mac and the Linux GPU host, or a dedicated 10GbE LAN switch.
-- **Explicit NIC binding (`--bind`):** By default, `./hybridafd worker` binds the IP of the Mac's default-route interface (often Wi-Fi or general LAN). If you use a dedicated point-to-point 10GbE, TB5, or USB4 subnet, pass `--bind <10gbe-ip>` to `./hybridafd worker` so traffic stays on the fast link and the printed `--worker` address matches.
+- **High-speed (`25GbE–100GbE` / TB5 PCIe ConnectX-5):** Supported over standard `AFD_PROTO_VERSION = 1` TCP using `--link-topology single_100gbe` / `single_25gbe` (built-in macOS `AppleEthernetMLX5` DriverKit in Thunderbolt 5 PCIe enclosures like the OWC Mercury Helios 5S ↔ Linux CUDA host direct or via `100G–400G` switches such as the MikroTik CRS812). See [docs/HIGH_SPEED_FABRIC.md](HIGH_SPEED_FABRIC.md) for full macOS/Linux tuning, `MTU 2034` DriverKit guidance, and cable/FEC notes, and run `./hybridafd tune --check-fabric` for read-only verification.
+- **Recommended baseline:** Direct 10GbE Ethernet (Cat6a / SFP+ DAC) between the Apple Silicon Mac and the Linux GPU host, or a dedicated 10GbE LAN switch.
+- **Explicit NIC binding (`--bind`):** By default, `./hybridafd worker` binds the IP of the Mac's default-route interface (often Wi-Fi or general LAN). If you use a dedicated point-to-point 100GbE, 25GbE, 10GbE, TB5, or USB4 subnet, pass `--bind <fabric-ip>` to `./hybridafd worker` so traffic stays on the fast link and the printed `--worker` address matches.
 - **Supported minimum:** 2.5GbE LAN (verified live on `2× DGX Spark` + `128 GB M5 Max` / `256+ GB` / `2× 96+ GB` / `2× 256+ GB`; emits a soft warning under `./hybridafd serve`, escalated under `--strict`).
-- **MTU:** Standard 1500-byte MTU works cleanly; 9000-byte jumbo frames can further lower prefill TCP overhead on direct links.
-- **Automatic RTT check:** `./hybridafd serve` probes `AFD_OP_PING` RTT before starting and warns if round-trip latency exceeds `1.0 ms`.
+- **MTU:** Standard 1500-byte MTU works cleanly; 9000-byte jumbo frames can further lower prefill TCP overhead on direct/switched links (`AppleEthernetMLX5` on macOS caps at `MTU 2034` and pairs cleanly with Linux `MTU 9000` via TCP MSS clamping).
+- **Automatic RTT & local fabric audit:** `./hybridafd serve` probes `AFD_OP_PING` RTT before starting and warns if round-trip latency exceeds `1.0 ms`; `./hybridafd tune --check-fabric` performs a read-only local check of Thunderbolt 5 cable speed, NIC link/MTU, `ethtool` coalescing/rings, and TCP/Metal `sysctl` settings.
 
 ### 1.2 Multi-Mac `EP=2` Topologies (`DeepSeek-V4.1-Flash`)
 
 | Topology | Interconnect & Flags | Notes |
 |---|---|---|
+| **`100GbE / 25GbE` + `4×` TB5 RDMA** | `--link-topology single_100gbe` (or `single_25gbe`) `--ep-world 2 --ep-rank 0/1 --rdma-peer <RANK1_IP>` | ConnectX-5/6/7 (TB5 PCIe enclosure on Mac) + `4×` TB5 RDMA inter-Mac all-reduce (`~85 µs` host RTT, `~21–28.5 Gbps` DriverKit ingress, `BF16` return). See [HIGH_SPEED_FABRIC.md](HIGH_SPEED_FABRIC.md). |
+| **Dual `100GbE / 25GbE` Striped** | `--link-topology dual_100gbe_striped` (or `dual_25gbe_striped`) `--worker-peer1 <RANK1_IP>:29950` | Dual-port `25GbE`/`100GbE` directly to two Mac Studios (**zero TB5 cables**; maps cleanly onto `AFD_PROTO_VERSION = 1`). |
 | **10GbE / 2.5GbE + `4×` TB5 RDMA** | `--ep-world 2 --ep-rank 0/1 --rdma-peer <RANK1_IP>` | Supports both macOS `bridge0` in-bridge RDMA and **out-of-bridge RoCEv2 GID** discovery across unbridged `PORT_ACTIVE` TB5 ports (`MTU 4096`). |
 | **Plain TCP over TB5** | `--ep-world 2 --ep-rank 0/1 --ep-transport tcp` | Runs `EP=2` over standard macOS Thunderbolt Bridge IPv4/TCP with **zero macOS Recovery mode** or `rdma_ctl` enablement required. |
 | **Dual 10GbE Striped** | `--link-topology dual_10gbe_striped --worker-peer1 <RANK1_IP>:29950` | Connects two Linux 10GbE NICs directly to two Mac Studios (**zero TB5 cables**). |
@@ -42,7 +45,7 @@ sudo sysctl iogpu.wired_limit_mb=0
 
 ```bash
 # Prebuilt binaries:
-python3 scripts/fetch_binaries.py --version v0.2.0
+python3 scripts/fetch_binaries.py --version v0.2.1
 
 # Or build from source (requires git clone --recurse-submodules):
 bash scripts/build_mac.sh
@@ -66,7 +69,7 @@ bash scripts/build_mac.sh
 
 ## 3. Linux GPU Coordinator Setup
 
-### 3.1 Supported GPUs (`v0.2.0`)
+### 3.1 Supported GPUs (`v0.2.1`)
 
 - **`x86_64` NVIDIA Blackwell (`sm_120`):** `1×` or `2×` RTX PRO 6000 Blackwell (`96 GiB` each), `1×` RTX 5090 (`32 GiB`, verified via `31.8 GiB` SIM cap).
 - **`aarch64` NVIDIA Blackwell (`sm_121`):** `2×` DGX Spark GB10 (`243.4 GiB` usable / `256 GB` nominal combined unified memory over 400G RoCEv2 TP=2).
@@ -75,7 +78,7 @@ bash scripts/build_mac.sh
 
 - **Prebuilt Linux release tarballs (`scripts/fetch_binaries.py`):** Require **Ubuntu `24.04+` (`glibc >= 2.38`)**, **NVIDIA Blackwell driver**, **CUDA `13.3` runtime**, and **`libnccl2`**, plus Python `3.9+` and `hf` CLI.
 - **Native source build (`scripts/build_cuda.sh`):** Requires `git clone --recurse-submodules`, CUDA `13.3` (or CUDA `13.0+` on DGX Spark `aarch64`), Zig `0.17.0`, Python `3.9+`, and `hf` CLI. **`libnccl2` / `libnccl-dev` is optional for source builds** — `scripts/build_cuda.sh` auto-detects and compiles with `-DHYBRIDAFD_NO_NCCL` when absent.
-- **Prebuilt multi-arch Docker image:** Pull `ghcr.io/swbiggart/hybridafd:0.2.0` (`linux/amd64` RTX `sm_120` + `linux/arm64` DGX Spark `sm_121`) via Docker + NVIDIA Container Toolkit, or build locally from `docker/Dockerfile` and `docker/docker-compose.yml` (`--recurse-submodules` checkout).
+- **Prebuilt multi-arch Docker image:** Pull `ghcr.io/swbiggart/hybridafd:0.2.1` (`linux/amd64` RTX `sm_120` + `linux/arm64` DGX Spark `sm_121`) via Docker + NVIDIA Container Toolkit, or build locally from `docker/Dockerfile` and `docker/docker-compose.yml` (`--recurse-submodules` checkout).
 
 ### 3.3 Host RAM & Engram Offload (`--engram-offload`)
 
