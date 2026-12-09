@@ -12,6 +12,7 @@ LINK_RTT_MAX_MULT = 2.0
 SWITCHED_10GBE_RTT_FLOOR_US = 600.0
 HARD_FLOOR_BW_GB_S = 0.0125  # 100 Mb/s
 HARD_FLOOR_RTT_US = 20000.0  # 20 ms
+MACOS_MLX5_MAX_MTU = 2034  # macOS DriverKit-AppleEthernetMLX5 hard MTU ceiling
 
 
 def check_silicon_health(
@@ -185,6 +186,7 @@ def check_link_health(
         max_rtt = rtt_mult * expected_rtt
 
     diagnostics: list[str] = []
+    notes: list[str] = []
     misbinds: list[str] = []
     wifi_detected = False
 
@@ -202,22 +204,32 @@ def check_link_health(
             "Bind explicitly to the wired Ethernet/Thunderbolt interface."
         )
 
-    # 2. 1000 Mb/s cable fallback on 2.5G/10G port
-    if link_class in ("2.5gbe", "10gbe") and bw_bidir is not None and bw_bidir > 0.0 and bw_bidir < 0.11:
+    # 2. 1000 Mb/s cable fallback on multi-gigabit Ethernet port
+    if link_class in ("2.5gbe", "10gbe", "25gbe", "100gbe", "tb5_pcie_100gbe") and bw_bidir is not None and bw_bidir > 0.0 and bw_bidir < 0.11:
         misbinds.append("1000mbps_cable_fallback")
         diagnostics.append(
             f"Measured bandwidth {bw_bidir:.3f} GB/s indicates 1000 Mb/s negotiation on a {link_class} port "
-            "(check Cat6a cable, switch port speed, and NIC link negotiation)."
+            "(check Cat6a/DAC cable, switch port speed, and NIC link negotiation)."
         )
 
-    # 3. Asymmetric MTU detection
+    # 3. Asymmetric MTU detection (exempt macOS DriverKit-AppleEthernetMLX5 hard MTU 2034 ceiling <-> jumbo peer >= 2034)
     l_mtu = int(local_nic.get("mtu") or 0)
     p_mtu = int(peer.get("mtu") or 0)
     if l_mtu > 0 and p_mtu > 0 and l_mtu != p_mtu:
-        misbinds.append("asymmetric_mtu")
-        diagnostics.append(
-            f"Asymmetric MTU detected (local={l_mtu} vs peer={p_mtu}); align both interfaces to matching MTU (e.g. 1500 or 9000)."
+        mlx5_mss_clamped = (
+            (l_mtu == MACOS_MLX5_MAX_MTU and p_mtu >= MACOS_MLX5_MAX_MTU)
+            or (p_mtu == MACOS_MLX5_MAX_MTU and l_mtu >= MACOS_MLX5_MAX_MTU)
         )
+        if mlx5_mss_clamped:
+            notes.append(
+                f"macOS DriverKit-AppleEthernetMLX5 MTU ceiling ({MACOS_MLX5_MAX_MTU}) paired with peer MTU "
+                f"{max(l_mtu, p_mtu)}; TCP MSS clamping ({min(l_mtu, p_mtu)} <-> {max(l_mtu, p_mtu)}) is valid."
+            )
+        else:
+            misbinds.append("asymmetric_mtu")
+            diagnostics.append(
+                f"Asymmetric MTU detected (local={l_mtu} vs peer={p_mtu}); align both interfaces to matching MTU (e.g. 1500 or 9000)."
+            )
 
     # 4. Quantitative class thresholds
     bw_ratio: Optional[float] = None
@@ -251,4 +263,5 @@ def check_link_health(
         "max_healthy_rtt_us": round(max_rtt, 2),
         "misbinds": misbinds,
         "diagnostics": diagnostics,
+        "notes": notes,
     }

@@ -130,8 +130,13 @@ class TestSchemasAndReceipts(unittest.TestCase):
         self.assertEqual(validate_link_baseline(doc), [])
         self.assertEqual(
             sorted(doc["classes"].keys()),
-            ["10gbe", "1gbe", "2.5gbe", "40g_usb4", "80g_tb5"],
+            ["100gbe", "10gbe", "1gbe", "2.5gbe", "25gbe", "40g_usb4", "80g_tb5", "tb5_pcie_100gbe"],
         )
+        self.assertEqual(doc["classes"]["25gbe"]["jumbo_mtu"], 9000)
+        self.assertEqual(doc["classes"]["100gbe"]["jumbo_mtu"], 9000)
+        self.assertEqual(doc["classes"]["tb5_pcie_100gbe"]["jumbo_mtu"], 2034)
+        self.assertEqual(doc["classes"]["tb5_pcie_100gbe"]["expected_rtt_p50_us"], 85.0)
+        self.assertEqual(doc["classes"]["tb5_pcie_100gbe"]["expected_bw_bidir_GB_s"], 2.8)
 
     def test_prober_sources_bundled_as_package_data(self) -> None:
         for fname in ("metal_probe.mm", "cuda_probe.cu", "tcp_probe.c"):
