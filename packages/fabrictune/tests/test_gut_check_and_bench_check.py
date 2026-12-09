@@ -121,6 +121,86 @@ class TestGutCheckAndBenchCheck(unittest.TestCase):
         self.assertIn("1000mbps_cable_fallback", r_wifi["misbinds"])
         self.assertIn("asymmetric_mtu", r_wifi["misbinds"])
 
+        # macOS DriverKit-AppleEthernetMLX5 MTU 2034 ceiling <-> Linux jumbo 9000 is valid via TCP MSS clamping
+        mlx5_probe = {
+            "rtt_p50_us": 85.0,
+            "jitter_iqr_us": 6.0,
+            "bw_bidir_GB_s": 2.7,
+            "probe_backend": "native_c",
+            "nic": {"iface": "enp1s0f0np0", "media": "wired", "mtu": 9000, "is_wifi": False},
+        }
+        r_mlx5 = check_link_health(
+            mlx5_probe,
+            "tb5_pcie_100gbe",
+            peer_nic={"iface": "en12", "media": "wired", "mtu": 2034},
+            strict=True,
+            require_wired=True,
+        )
+        self.assertEqual(r_mlx5["status"], "OK")
+        self.assertTrue(r_mlx5["ok"])
+        self.assertFalse(r_mlx5["strict_fail"])
+        self.assertFalse(r_mlx5["suboptimal_fabric"])
+        self.assertEqual(r_mlx5["misbinds"], [])
+        self.assertEqual(r_mlx5["diagnostics"], [])
+        self.assertTrue(any("2034" in n and "9000" in n for n in r_mlx5["notes"]))
+
+        # Reverse direction (local=2034, peer=9000) is also valid
+        mlx5_local = {
+            "rtt_p50_us": 82.0,
+            "jitter_iqr_us": 5.0,
+            "bw_bidir_GB_s": 2.8,
+            "probe_backend": "native_c",
+            "nic": {"iface": "en12", "media": "wired", "mtu": 2034, "is_wifi": False},
+        }
+        r_mlx5_rev = check_link_health(
+            mlx5_local,
+            "tb5_pcie_100gbe",
+            peer_nic={"iface": "enp1s0f0np0", "media": "wired", "mtu": 9000},
+            strict=True,
+        )
+        self.assertEqual(r_mlx5_rev["status"], "OK")
+        self.assertEqual(r_mlx5_rev["misbinds"], [])
+
+        # Still flag 2034 <-> 1500 (peer < 2034 is genuine asymmetric MTU, not jumbo switch)
+        r_asym_1500 = check_link_health(
+            mlx5_local,
+            "tb5_pcie_100gbe",
+            peer_nic={"iface": "enp1s0f0np0", "media": "wired", "mtu": 1500},
+        )
+        self.assertIn("asymmetric_mtu", r_asym_1500["misbinds"])
+        self.assertEqual(r_asym_1500["status"], "WARN")
+
+        # Healthy native 100gbe and 25gbe link checks
+        r_100g = check_link_health(
+            {
+                "rtt_p50_us": 58.0,
+                "jitter_iqr_us": 3.0,
+                "bw_bidir_GB_s": 10.5,
+                "probe_backend": "native_c",
+                "nic": {"iface": "enp1s0f0np0", "media": "wired", "mtu": 9000, "is_wifi": False},
+            },
+            "100gbe",
+            peer_nic={"iface": "enp1s0f0np0", "media": "wired", "mtu": 9000},
+            strict=True,
+        )
+        self.assertEqual(r_100g["status"], "OK")
+        self.assertEqual(r_100g["misbinds"], [])
+
+        r_25g = check_link_health(
+            {
+                "rtt_p50_us": 92.0,
+                "jitter_iqr_us": 5.0,
+                "bw_bidir_GB_s": 2.6,
+                "probe_backend": "native_c",
+                "nic": {"iface": "enp1s0f0", "media": "wired", "mtu": 9000, "is_wifi": False},
+            },
+            "25gbe",
+            peer_nic={"iface": "enp1s0f0", "media": "wired", "mtu": 9000},
+            strict=True,
+        )
+        self.assertEqual(r_25g["status"], "OK")
+        self.assertEqual(r_25g["misbinds"], [])
+
     def test_bench_check_symmetric_bands_skip_if_absent_and_culprits(self) -> None:
         predicted = {
             "schema": "fabrictune.predicted_benchmark.v1",

@@ -27,7 +27,7 @@ _SKU_ID_RX = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)+$")
 _HTTP_URL_RX = re.compile(r"^https?://[^\s]+$")
 
 VALID_VENDORS = frozenset({"apple", "nvidia", "amd", "intel", "cpu"})
-VALID_LINK_CLASSES = frozenset({"1gbe", "2.5gbe", "10gbe", "40g_usb4", "80g_tb5"})
+VALID_LINK_CLASSES = frozenset({"1gbe", "2.5gbe", "10gbe", "25gbe", "40g_usb4", "80g_tb5", "100gbe", "tb5_pcie_100gbe"})
 VALID_SHARD_AXES = frozenset({"none", "tp", "pp", "ep", "dp", "layer", "offload"})
 VALID_RETENTION_SOURCES = frozenset({"cited_eval", "heuristic_default"})
 VALID_PREDICTION_TIERS = frozenset({"lock_digest", "sku_only", "arch_fallback"})
