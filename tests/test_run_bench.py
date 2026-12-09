@@ -364,6 +364,125 @@ class TestPublicBenchRunner(unittest.TestCase):
             run_bench.run_suite(bad_args)
         self.assertIn("Prediction/lock file not found", str(ctx.exception))
 
+    def test_concurrency_decode_window_excludes_ttft_and_matches_c1(self) -> None:
+        import time
+
+        class _DelayedTTFTHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                n_toks = min(int(req.get("max_tokens", 16)), 11)
+                # Artificial 150ms TTFT/prefill delay followed by fast 5ms/token decode
+                time.sleep(0.15)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for i in range(n_toks):
+                    if i > 0:
+                        time.sleep(0.005)
+                    ev = {"choices": [{"delta": {"content": f"w{i} "}}]}
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                usage_ev = {"choices": [], "usage": {"prompt_tokens": 32, "completion_tokens": n_toks}}
+                self.wfile.write(f"data: {json.dumps(usage_ev)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _DelayedTTFTHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Default stream_openai omits raw monotonic timestamps; include_timestamps=True includes them
+            no_ts = run_bench.stream_openai(f"http://127.0.0.1:{port}/v1/chat/completions", {"model": "m", "max_tokens": 11})
+            self.assertNotIn("t_first_token", no_ts)
+            self.assertNotIn("t_end", no_ts)
+
+            with_ts = run_bench.stream_openai(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                {"model": "m", "max_tokens": 11},
+                include_timestamps=True,
+            )
+            self.assertIn("t_first_token", with_ts)
+            self.assertIn("t_end", with_ts)
+            self.assertGreater(with_ts["t_end"], with_ts["t_first_token"])
+
+            # C=1: primary agg_tok_s is end-to-end wall throughput (agg_method="wall"),
+            # while agg_decode_span_tok_s matches pure decode-only per_user_tok_s.
+            c1 = run_bench.run_concurrency_level(
+                f"http://127.0.0.1:{port}", "m", ["prompt A"], 1, max_tokens=11
+            )
+            self.assertEqual(c1["agg_method"], "wall")
+            self.assertEqual(c1["agg_tok_s"], c1["agg_wall_tok_s"])
+            self.assertAlmostEqual(c1["agg_decode_span_tok_s"], c1["per_user_tok_s"], delta=2.0)
+            self.assertGreater(c1["agg_decode_span_tok_s"], c1["agg_wall_tok_s"] * 2.0)
+
+            # C=2 overlapped decode records wall agg_tok_s and secondary agg_decode_span_tok_s
+            c2 = run_bench.run_concurrency_level(
+                f"http://127.0.0.1:{port}", "m", ["prompt A", "prompt B"], 2, max_tokens=11
+            )
+            self.assertEqual(c2["succeeded"], 2)
+            self.assertEqual(c2["agg_method"], "wall")
+            self.assertEqual(c2["min_completion_tokens"], 11)
+            self.assertEqual(c2["max_completion_tokens"], 11)
+            self.assertEqual(c2["agg_tok_s"], c2["agg_wall_tok_s"])
+            self.assertGreater(c2["agg_decode_span_tok_s"], c2["agg_wall_tok_s"] * 1.5)
+            self.assertGreater(c2["agg_decode_span_tok_s"], c1["agg_decode_span_tok_s"] * 1.3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify secondary steady_decode_tok_s telemetry is recorded separately from wall agg_tok_s
+        class _AsymRateHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                prompt = (req.get("messages") or [{}])[0].get("content", "")
+                n_toks = min(int(req.get("max_tokens", 21)), 21)
+                dt = 0.005 if "FAST" in prompt else 0.015
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for i in range(n_toks):
+                    if i > 0:
+                        time.sleep(dt)
+                    ev = {"choices": [{"delta": {"content": f"w{i} "}}]}
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                usage_ev = {"choices": [], "usage": {"prompt_tokens": 16, "completion_tokens": n_toks}}
+                self.wfile.write(f"data: {json.dumps(usage_ev)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv2 = ThreadingHTTPServer(("127.0.0.1", 0), _AsymRateHandler)
+        port2 = srv2.server_address[1]
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            c2_asym = run_bench.run_concurrency_level(
+                f"http://127.0.0.1:{port2}", "m", ["FAST code prompt", "SLOW prose prompt"], 2, max_tokens=21
+            )
+            self.assertEqual(c2_asym["agg_method"], "wall")
+            self.assertEqual(c2_asym["agg_tok_s"], c2_asym["agg_wall_tok_s"])
+            self.assertIn("steady_decode_tok_s", c2_asym)
+            self.assertGreater(c2_asym["steady_decode_tok_s"], c2_asym["agg_decode_span_tok_s"] * 1.4)
+            self.assertEqual(c2_asym["peak_active_streams"], 2)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+        # Verify concurrency_prompts no longer include the short early-EOS "17 times 23" prompt
+        doc = json.loads((REPO_ROOT / "bench" / "prompts.json").read_text(encoding="utf-8"))
+        for p in doc["concurrency_prompts"]:
+            self.assertNotIn("17 times 23", p)
+            self.assertGreaterEqual(len(p), 60)
+
 
 if __name__ == "__main__":
     unittest.main()

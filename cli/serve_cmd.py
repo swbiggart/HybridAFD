@@ -34,12 +34,21 @@ from cli.ports import (
 )
 from cli.worker_cmd import probe_mac_local
 
-VALID_LINK_TOPOLOGIES = ("single_10gbe", "dual_10gbe_striped", "single_40g_usb4", "dual_40g_usb4")
+VALID_LINK_TOPOLOGIES = (
+    "single_10gbe",
+    "dual_10gbe_striped",
+    "single_25gbe",
+    "dual_25gbe_striped",
+    "single_100gbe",
+    "dual_100gbe_striped",
+    "single_40g_usb4",
+    "dual_40g_usb4",
+)
 
 
 def _engine_link_topology(link_topology: str) -> str:
     """Map user-facing link topology label onto the engine wire protocol topology."""
-    if link_topology in ("dual_10gbe_striped", "dual_40g_usb4"):
+    if link_topology in ("dual_10gbe_striped", "dual_25gbe_striped", "dual_100gbe_striped", "dual_40g_usb4"):
         return "dual_10gbe_striped"
     return "single_10gbe"
 

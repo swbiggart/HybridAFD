@@ -1015,7 +1015,7 @@ class TestValidateReceipts(unittest.TestCase):
             self.assertEqual(len(payload["failures_by_gate"]), 0)
 
     def test_p1_1_waiver_future_issued_and_future_receipt_timestamp_bypass(self) -> None:
-        # Fable High P1-1 bypass #1: future issued_utc=2027-11-01 + expires_utc=2027-12-01 (30d window in future!)
+        # Security regression #1: future issued_utc=2027-11-01 + expires_utc=2027-12-01 (30d window in future!)
         r_fut_w = _base_valid_receipt()
         r_fut_w["anchor"] = False
         r_fut_w["metrics"]["roofline"]["dram_efficiency_pct"] = 40.0
@@ -1032,7 +1032,7 @@ class TestValidateReceipts(unittest.TestCase):
         self.assertFalse(res_fw["ok"])
         self.assertIn("waiver_policy", res_fw["failing_gates"])
 
-        # Fable High P1-1 bypass #2: future receipt timestamp_utc=2030-01-01 + waiver inheriting receipt timestamp
+        # Security regression #2: future receipt timestamp_utc=2030-01-01 + waiver inheriting receipt timestamp
         r_fut_ts = _base_valid_receipt()
         r_fut_ts["anchor"] = False
         r_fut_ts["timestamp_utc"] = "2030-01-01T00:00:00Z"
@@ -1050,7 +1050,7 @@ class TestValidateReceipts(unittest.TestCase):
         self.assertIn("provenance", res_fts["failing_gates"])
         self.assertIn("waiver_policy", res_fts["failing_gates"])
 
-        # Fable High P1-1 bypass #3: expires_utc > now + 30d even with issued_utc == now
+        # Security regression #3: expires_utc > now + 30d even with issued_utc == now
         r_31_now = _base_valid_receipt()
         r_31_now["anchor"] = False
         r_31_now["metrics"]["roofline"]["dram_efficiency_pct"] = 40.0
@@ -1345,7 +1345,7 @@ class TestValidateReceipts(unittest.TestCase):
         with self.assertRaises(CatalogValidationError):
             validate_catalog(cat_empty)
 
-        # 2. Fable High exploit: catalog without anchor_receipts (or null, or missing catalog.json)
+        # 2. Fail-closed guard: catalog without anchor_receipts (or null, or missing catalog.json)
         #    + in-repo receipt with anchor=false and perf waiver -> MUST hard-fail in BOTH validators!
         waiver_rec = _base_valid_receipt()
         waiver_rec["anchor"] = False

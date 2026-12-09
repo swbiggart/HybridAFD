@@ -31,6 +31,14 @@ from cli.afd_adapter import (
 from cli.catalog import Catalog, REPO_ROOT
 from cli.errors import HybridAFDError
 try:
+    from cli.fabric_audit import format_fabric_audit_human, run_fabric_audit
+except ImportError:  # v0.1.0 export without fabric_audit
+    def run_fabric_audit(*_args: Any, **_kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
+        raise HybridAFDError("ERR_INVALID_ARGS", "`--check-fabric` requires HybridAFD v0.2.1+ (`cli/fabric_audit.py`).")
+
+    def format_fabric_audit_human(_payload: Any) -> str:  # type: ignore[misc]
+        return ""
+try:
     from cli.horizon_tui import open_tune_horizon, validate_view
 except ImportError:  # v0.1.0 export without horizon_tui
     def open_tune_horizon(*, on_event: Any = None, **kwargs: Any):  # type: ignore[misc]
@@ -75,6 +83,13 @@ from fabrictune.solver import solve_placement  # noqa: E402
 
 
 def _infer_link_class(local_nic: dict[str, Any], peer_nic: dict[str, Any], bw_bidir_gb_s: float) -> str:
+    is_tb5_pcie = any(
+        bool(nic.get("is_tb5_pcie"))
+        or str(nic.get("driver") or "") == "AppleEthernetMLX5"
+        or int(nic.get("mtu") or 0) == 2034
+        for nic in (local_nic, peer_nic)
+        if isinstance(nic, dict)
+    )
     speeds = [
         float(s)
         for s in (local_nic.get("link_gbps"), peer_nic.get("link_gbps"))
@@ -84,17 +99,25 @@ def _infer_link_class(local_nic: dict[str, Any], peer_nic: dict[str, Any], bw_bi
         g = min(speeds)
         if g >= 200.0:
             return "400g_roce"
+        if g >= 90.0:
+            return "tb5_pcie_100gbe" if is_tb5_pcie else "100gbe"
         if g >= 60.0:
             return "80g_tb5"
         if g >= 30.0:
             return "40g_usb4"
+        if g >= 20.0:
+            return "tb5_pcie_100gbe" if is_tb5_pcie else "25gbe"
         if g >= 8.0:
             return "10gbe"
         if g >= 2.0:
             return "2.5gbe"
         return "1gbe"
+    if bw_bidir_gb_s >= 7.0:
+        return "100gbe"
     if bw_bidir_gb_s >= 3.0:
         return "80g_tb5"
+    if bw_bidir_gb_s >= 2.0:
+        return "tb5_pcie_100gbe" if is_tb5_pcie else "25gbe"
     if bw_bidir_gb_s >= 0.7:
         return "10gbe"
     if bw_bidir_gb_s >= 0.2:
@@ -529,7 +552,18 @@ def run_tune_cmd(
     step_probe_fn: Any = None,
     on_event: Any = None,
 ) -> dict[str, Any]:
-    """Execute `./hybridafd tune` (local Metal/CUDA autotuner or `--worker` cluster tune)."""
+    """Execute `./hybridafd tune` (local Metal/CUDA autotuner, `--check-fabric` audit, or `--worker` cluster tune)."""
+    if bool(getattr(args, "check_fabric", False)):
+        audit_res = run_fabric_audit(iface=getattr(args, "iface", None), run_fn=run_fn)
+        if bool(getattr(args, "strict", False)) and audit_res.get("findings"):
+            first = audit_res["findings"][0]
+            raise HybridAFDError(
+                "ERR_STRICT_WARNING",
+                f"--check-fabric --strict found {len(audit_res['findings'])} warning(s): {first.get('detail')}",
+                fix="; ".join(audit_res.get("remediation_commands") or []) or "Inspect fabric audit findings.",
+                details=audit_res,
+            )
+        return audit_res
     tui_view = validate_view(getattr(args, "view", None), default="spectrum")
     tui_theme = str(getattr(args, "theme", "auto") or "auto")
     no_tui = bool(getattr(args, "no_tui", False))
@@ -683,6 +717,9 @@ def run_tune_cmd(
 
 def format_tune_human(payload: dict[str, Any]) -> str:
     """Format `./hybridafd tune` results for human operators."""
+    if payload.get("mode") == "fabric_audit":
+        return format_fabric_audit_human(payload)
+
     if payload.get("mode") == "cluster_tune":
         pl = payload.get("placement_plan") or {}
         ac = pl.get("adapter_config") or {}

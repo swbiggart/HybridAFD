@@ -40,7 +40,16 @@ from cli.tune_cmd import QUANT_FAMILIES, format_tune_human, run_tune_cmd
 from cli.worker_cmd import format_worker_human, run_worker_cmd
 
 from cli import __version__ as CLI_VERSION
-LINK_TOPOLOGY_CHOICES = ("single_10gbe", "dual_10gbe_striped", "dual_40g_usb4", "single_40g_usb4")
+LINK_TOPOLOGY_CHOICES = (
+    "single_10gbe",
+    "dual_10gbe_striped",
+    "single_25gbe",
+    "dual_25gbe_striped",
+    "single_100gbe",
+    "dual_100gbe_striped",
+    "dual_40g_usb4",
+    "single_40g_usb4",
+)
 
 
 def _active_quant_choices() -> tuple[str, ...]:
@@ -90,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--mac-sku", default=None, help="Bundled Apple Silicon Receipt SKU ID (e.g. apple_m5_ultra_80c, apple_m5_max_40c, apple_m4_pro_20c).")
     p_plan.add_argument("--mac-count", type=int, default=None, choices=(1, 2), help="Number of Apple Silicon Macs (1 or 2; 2 = EP=2 sharded experts for deepseek-v41-flash).")
     p_plan.add_argument("--host-ram", type=float, default=64.0, help="Linux GPU host usable RAM in GiB (default 64.0).")
-    p_plan.add_argument("--link-class", default=None, choices=("1gbe", "2.5gbe", "10gbe", "40g_usb4", "80g_tb5", "400g_roce"), help="Physical fabric link class for predicted throughput.")
+    p_plan.add_argument("--link-class", default=None, choices=("1gbe", "2.5gbe", "10gbe", "25gbe", "40g_usb4", "80g_tb5", "100gbe", "tb5_pcie_100gbe", "400g_roce"), help="Physical fabric link class for predicted throughput.")
     p_plan.add_argument("--link-topology", default=None, choices=("single_10gbe", "dual_10gbe_striped"), help="2-Mac transport topology: single_10gbe (TB5 RDMA) or dual_10gbe_striped (direct 2x 10GbE).")
     p_plan.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode: auto (RAM >=220 GiB else NVMe <=8 GiB), rtx_ram, nvme (L1+L14), or l14_nvme.")
     p_plan.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode: auto, ram (host/unified RAM), rtx_ram, or nvme.")
@@ -154,7 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--ep-world", type=int, default=None, choices=(1, 2), help="Expert-parallel Mac worker world size (1 or 2; default 1 or lockfile).")
     p_w.add_argument("--ep-rank", type=int, default=0, choices=(0, 1), help="Expert-parallel Mac rank (0 or 1).")
     p_w.add_argument("--ep-transport", default="auto", choices=("auto", "rdma", "tcp"), help="EP=2 inter-Mac transport: auto (RDMA with TCP fallback), rdma (TB5 RDMA), or tcp (direct TCP).")
-    p_w.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="2-Mac transport topology: single_10gbe, dual_10gbe_striped, dual_40g_usb4, or single_40g_usb4 (default single_10gbe or lockfile).")
+    p_w.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="Transport topology: single_10gbe, dual_10gbe_striped, single_25gbe, dual_25gbe_striped, single_100gbe, dual_100gbe_striped, dual_40g_usb4, or single_40g_usb4 (default single_10gbe or lockfile).")
     p_w.add_argument("--rdma-peer", default=None, help="Rank 1 peer IPv4 for TB5 RDMA bootstrap (required when --ep-world 2 --ep-rank 0 in single_10gbe mode).")
     p_w.add_argument("--rdma-bind", default=None, help="Rank 1 listen IPv4 for TB5 RDMA bootstrap (defaults to --bind).")
     p_w.add_argument("--rdma-port", type=int, default=DEFAULT_RDMA_PORT, help=f"Bootstrap TCP port for TB5 RDMA QP exchange (default {DEFAULT_RDMA_PORT}).")
@@ -177,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--tp-master", default=None, help="Multi-host TP=2 Rank 0 IPv4 address (sets AFD_TP_MASTER).")
     p_s.add_argument("--tp-port", type=int, default=DEFAULT_TP_PORT, help=f"Multi-host TP=2 control TCP port (default {DEFAULT_TP_PORT}, sets AFD_TP_PORT).")
     p_s.add_argument("--worker", default=None, help="Running Mac worker TCP address (`<ip>:<port>`; required unless --tp-rank 1).")
-    p_s.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="2-Mac transport topology: single_10gbe (default or lockfile), dual_10gbe_striped, dual_40g_usb4, or single_40g_usb4.")
+    p_s.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="Transport topology: single_10gbe (default or lockfile), dual_10gbe_striped, single_25gbe, dual_25gbe_striped, single_100gbe, dual_100gbe_striped, dual_40g_usb4, or single_40g_usb4.")
     p_s.add_argument("--worker-peer1", default=None, help="Rank 1 Mac worker TCP address (`<ip>[:<port>]`, required for --link-topology dual_10gbe_striped).")
     p_s.add_argument("--nic0-iface", default=None, help="Optional Linux NIC0 interface name for SO_BINDTODEVICE (e.g. enp74s0).")
     p_s.add_argument("--nic0-src-ip", default=None, help="Optional NIC0 source IPv4 for bind(src_ip).")
@@ -205,7 +214,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     # 5. tune (Metal 4 / CUDA Kernel Autotuning + Cluster Link Probe & Placement Lock)
-    p_t = sub.add_parser("tune", help="Run Metal 4 / CUDA kernel autotuning (<= 512 MiB footprint) or cluster probe + placement lock (`--worker`).")
+    p_t = sub.add_parser("tune", help="Run Metal 4 / CUDA kernel autotuning (<= 512 MiB footprint), read-only fabric audit (`--check-fabric`), or cluster probe + placement lock (`--worker`).")
+    p_t.add_argument("--check-fabric", action="store_true", help="Read-only local OS/NIC/Thunderbolt/TCP fabric audit (prints exact copy-paste sudo remediation commands; zero mutations, zero SSH).")
+    p_t.add_argument("--iface", default=None, help="Optional network interface to inspect with `--check-fabric` (auto-detects fastest active wired NIC if omitted).")
     p_t.add_argument("--quant", default="all", choices=_active_quant_choices(), help="Quant family to tune.")
     p_t.add_argument("--shape", default="auto", help="Model shape(s) or 'auto'.")
     p_t.add_argument("--config", default=None, help="Path to Hugging Face config.json for shape-agnostic tuning.")
@@ -331,7 +342,7 @@ def help_json_payload(catalog: Catalog | None = None) -> dict[str, Any]:
             {"name": "download", "mutates": True, "summary": "Role-specific resumable HF download or offline --weights check."},
             {"name": "worker", "mutates": False, "summary": "Launch Apple Silicon Metal 4 worker with local checks & token auth."},
             {"name": "serve", "mutates": False, "summary": "Launch Linux CUDA coordinator (or single-machine --standalone GPU/Mac server)."},
-            {"name": "tune", "mutates": True, "summary": "Run Apple Silicon Metal 4 Autotuning."},
+            {"name": "tune", "mutates": True, "read_only_modes": ["--verify-only", "--replay-only", "--check-fabric"], "summary": "Run Metal 4 / CUDA Autotuning, read-only `--check-fabric` audit, or `--worker` cluster probe."},
             {"name": "monitor", "mutates": False, "summary": "SSH-native Overlap Waterfall terminal monitor (zero ports, --replay capable)."},
         ],
         "models": [

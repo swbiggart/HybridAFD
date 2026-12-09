@@ -28,7 +28,16 @@ from cli.schemas import TUNING_SCHEMA
 from cli.afd_adapter import mac_feasibility_scratch_gib
 from cli.plan_cmd import MAC_SCRATCH_GIB, mac_wired_cap_gib
 
-VALID_LINK_TOPOLOGIES = ("single_10gbe", "dual_10gbe_striped", "single_40g_usb4", "dual_40g_usb4")
+VALID_LINK_TOPOLOGIES = (
+    "single_10gbe",
+    "dual_10gbe_striped",
+    "single_25gbe",
+    "dual_25gbe_striped",
+    "single_100gbe",
+    "dual_100gbe_striped",
+    "single_40g_usb4",
+    "dual_40g_usb4",
+)
 VALID_EP_TRANSPORTS = ("auto", "rdma", "tcp")
 DIRECT_HF_QUANT_FAMILIES = frozenset(("bf16", "fp8", "mxfp4", "nvfp4"))
 
@@ -44,7 +53,7 @@ def _validate_direct_hf(model: dict[str, Any], direct_hf: bool) -> None:
 
 def _engine_link_topology(link_topology: str) -> str:
     """Map user-facing link topology label onto the engine wire protocol topology."""
-    if link_topology in ("dual_10gbe_striped", "dual_40g_usb4"):
+    if link_topology in ("dual_10gbe_striped", "dual_25gbe_striped", "dual_100gbe_striped", "dual_40g_usb4"):
         return "dual_10gbe_striped"
     return "single_10gbe"
 
@@ -759,8 +768,8 @@ def run_worker_cmd(
     serve_weights = f"/srv/models/{slug}-gpu-prepared" if slug == "deepseek-v41-flash" else f"/srv/models/{slug}-gpu"
     if is_dual_striped:
         topo_flag = f" --link-topology {link_topology} --worker-peer1 <RANK1_MAC_IP>:{DEFAULT_WORKER_PORT}"
-    elif link_topology == "single_40g_usb4":
-        topo_flag = " --link-topology single_40g_usb4"
+    elif link_topology in ("single_40g_usb4", "single_25gbe", "single_100gbe"):
+        topo_flag = f" --link-topology {link_topology}"
     else:
         topo_flag = ""
     serve_cmd = (
