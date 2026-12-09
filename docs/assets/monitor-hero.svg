@@ -9,30 +9,30 @@
 <text x="816" y="34.6" textLength="105.6" fill="#939EAC">· 0 waiting</text>
 <path d="M758.4 60V70H777.6V60Z" fill="#F0F4F8"/>
 <path d="M777.6 80V60H787.2V80Z" fill="#F0F4F8"/>
-<path d="M796.8 80V60H806.4V80Z" fill="#F0F4F8"/>
-<path d="M806.4 60V70H816V60Z" fill="#F0F4F8"/>
+<path d="M796.8 60V70H816V60Z" fill="#F0F4F8"/>
 <path d="M816 80V60H825.6V80Z" fill="#F0F4F8"/>
 <path d="M835.2 80V60H844.8V80Z" fill="#F0F4F8"/>
-<path d="M854.4 80V60H864V80Z" fill="#F0F4F8"/>
-<path d="M892.8 60V70H902.4V60Z" fill="#F0F4F8"/>
-<path d="M902.4 80V60H912V80Z" fill="#F0F4F8"/>
-<path d="M758.4 100V90H768V100Z" fill="#F0F4F8"/>
-<path d="M768 80V90H787.2V80Z" fill="#F0F4F8"/>
-<path d="M796.8 100V80H806.4V100Z" fill="#F0F4F8"/>
-<path d="M806.4 80V90H816V80Z" fill="#F0F4F8"/>
+<path d="M844.8 60V70H864V60Z" fill="#F0F4F8"/>
+<path d="M892.8 80V60H902.4V80Z" fill="#F0F4F8"/>
+<path d="M902.4 60V70H912V60Z" fill="#F0F4F8"/>
+<path d="M912 80V60H921.6V80Z" fill="#F0F4F8"/>
+<path d="M768 80V90H777.6V80Z" fill="#F0F4F8"/>
+<path d="M777.6 100V80H787.2V100Z" fill="#F0F4F8"/>
 <path d="M816 100V80H825.6V100Z" fill="#F0F4F8"/>
-<path d="M835.2 80V90H854.4V80Z" fill="#F0F4F8"/>
+<path d="M835.2 100V80H844.8V100Z" fill="#F0F4F8"/>
+<path d="M844.8 80V90H854.4V80Z" fill="#F0F4F8"/>
 <path d="M854.4 100V80H864V100Z" fill="#F0F4F8"/>
-<path d="M902.4 100V80H912V100Z" fill="#F0F4F8"/>
+<path d="M892.8 100V80H902.4V100Z" fill="#F0F4F8"/>
+<path d="M912 100V80H921.6V100Z" fill="#F0F4F8"/>
 <text x="48" y="114.6" textLength="57.6" fill="#939EAC">C=1→16</text>
-<path d="M124.8 120V107.5H230.4V105H316.8V100H403.2V120Z" fill="#768394"/>
+<path d="M124.8 120V110H211.2V105H316.8V100H403.2V120Z" fill="#768394"/>
 <path d="M403.2 120V100H412.8V120Z" fill="#C2CBD6"/>
 <path d="M758.4 100V110H787.2V100Z" fill="#F0F4F8"/>
-<path d="M796.8 100V110H825.6V100Z" fill="#F0F4F8"/>
-<path d="M854.4 100V110H864V100Z" fill="#F0F4F8"/>
+<path d="M816 100V110H825.6V100Z" fill="#F0F4F8"/>
+<path d="M835.2 100V110H864V100Z" fill="#F0F4F8"/>
 <path d="M873.6 120V110H883.2V120Z" fill="#F0F4F8"/>
 <path d="M892.8 100V110H921.6V100Z" fill="#F0F4F8"/>
-<text x="700.8" y="134.6" textLength="38.4">17.8</text>
+<text x="700.8" y="134.6" textLength="38.4">23.5</text>
 <text x="739.2" y="134.6" textLength="124.8" fill="#939EAC">/req · replay</text>
 <text x="873.6" y="134.6" textLength="48" fill="#F0F4F8" font-weight="700">tok/s</text>
 <text x="124.8" y="154.6" textLength="19.2" fill="#939EAC">L0</text>
@@ -40,11 +40,12 @@
 <text x="336" y="154.6" textLength="38.4" fill="#F0F4F8" font-weight="700">K=22</text>
 <text x="384" y="154.6" textLength="86.4" fill="#768394">attention</text>
 <text x="480" y="154.6" textLength="124.8" fill="#939EAC">L39 LM DSpark</text>
-<text x="614.4" y="154.6" textLength="48" fill="#F0F4F8" font-weight="700">1.9/7</text>
+<text x="614.4" y="154.6" textLength="48" fill="#F0F4F8" font-weight="700">1.6/7</text>
 <text x="48" y="174.6" textLength="38.4" fill="#B4F04E" font-weight="700">GPU0</text>
 <path d="M124.8 180V170H336V177.5H508.8V180Z" fill="#B4F04E"/>
 <path d="M518.4 180V170H537.6V180Z" fill="#B4F04E"/>
-<path d="M547.2 180V170H566.4V180Z" fill="#B4F04E"/>
+<path d="M547.2 180V170H556.8V180Z" fill="#B4F04E"/>
+<rect x="556.8" y="170" width="4.8" height="10" fill="#B4F04E"/>
 <path d="M566.4 180V170H614.4V180Z" fill="#4A5566"/>
 <text x="633.6" y="174.6" textLength="38.4" fill="#F0F4F8">93.2</text>
 <text x="681.6" y="174.6" fill="#939EAC">/</text>
@@ -53,7 +54,8 @@
 <text x="48" y="194.6" textLength="38.4" fill="#8FC424" font-weight="700">GPU1</text>
 <path d="M124.8 180V190H336V182.5H508.8V180Z" fill="#6F9F12"/>
 <path d="M518.4 180V190H537.6V180Z" fill="#6F9F12"/>
-<path d="M547.2 180V190H566.4V180Z" fill="#6F9F12"/>
+<path d="M547.2 180V190H556.8V180Z" fill="#6F9F12"/>
+<rect x="556.8" y="180" width="4.8" height="10" fill="#6F9F12"/>
 <path d="M566.4 180V190H614.4V180Z" fill="#4A5566"/>
 <text x="633.6" y="194.6" textLength="38.4" fill="#F0F4F8">93.0</text>
 <text x="681.6" y="194.6" fill="#939EAC">/</text>
@@ -61,57 +63,56 @@
 <text x="796.8" y="194.6" textLength="28.8" fill="#939EAC">97%</text>
 <text x="48" y="214.6" textLength="38.4" fill="#5FD7E6" font-weight="700">wire</text>
 <path d="M124.8 210H144" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
-<text x="153.6" y="214.6" textLength="48" fill="#5FD7E6">10GbE</text>
-<text x="211.2" y="214.6" textLength="86.4" fill="#F0F4F8">0.59 Gb/s</text>
-<text x="307.2" y="214.6" textLength="48" fill="#5FD7E6">· RTT</text>
-<text x="364.8" y="214.6" textLength="67.2" fill="#F0F4F8">2.16 ms</text>
-<path d="M441.6 210H460.8" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
-<text x="470.4" y="214.6" textLength="124.8" fill="#5FD7E6">EP=2 TB5 RDMA</text>
-<path d="M604.8 210H624" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
-<text x="633.6" y="214.6" textLength="115.2" fill="#939EAC">bf16 · 0 fp8</text>
-<path d="M758.4 210H921.6" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
+<text x="153.6" y="214.6" textLength="57.6" fill="#5FD7E6">100GbE</text>
+<text x="220.8" y="214.6" textLength="86.4" fill="#F0F4F8">0.79 Gb/s</text>
+<text x="316.8" y="214.6" textLength="48" fill="#5FD7E6">· RTT</text>
+<text x="374.4" y="214.6" textLength="67.2" fill="#F0F4F8">1.53 ms</text>
+<path d="M451.2 210H470.4" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
+<text x="480" y="214.6" textLength="124.8" fill="#5FD7E6">EP=2 TB5 RDMA</text>
+<path d="M614.4 210H633.6" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
+<text x="643.2" y="214.6" textLength="115.2" fill="#939EAC">bf16 · 0 fp8</text>
+<path d="M768 210H921.6" fill="none" stroke="#35B8CA" stroke-width="1.3"/>
 <text x="48" y="234.6" textLength="38.4" fill="#B0ABFF" font-weight="700">Mac0</text>
 <path d="M336 240V230H508.8V240Z" fill="#B0ABFF"/>
-<text x="633.6" y="234.6" textLength="38.4" fill="#F0F4F8">61.1</text>
+<text x="633.6" y="234.6" textLength="38.4" fill="#F0F4F8">61.2</text>
 <text x="681.6" y="234.6" textLength="86.4" fill="#939EAC">/ 440.0 G</text>
 <text x="796.8" y="234.6" textLength="28.8" fill="#939EAC">14%</text>
 <text x="48" y="254.6" textLength="38.4" fill="#9C96F8" font-weight="700">Mac1</text>
 <path d="M336 240V250H508.8V240Z" fill="#6F68E6"/>
-<text x="633.6" y="254.6" textLength="38.4" fill="#F0F4F8">61.1</text>
+<text x="633.6" y="254.6" textLength="38.4" fill="#F0F4F8">61.2</text>
 <text x="681.6" y="254.6" textLength="86.4" fill="#939EAC">/ 440.0 G</text>
 <text x="796.8" y="254.6" textLength="28.8" fill="#939EAC">14%</text>
 <text x="48" y="294.6" textLength="38.4" fill="#939EAC">step</text>
 <text x="124.8" y="294.6" textLength="96" fill="#939EAC">L0–21 full</text>
-<text x="307.2" y="294.6" textLength="38.4" fill="#939EAC">attn</text>
-<text x="384" y="294.6" textLength="163.2" fill="#939EAC">L22–39 MoE + wire</text>
-<text x="768" y="294.6" textLength="48" fill="#939EAC">LM+DS</text>
+<text x="345.6" y="294.6" textLength="38.4" fill="#939EAC">attn</text>
+<text x="422.4" y="294.6" textLength="163.2" fill="#939EAC">L22–39 MoE + wire</text>
+<text x="748.8" y="294.6" textLength="48" fill="#939EAC">LM+DS</text>
 <text x="48" y="314.6" textLength="57.6" fill="#939EAC">serial</text>
-<path d="M124.8 320V310H307.2V315H384V320Z" fill="#B4F04E" opacity=".42"/>
-<path d="M768 320V310H816V320Z" fill="#B4F04E" opacity=".42"/>
-<text x="844.8" y="314.6" textLength="76.8" fill="#939EAC">106.6 ms</text>
-<path d="M384 320V330H768V320Z" fill="#B0ABFF" opacity=".42"/>
+<path d="M124.8 320V310H345.6V315H422.4V320Z" fill="#B4F04E" opacity=".42"/>
+<path d="M748.8 320V310H816V320Z" fill="#B4F04E" opacity=".42"/>
+<text x="854.4" y="314.6" textLength="67.2" fill="#939EAC">91.8 ms</text>
+<path d="M422.4 320V330H748.8V320Z" fill="#B0ABFF" opacity=".42"/>
 <text x="48" y="354.6" textLength="57.6" fill="#F0F4F8" font-weight="700">actual</text>
-<path d="M124.8 360V350H307.2V355H384V360Z" fill="#B4F04E"/>
-<path d="M566.4 360V350H614.4V360Z" fill="#B4F04E"/>
-<path d="M619.2 344V356M619.2 350H624" fill="none" stroke="#939EAC" stroke-width="1.3"/>
-<path d="M624 350H633.6" fill="none" stroke="#939EAC" stroke-width="1.3"/>
-<text x="643.2" y="354.6" textLength="67.2" fill="#F0F4F8" font-weight="700">31.3 ms</text>
-<text x="720" y="354.6" textLength="57.6" fill="#939EAC">hidden</text>
-<path d="M787.2 350H806.4" fill="none" stroke="#939EAC" stroke-width="1.3"/>
+<path d="M124.8 360V350H345.6V355H422.4V360Z" fill="#B4F04E"/>
+<path d="M585.6 360V350H652.8V360Z" fill="#B4F04E"/>
+<path d="M657.6 344V356M657.6 350H662.4" fill="none" stroke="#939EAC" stroke-width="1.3"/>
+<path d="M662.4 350H691.2" fill="none" stroke="#939EAC" stroke-width="1.3"/>
+<text x="700.8" y="354.6" textLength="67.2" fill="#F0F4F8" font-weight="700">22.0 ms</text>
+<path d="M777.6 350H806.4" fill="none" stroke="#939EAC" stroke-width="1.3"/>
 <path d="M811.2 344V356M811.2 350H806.4" fill="none" stroke="#939EAC" stroke-width="1.3"/>
-<text x="854.4" y="354.6" textLength="67.2" fill="#F0F4F8" font-weight="700">75.3 ms</text>
-<path d="M182.4 360V370H566.4V360Z" fill="#B0ABFF"/>
-<text x="585.6" y="374.6" textLength="48" fill="#939EAC">Metal</text>
-<text x="643.2" y="374.6" textLength="67.2">59.6 ms</text>
-<text x="720" y="374.6" fill="#768394">·</text>
-<text x="739.2" y="374.6" textLength="28.8">52%</text>
-<text x="777.6" y="374.6" textLength="57.6" fill="#939EAC">hidden</text>
-<text x="873.6" y="374.6" textLength="48" fill="#F0F4F8" font-weight="700">1.42×</text>
-<text x="124.8" y="394.6" textLength="38.4">27.5</text>
-<text x="307.2" y="394.6" textLength="38.4">11.2</text>
-<text x="384" y="394.6" textLength="38.4">28.4</text>
-<text x="566.4" y="394.6" textLength="28.8">8.2</text>
-<text x="604.8" y="394.6" textLength="19.2" fill="#939EAC">ms</text>
+<text x="854.4" y="354.6" textLength="67.2" fill="#F0F4F8" font-weight="700">69.8 ms</text>
+<path d="M259.2 360V370H585.6V360Z" fill="#B0ABFF"/>
+<text x="604.8" y="374.6" textLength="48" fill="#939EAC">Metal</text>
+<text x="662.4" y="374.6" textLength="67.2">43.4 ms</text>
+<text x="739.2" y="374.6" fill="#768394">·</text>
+<text x="758.4" y="374.6" textLength="28.8">51%</text>
+<text x="796.8" y="374.6" textLength="57.6" fill="#939EAC">hidden</text>
+<text x="873.6" y="374.6" textLength="48" fill="#F0F4F8" font-weight="700">1.31×</text>
+<text x="124.8" y="394.6" textLength="38.4">29.7</text>
+<text x="345.6" y="394.6" textLength="38.4">10.3</text>
+<text x="422.4" y="394.6" textLength="38.4">21.4</text>
+<text x="585.6" y="394.6" textLength="28.8">8.4</text>
+<text x="624" y="394.6" textLength="19.2" fill="#939EAC">ms</text>
 <text x="48" y="434.6" textLength="57.6" fill="#939EAC">guards</text>
 <text x="124.8" y="434.6" textLength="38.4" fill="#939EAC">swap</text>
 <text x="172.8" y="434.6" textLength="124.8" fill="#768394">unmonitored ·</text>
@@ -119,7 +120,7 @@
 <text x="384" y="434.6" textLength="105.6">0 overflows</text>
 <text x="499.2" y="434.6" fill="#768394">·</text>
 <text x="518.4" y="434.6" textLength="38.4" fill="#939EAC">host</text>
-<text x="566.4" y="434.6" textLength="240">RSS 2.7 GiB · engram nvme</text>
+<text x="566.4" y="434.6" textLength="240">RSS 3.2 GiB · engram nvme</text>
 <text x="38.4" y="454.6" textLength="508.8" fill="#939EAC">q quit · p pause · v view · r rows · t theme · ? keys</text>
 <text x="604.8" y="454.6" textLength="48" fill="#939EAC">stats</text>
 <text x="662.4" y="454.6">✓</text>
@@ -134,5 +135,5 @@
 <text x="912" y="454.6">✓</text>
 </g>
 <rect x="20" y="472" width="920" height="24" rx="4" fill="#07080A"/>
-<text x="480" y="488" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.2" fill="#939EAC">8/8 exact parity · 2× RTX 6000 Max-Q + 2× 512G Ultra (TB5 RDMA v2) · C=1 142.1 → C=16 284.1 tok/s</text>
+<text x="480" y="488" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.2" fill="#939EAC">8/8 exact parity · 2× RTX PRO 6000 + 2× 512G Ultra (25G+ TB5 NIC + TB5 RDMA) · C=1 150.5 → C=16 376.0 tok/s</text>
 </svg>

@@ -329,28 +329,8 @@
       "prefill_32k_ptx_bf16_util_pct": 25.41,
       "prefill_32k_ptx_fp8_util_pct": 12.71,
       "prefill_32k_cublaslt_bf16_util_pct": 37.39,
-      "ours_over_vllm": {
-        "cold_pf_8k": 0.6868,
-        "cold_pf_32k": 0.818,
-        "cold_pf_128k": 0.8179,
-        "decode_short_undrafted_256": 1.0609,
-        "decode_short_undrafted_pooled": 1.0616,
-        "decode_128k_undrafted": 0.9415,
-        "decode_short_mtp1_vs_vllm_mtp3": 1.2805,
-        "decode_128k_mtp1_vs_vllm_mtp3": 0.8437
-      },
-      "ours_over_sglang": {
-        "cold_pf_8k": 0.7551,
-        "cold_pf_32k": 0.8889,
-        "cold_pf_128k": 0.8795,
-        "decode_short_undrafted_256": 1.0811,
-        "decode_128k_undrafted": 0.9708,
-        "decode_short_dflash2_256": 1.782,
-        "decode_short_dflash2_pooled": 1.5576,
-        "decode_128k_dflash2": 0.7636
-      },
       "waivers": [],
-      "note": "0.2.0 roofline PASS (0 waivers): undrafted decode 180.43 tok/s (63.45% DRAM util >= 40% roofline floor; 1.06x vLLM / 1.08x SGLang), 32K cold prefill 18506.43 tok/s (37.39% cuBLASLt BF16 >= 15% roofline floor; 0.82x vLLM / 0.89x SGLang), Adaptive DFlash2 350.11 pooled / 400.53 short256 (1.78x SGLang DFlash2)."
+      "note": "0.2.0 roofline PASS (0 waivers): undrafted decode 180.43 tok/s (63.45% DRAM util >= 40% roofline floor), 32K cold prefill 18506.43 tok/s (37.39% cuBLASLt BF16 >= 15% roofline floor), Adaptive DFlash2 350.11 pooled / 400.53 short256."
     },
     "memory": {
       "swap_mb": 0.0,
