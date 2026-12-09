@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (`685B` / `37B` Active, MXFP4)
 
-Complete HybridAFD `v0.2.1` deployment, benchmark, and parity guide for [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017).
+Complete HybridAFD `v0.2.2` deployment, benchmark, and parity guide for [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017).
 
 ---
 
@@ -70,7 +70,7 @@ Adjust `--local-layers` (`20`, `10`, `0`, `25`, or `8`) to match the hardware pr
 
 ---
 
-## 4. Certified `v0.2.1` Hardware Profiles & Benchmarks (`5` Verified Setups)
+## 4. Certified `v0.2.2` Hardware Profiles & Benchmarks (`5` Verified Setups)
 
 Every row links directly to its exported SVG summary card and Roofline-verified JSON receipt (empirical DRAM/wire/DVFS roofline + concurrency scaling + warm-prefix cache bounds validated by [`bench/validate_receipts.py`](../../bench/validate_receipts.py)). All runs use **Async-NVMe Engram** (`<= 5.8 GiB` host RSS) with 0 MB macOS swap growth (`0.00 MB` Δswap) on lossless BF16 TCP wire. For `25G+ TB5 NIC` / `25GbE–100GbE` Mac + Linux fabric tuning, see [High-Speed Fabric Guide](../HIGH_SPEED_FABRIC.md). *Concurrency prompt-set note:* every row uses end-to-end wall throughput (`total_out_tokens / wall_s`), but the `v0.2.1` `25G+ TB5 NIC` profile uses balanced `256`-token technical concurrency prompts (`agg_method: "wall"`) whereas the `v0.2.0` profiles used the original `128`-token mixed prompts — concurrency columns are not directly cross-comparable across prompt sets.
 
