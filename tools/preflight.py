@@ -533,6 +533,14 @@ def check_privacy_and_size(
                         {"file": rel, "line": lineno, "kind": "private_lan_ip", "match": ip}
                     )
             for m in RE_MDNS_HOST.finditer(line):
+                # Ignore struct field accesses on `.local` identifiers in native code (preflight:allow)
+                # (still flag `.local` inside string literals or any `.lan` hostname).
+                if (
+                    m.group(0).lower().endswith(".local")
+                    and Path(rel).suffix in KERNEL_SUFFIXES
+                    and not re.search(r"""["'][^"']*""" + re.escape(m.group(0)), line)
+                ):
+                    continue
                 privacy_violations.append(
                     {"file": rel, "line": lineno, "kind": "local_mdns_host", "match": m.group(0)}
                 )
@@ -1045,7 +1053,7 @@ def _verify_public_catalog_kernel_consistency(repo_root: Path) -> list[str]:
             if (
                 rel_t.startswith("tuning/defaults_")
                 and rel_t.endswith(".json")
-                and (q_emb := rel_t.removeprefix("tuning/defaults_").removesuffix(".json")) in ("nvfp4", "fp8", "bf16")
+                and (q_emb := rel_t.removeprefix("tuning/defaults_").removesuffix(".json")) in ("nvfp4", "mxfp8", "fp8", "bf16")
                 and q_emb not in kd
                 and (repo_root / "metal" / "kernels" / f"{q_emb}_moe.metal").is_file()
             ):

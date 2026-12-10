@@ -47,7 +47,11 @@ META_FILES = (
 )
 
 
-def is_routed_expert_tensor(tensor_name: str, local_layers: int) -> tuple[bool, int | None]:
+def is_routed_expert_tensor(
+    tensor_name: str,
+    local_layers: int,
+    local_layer_set: set[int] | None = None,
+) -> tuple[bool, int | None]:
     """Return (is_remote_routed_expert, layer_idx) for a given weight tensor name."""
     m = LAYER_RE.search(tensor_name)
     if not m:
@@ -55,7 +59,8 @@ def is_routed_expert_tensor(tensor_name: str, local_layers: int) -> tuple[bool, 
     layer_idx = int(m.group(1))
     rest = "." + m.group(2)
     is_routed = any(marker in rest for marker in ROUTED_EXPERT_MARKERS)
-    if is_routed and layer_idx >= local_layers:
+    is_local = (layer_idx in local_layer_set) if local_layer_set is not None else (layer_idx < local_layers)
+    if is_routed and not is_local:
         return True, layer_idx
     return False, layer_idx
 
@@ -65,6 +70,7 @@ def plan_role_shards(
     role: str,
     local_layers: int = 20,
     include_meta: bool = True,
+    local_layer_set: set[int] | None = None,
 ) -> dict[str, Any]:
     """Compute exact minimal safetensors shard filenames for a Hybrid AFD role."""
     if role not in ("mac-moe", "rtx-coordinator", "full"):
@@ -78,7 +84,7 @@ def plan_role_shards(
     rtx_tensors = 0
 
     for tname, shard in weight_map.items():
-        remote_exp, _ = is_routed_expert_tensor(tname, local_layers)
+        remote_exp, _ = is_routed_expert_tensor(tname, local_layers, local_layer_set=local_layer_set)
         if remote_exp:
             mac_shards.add(shard)
             remote_expert_tensors += 1
