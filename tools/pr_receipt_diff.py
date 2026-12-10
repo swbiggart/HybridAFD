@@ -462,8 +462,17 @@ def check_fingerprint_restamp(
         return None
     cand_mt = candidate.get("metrics") or {}
     base_mt = base.get("metrics") or {}
-    # Flag restamp if ANY non-empty section present in both old and new receipts is byte-identical.
-    section_keys = ("c1", "concurrency", "breakdown", "context", "long_context")
+    # Flag restamp if ANY non-empty section OR carried-over secondary metric subfield present in both old and new receipts is byte-identical.
+    section_keys = (
+        "c1",
+        "concurrency",
+        "breakdown",
+        "context",
+        "long_context",
+        "telemetry",
+        "concurrency_stats",
+        "context_128k_cold",
+    )
     identical_sections: list[str] = []
     for k in section_keys:
         cv = cand_mt.get(k)
@@ -472,6 +481,86 @@ def check_fingerprint_restamp(
             continue
         if cv == bv:
             identical_sections.append(k)
+
+    # Also detect carried-over measurement/version-bearing parity summary or copy-rewrite SHA when fingerprints changed
+    _PARITY_SUMMARY_MEASURED_TOKENS = ("tok/s", "v0.", "sha=", "dspark=", "mtp=", "copy-rewrite", "swap", "delta", "8/8", "9/9", "10/10")
+    cand_opt = cand_mt.get("opt_in_drafter") if isinstance(cand_mt.get("opt_in_drafter"), dict) else {}
+    base_opt = base_mt.get("opt_in_drafter") if isinstance(base_mt.get("opt_in_drafter"), dict) else {}
+    for par_prefix, cand_par, base_par in (
+        ("parity", cand_mt.get("parity"), base_mt.get("parity")),
+        ("parity", candidate.get("parity"), base.get("parity")),
+        ("opt_in_drafter.parity", cand_opt.get("parity"), base_opt.get("parity")),
+    ):
+        if not isinstance(cand_par, dict) or not isinstance(base_par, dict):
+            continue
+        csum = cand_par.get("summary")
+        if (
+            isinstance(csum, str)
+            and csum
+            and csum == base_par.get("summary")
+            and any(tok in csum.lower() for tok in _PARITY_SUMMARY_MEASURED_TOKENS)
+        ):
+            if f"{par_prefix}.summary" not in identical_sections:
+                identical_sections.append(f"{par_prefix}.summary")
+        for sha_k in ("copy_rewrite_sha256_16", "copy_rewrite_sha256"):
+            if cand_par.get(sha_k) and cand_par.get(sha_k) == base_par.get(sha_k):
+                if f"{par_prefix}.{sha_k}" not in identical_sections:
+                    identical_sections.append(f"{par_prefix}.{sha_k}")
+
+    # Subfield-level carried-metric detection (catches partial .update() merges across releases)
+    cand_c1 = cand_mt.get("c1") if isinstance(cand_mt.get("c1"), dict) else {}
+    base_c1 = base_mt.get("c1") if isinstance(base_mt.get("c1"), dict) else {}
+    for subk in (
+        "copy_rewrite_verification",
+        "copy_rewrite_tok_s",
+        "copy_rewrite_sha256_16",
+        "copy_rewrite_sha256",
+        "draft_stats",
+        "json_tok_s",
+        "short_256_tok_s",
+        "undrafted_short_256_tok_s",
+    ):
+        if subk in cand_c1 and subk in base_c1 and cand_c1[subk] is not None and cand_c1[subk] == base_c1[subk]:
+            identical_sections.append(f"c1.{subk}")
+
+    cand_opt_c1 = cand_opt.get("c1") if isinstance(cand_opt.get("c1"), dict) else {}
+    base_opt_c1 = base_opt.get("c1") if isinstance(base_opt.get("c1"), dict) else {}
+    for subk in ("copy_rewrite_tok_s", "copy_rewrite_sha256", "copy_rewrite_sha256_16", "json_tok_s", "short_256_tok_s"):
+        if subk in cand_opt_c1 and subk in base_opt_c1 and cand_opt_c1[subk] is not None and cand_opt_c1[subk] == base_opt_c1[subk]:
+            identical_sections.append(f"opt_in_drafter.c1.{subk}")
+    if cand_opt.get("draft_stats") and cand_opt.get("draft_stats") == base_opt.get("draft_stats"):
+        identical_sections.append("opt_in_drafter.draft_stats")
+
+    # Carried-over C=1 host RSS subfield (present on legacy v0.2.x DeepSeek receipts, not re-captured on v0.3.0)
+    cand_mem = cand_mt.get("memory") if isinstance(cand_mt.get("memory"), dict) else {}
+    base_mem = base_mt.get("memory") if isinstance(base_mt.get("memory"), dict) else {}
+    if (
+        cand_mem.get("host_rss_c1_gib") is not None
+        and base_mem.get("host_rss_c1_gib") is not None
+        and cand_mem["host_rss_c1_gib"] == base_mem["host_rss_c1_gib"]
+    ):
+        identical_sections.append("memory.host_rss_c1_gib")
+
+    for ctx_prefix, c_ctx, b_ctx in (
+        ("context", cand_mt.get("context"), base_mt.get("context")),
+        ("opt_in_drafter.context", cand_opt.get("context"), base_opt.get("context")),
+    ):
+        if isinstance(c_ctx, dict) and isinstance(b_ctx, dict):
+            carried_dec: list[str] = []
+            present_dec = 0
+            for tier_k, tv in c_ctx.items():
+                btv = b_ctx.get(tier_k)
+                if not isinstance(tv, dict) or not isinstance(btv, dict):
+                    continue
+                for fk in ("cold_decode_tok_s", "warm_decode_tok_s"):
+                    cv_f = tv.get(fk)
+                    bv_f = btv.get(fk)
+                    if isinstance(cv_f, (int, float)) and not isinstance(cv_f, bool):
+                        present_dec += 1
+                        if isinstance(bv_f, (int, float)) and not isinstance(bv_f, bool) and cv_f == bv_f:
+                            carried_dec.append(f"{ctx_prefix}.{tier_k}.{fk}")
+            if len(carried_dec) >= 2:
+                identical_sections.extend(carried_dec)
     if identical_sections:
         fields_lbl = ", ".join(changed_fields)
         return {

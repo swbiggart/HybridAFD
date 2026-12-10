@@ -465,8 +465,19 @@ def run_prefill_pair(
     doc = build_prefill_document(prefill_cfg, target_tokens, nonce=nonce)
     max_tokens = int(prefill_cfg.get("max_tokens", 64))
 
-    def _ask(question: str) -> dict[str, Any]:
-        body: dict[str, Any] = {
+    def _ask(question: str, *, use_completions: bool = False) -> dict[str, Any]:
+        if use_completions:
+            body: dict[str, Any] = {
+                "model": model_id,
+                "prompt": f"{doc}\n\nQuestion: {question}\nAnswer:",
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "seed": 42,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            return stream_openai(f"{base_url}/v1/completions", body, api_key=api_key, timeout=900.0)
+        body = {
             "model": model_id,
             "messages": [
                 {"role": "system", "content": doc},
@@ -482,10 +493,15 @@ def run_prefill_pair(
             body["chat_template_kwargs"] = {"enable_thinking": False}
         return stream_openai(f"{base_url}/v1/chat/completions", body, api_key=api_key, timeout=900.0)
 
+    use_completions = False
     cold = _ask(prefill_cfg["cold_question"])
-    warm = _ask(prefill_cfg["warm_question"])
+    if not cold.get("ok") and "normalized added tokens" in str(cold.get("error", "")):
+        use_completions = True
+        cold = _ask(prefill_cfg["cold_question"], use_completions=True)
+    warm = _ask(prefill_cfg["warm_question"], use_completions=use_completions)
     out: dict[str, Any] = {
         "label": label.upper(),
+        "endpoint": "/v1/completions" if use_completions else "/v1/chat/completions",
         "target_tokens": target_tokens,
         "prompt_tokens": cold.get("prompt_tokens", 0),
         "cold_ttft_s": cold.get("ttft_s"),
