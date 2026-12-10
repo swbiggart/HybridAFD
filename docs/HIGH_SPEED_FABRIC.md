@@ -14,7 +14,7 @@ Every example below uses RFC 5737 documentation addresses (`203.0.113.0/30`); su
 
 | Fabric Path | Link Class (`--link-class`) | Typical `8 KB` TCP RTT | Sustained Single-Stream TCP | Notes |
 |---|---|---:|---:|---|
-| **Linux ↔ Mac (`25G+ TB5 NIC`: ConnectX-5/6/7 via TB5 PCIe)** | `tb5_pcie_100gbe` | `~85 µs` (`< 100 µs`) | `~21–28.5 Gbps` (`~2.6–3.5 GB/s`) | Bounded by Thunderbolt 5 PCIe Gen4×4 (`64 Gbps` raw) and macOS `AppleEthernetMLX5` DriverKit userspace CPU ceiling (`MTU 2034` max), not QSFP28 wire rate. |
+| **Linux ↔ Mac (`25G+ TB5 NIC`: ConnectX-5/6/7 via TB5 PCIe)** | `tb5_pcie_100gbe` | `~133 µs` (`< 150 µs` ping) | `~21–28.5 Gbps` (`~2.6–3.5 GB/s`) | Bounded by Thunderbolt 5 PCIe Gen4×4 (`64 Gbps` raw) and macOS `AppleEthernetMLX5` DriverKit userspace CPU ceiling (`MTU 2034` max), not QSFP28 wire rate. |
 | **Linux ↔ Linux / Native PCIe `100GbE`** | `100gbe` | `~60 µs` | `~88–94 Gbps` (`~11.0 GB/s`) | Kernel `mlx5_core` with `MTU 9000` jumbo frames. |
 | **Native PCIe `25GbE` (SFP28)** | `25gbe` | `~95 µs` | `~22–24 Gbps` (`~2.7–3.0 GB/s`) | Direct SFP28 DAC or `25GbE` switch port (`MTU 9000` or `1500`). |
 
@@ -22,7 +22,7 @@ Every example below uses RFC 5737 documentation addresses (`203.0.113.0/30`); su
 
 On `2× Mac Studio` `EP=2` (`DeepSeek-V4.1-Flash`), pairing **one `25G+ TB5 NIC` link (ConnectX-5 over TB5 PCIe)** between the GPU host and Rank 0 Mac with **`4×` Thunderbolt 5 RDMA** between Rank 0 and Rank 1 Macs combines two structural advantages:
 
-1. **Lower wire latency & higher ingress bandwidth:** A single ConnectX-5 link over TB5 PCIe delivers `~85 µs` RTT and `~21–28.5 Gbps` (`~2.6–3.5 GB/s`) sustained TCP throughput into Rank 0 — roughly `2.5×` the bandwidth of `10GbE` — keeping prefill and high-concurrency decode off the wire bottleneck.
+1. **Lower wire latency & higher ingress bandwidth:** A single ConnectX-5 link over TB5 PCIe delivers `~133 µs` ping RTT and `~21–28.5 Gbps` (`~2.6–3.5 GB/s`) sustained TCP throughput into Rank 0 — roughly `2.5×` the bandwidth of `10GbE` — keeping prefill and high-concurrency decode off the wire bottleneck.
 2. **Single reduced `BF16` return payload:** With `4× 80 Gbps` TB5 RDMA between the two Macs (`--link-topology single_100gbe`), the workers reduce expert outputs locally over RDMA and return a single lossless `BF16` tensor to the GPU coordinator (unlike `dual_10gbe_striped`, where both Mac ranks transmit unreduced `FP32` partials for exact host-side reduction).
 
 Launch CLI aliases map cleanly onto the `AFD_PROTO_VERSION = 1` wire contract while preserving honest telemetry in `./hybridafd monitor`:
@@ -140,7 +140,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.hybridafd.fabric-sysc
 
 ### 2.6 Single-Port DriverKit CPU Ceiling
 
-Because `AppleEthernetMLX5` runs as a macOS DriverKit userspace service rather than an in-kernel RDMA stack, single-stream TCP throughput plateaus around **`21–28.5 Gbps` (`~2.6–3.5 GB/s`)** with **`~85 µs` `8 KB` RTT** even on a `100GBase-CR4` link. This is expected and healthy — HybridAFD decode sends small `4–64 KiB` BF16 activation frames where `~85 µs` RTT and `> 20 Gbps` burst bandwidth keep wire overhead far below Metal MoE compute.
+Because `AppleEthernetMLX5` runs as a macOS DriverKit userspace service rather than an in-kernel RDMA stack, single-stream TCP throughput plateaus around **`21–28.5 Gbps` (`~2.6–3.5 GB/s`)** with **`~133 µs` ICMP ping RTT** even on a `100GBase-CR4` link. This is expected and healthy — HybridAFD decode sends small `4–64 KiB` BF16 activation frames where `~133 µs` RTT and `> 20 Gbps` burst bandwidth keep wire overhead far below Metal MoE compute.
 
 ---
 
@@ -273,6 +273,6 @@ ping -c 5 -M do -s 2006 203.0.113.2
    - **Expected:** `0% packet loss` with `2006`-byte DF payloads. Sending `-s 2007` (`2035` bytes) should fail with `Message too long` on macOS, confirming `2034` is active end-to-end.
 
 3. **Target live sanity numbers** (via `./hybridafd tune --worker 203.0.113.2:29950 --dry-run` or `iperf3` / `netperf`):
-   - **`8 KB` TCP RTT (p50):** **`< 100 µs`** (typically `~80–90 µs` on Mac TB5 PCIe ConnectX-5 ↔ Linux; `~55–65 µs` native PCIe `100GbE`).
+   - **ICMP ping RTT (p50):** **`< 150 µs`** (typically `~130–145 µs` on Mac TB5 PCIe ConnectX-5 ↔ Linux; `~55–65 µs` native PCIe `100GbE`).
    - **Single-stream TCP throughput:** **`> 20 Gbps`** (`~21–28.5 Gbps` on macOS `AppleEthernetMLX5`; `> 85 Gbps` native Linux-to-Linux `100GbE`).
    - **macOS swap & wired limit:** `0.00 MB` swap, `iogpu.wired_limit_mb = 0`.

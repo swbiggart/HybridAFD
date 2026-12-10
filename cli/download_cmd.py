@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
 
-from cli.catalog import Catalog, model_backbone_layers, model_layer_stats, model_local_layer_bounds
+from cli.catalog import (
+    Catalog,
+    model_backbone_layers,
+    model_layer_stats,
+    model_local_layer_bounds,
+    resolve_effective_local_layers,
+)
 from cli.errors import HybridAFDError
 from slicer.slice import plan_role_shards
 
@@ -78,30 +84,35 @@ def list_repo_safetensors(repo: str) -> list[str]:
 def resolve_role_shards_from_index(
     model: dict[str, Any],
     role: str,
-    local_layers: int,
+    local_layers: int | None,
     index_data: dict[str, Any],
+    local_layer_mask: str | None = None,
 ) -> dict[str, Any]:
     """Resolve exact minimal safetensors shard filenames from `model.safetensors.index.json`."""
-    stats = model_layer_stats(model, local_layers)
-    backbone_layers = stats["backbone_layers"]
-    min_k, max_k = model_local_layer_bounds(model)
-    if local_layers < min_k or local_layers > max_k:
-        raise HybridAFDError(
-            "ERR_INVALID_ARGS",
-            f"--local-layers {local_layers} out of engine-supported range [{min_k}, {max_k}] for {model['slug']}.",
-        )
+    eff = resolve_effective_local_layers(model, local_layers, local_layer_mask)
+    backbone_layers = eff["backbone_layers"]
+    eff_local_layers = eff["local_layers"]
+    eff_mask = eff["local_layer_mask"]
+    local_set = set(eff["local_layer_indices"]) if eff_mask is not None else None
     slicer_role = "mac-moe" if role == "mac" else "rtx-coordinator"
-    sp = plan_role_shards(index_data, role=slicer_role, local_layers=local_layers, include_meta=True)
+    sp = plan_role_shards(
+        index_data,
+        role=slicer_role,
+        local_layers=eff_local_layers,
+        include_meta=True,
+        local_layer_set=local_set,
+    )
     shards = list(sp["shards"])
     if not shards:
         raise HybridAFDError(
             "ERR_WEIGHTS_MISMATCH",
-            f"0 weight shards matched for {model['slug']} (role={role}, local_layers={local_layers}).",
-            fix="Check `--local-layers` and `model.safetensors.index.json` tensor naming.",
+            f"0 weight shards matched for {model['slug']} (role={role}, local_layers={eff_local_layers}, mask={eff_mask}).",
+            fix="Check `--local-layers` / `--local-layer-mask` and `model.safetensors.index.json` tensor naming.",
             details={
                 "model": model["slug"],
                 "role": role,
-                "local_layers": local_layers,
+                "local_layers": eff_local_layers,
+                "local_layer_mask": eff_mask,
                 "total_shards": sp["total_shards"],
                 "matched_shards": 0,
             },
@@ -109,9 +120,6 @@ def resolve_role_shards_from_index(
 
     est_gib = sp["est_role_gib"]
     engram_gib = float(model.get("engram_gib") or 0.0)
-    total_gib = float(model["total_gib"])
-    per_layer = float(model["per_layer_gib"])
-    mac_per_layer = float(model.get("mac_per_layer_gib") or per_layer)
     base_coord = float(model["base_coord_gib"])
     if role == "mac" and engram_gib > 0.0:
         # Engram shards (e.g. two 94.4 GiB shards on DeepSeek-V4.1-Flash) skew equal-shard-size ratios.
@@ -120,16 +128,16 @@ def resolve_role_shards_from_index(
         selected_set = set(shards)
         has_engram = any("engram" in str(k).lower() and v in selected_set for k, v in wm.items())
         if not has_engram:
-            est_gib = round(stats["remote_moe_layers"] * mac_per_layer, 1)
+            est_gib = round(eff["remote_moe_gib"], 1)
     if est_gib is None:
         est_gib = round(
-            (stats["remote_moe_layers"] * mac_per_layer)
+            eff["remote_moe_gib"]
             if role == "mac"
-            else (base_coord + stats["local_moe_layers"] * per_layer),
+            else (base_coord + eff["local_moe_gib"]),
             1,
         )
     if role == "gpu" and model["slug"] == "deepseek-v41-flash":
-        prepared_gib = base_coord + stats["local_moe_layers"] * per_layer + engram_gib
+        prepared_gib = base_coord + eff["local_moe_gib"] + engram_gib
         staging_gib = round(float(est_gib) + prepared_gib, 1)
     else:
         staging_gib = round(float(est_gib), 1)
@@ -138,11 +146,12 @@ def resolve_role_shards_from_index(
     return {
         "repo": model["upstream_repo"],
         "role": role,
-        "local_layers": local_layers,
+        "local_layers": eff_local_layers,
+        "local_layer_mask": eff_mask,
         "backbone_layers": backbone_layers,
-        "local_moe_layers": stats["local_moe_layers"],
-        "remote_moe_layers": stats["remote_moe_layers"],
-        "remote_layers": stats["remote_moe_layers"],
+        "local_moe_layers": eff["local_moe_layers"],
+        "remote_moe_layers": eff["remote_moe_layers"],
+        "remote_layers": eff["remote_moe_layers"],
         "resolution": "index_weight_map",
         "total_shards": sp["total_shards"],
         "selected_shard_count": len(shards),
@@ -155,9 +164,12 @@ def resolve_role_shards_from_index(
         "note": (
             f"Index-resolved role slice ({len(shards)}/{sp['total_shards']} shards): "
             + (
-                f"remote routed experts for backbone layers >= {local_layers} ({stats['remote_moe_layers']} MoE layers)."
+                f"remote routed experts for {eff['remote_moe_layers']} MoE layers"
+                + (f" (complement of mask {eff_mask})." if eff_mask else f" (>= {eff_local_layers}).")
                 if role == "mac"
-                else f"metadata + backbone + local layers < {local_layers} ({stats['local_moe_layers']} MoE layers) + remote attention/router/shared."
+                else f"metadata + backbone + {eff['local_moe_layers']} local MoE layers"
+                + (f" (mask {eff_mask})" if eff_mask else f" (< {eff_local_layers})")
+                + " + remote attention/router/shared."
             )
         ),
     }
@@ -611,16 +623,14 @@ def run_download_cmd(
             "command": cli_cmd,
         }
 
-    local_layers = int(
-        args.local_layers if args.local_layers is not None else model.get("default_local_layers", 0)
+    eff = resolve_effective_local_layers(
+        model,
+        getattr(args, "local_layers", None),
+        getattr(args, "local_layer_mask", None),
     )
-    stats = model_layer_stats(model, local_layers)
-    min_k, max_k = model_local_layer_bounds(model)
-    if local_layers < min_k or local_layers > max_k:
-        raise HybridAFDError(
-            "ERR_INVALID_ARGS",
-            f"--local-layers {local_layers} out of engine-supported range [{min_k}, {max_k}] for {model['slug']}.",
-        )
+    local_layers = eff["local_layers"]
+    local_layer_mask = eff["local_layer_mask"]
+    stats = eff
 
     # Offline validation path — zero HF calls!
     if getattr(args, "weights", None):
@@ -668,21 +678,22 @@ def run_download_cmd(
         total_gib = float(model["total_gib"])
         engram_gib = float(model.get("engram_gib") or 0.0)
         if role == "mac":
-            est_gib = round(stats["remote_moe_layers"] * mac_per_layer, 1)
+            est_gib = round(stats["remote_moe_gib"], 1)
             staging_gib = est_gib
         elif model["slug"] == "deepseek-v41-flash":
             # HF layer shards mix attention + routed experts, so GPU role pulls the full HF checkpoint
             # before slicer/prepare_dsv41_gpu.py extracts the K-layer GPU slice + 188.8 GiB Engram bins.
             est_gib = round(total_gib, 1)
-            prepared_gib = base_coord + stats["local_moe_layers"] * per_layer + engram_gib
+            prepared_gib = base_coord + stats["local_moe_gib"] + engram_gib
             staging_gib = round(total_gib + prepared_gib, 1)
         else:
-            est_gib = round(base_coord + stats["local_moe_layers"] * per_layer, 1)
+            est_gib = round(base_coord + stats["local_moe_gib"], 1)
             staging_gib = est_gib
         plan = {
             "repo": repo,
             "role": role,
             "local_layers": local_layers,
+            "local_layer_mask": local_layer_mask,
             "backbone_layers": stats["backbone_layers"],
             "local_moe_layers": stats["local_moe_layers"],
             "remote_moe_layers": stats["remote_moe_layers"],
@@ -751,7 +762,9 @@ def run_download_cmd(
             )
 
     # 4. Resolve exact shards from weight_map (hard errors on 0 matching shards!)
-    plan = resolve_role_shards_from_index(model, role, local_layers, loaded_index)
+    plan = resolve_role_shards_from_index(
+        model, role, getattr(args, "local_layers", None), loaded_index, local_layer_mask=local_layer_mask
+    )
     cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, plan["include"], plan["exclude"])
 
     if dry_run:
@@ -767,6 +780,11 @@ def run_download_cmd(
         }
         if model["slug"] == "deepseek-v41-flash" and role == "gpu":
             res_dry["prepare_commands"] = _dsv41_prepare_commands(target_dir, local_layers)
+        elif model["slug"].startswith("inkling2-"):
+            mask_flag = f"--local-layer-mask {local_layer_mask}" if local_layer_mask else f"--local-layers {local_layers}"
+            res_dry["prepare_commands"] = [
+                f"python3 slicer/prepare_inkling2.py --src {target_dir} --dst {target_dir}-prepared --role {role} {mask_flag}"
+            ]
         return res_dry
 
     return _execute_shard_download(

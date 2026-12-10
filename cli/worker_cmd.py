@@ -20,7 +20,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from cli.catalog import Catalog, REPO_ROOT, model_layer_stats, model_local_layer_bounds
+from cli.catalog import (
+    Catalog,
+    REPO_ROOT,
+    model_layer_stats,
+    model_local_layer_bounds,
+    resolve_effective_local_layers,
+)
 from cli.download_cmd import validate_local_weights
 from cli.errors import HybridAFDError
 from cli.ports import DEFAULT_RDMA_PORT, DEFAULT_WORKER_PORT
@@ -162,6 +168,7 @@ def build_worker_argv(
     binary: Path,
     weights_dir: Path,
     local_layers: int,
+    local_layer_mask: str | None = None,
     bind_ip: str,
     port: int,
     allow_peer: str | None,
@@ -195,11 +202,13 @@ def build_worker_argv(
         argv = [
             str(binary),
             "--ckpt", str(weights_dir),
-            "--start-layer", str(local_layers),
+            "--start-layer", "0" if local_layer_mask else str(local_layers),
             "--fp4-mode", fp4_mode,
             "--bind", bind_ip,
             "--port", str(port),
         ]
+        if local_layer_mask:
+            argv.extend(["--local-layer-mask", local_layer_mask])
 
     if tuning_path is not None and tuning_path.exists():
         argv.extend(["--tuning", str(tuning_path)])
@@ -519,21 +528,17 @@ def run_worker_cmd(
             "--rank1-local-layers requires 2 local GPUs (--gpus 2).",
         )
 
-    stats = model_layer_stats(model, local_layers, rank1_local_layers)
-    backbone_layers = stats["backbone_layers"]
-    remote_start_layer = stats["remote_start_layer"]
-    remote_layers = stats["remote_moe_layers"]
-    min_k, max_k = model_local_layer_bounds(model)
-    if local_layers < min_k or remote_start_layer > max_k:
-        raise HybridAFDError(
-            "ERR_INVALID_ARGS",
-            f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} out of engine-supported range [{min_k}, {max_k}] for {slug}.",
-        )
-    if remote_start_layer >= backbone_layers or remote_layers < 1:
-        raise HybridAFDError(
-            "ERR_INVALID_ARGS",
-            f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} must leave at least 1 remote MoE layer on Mac (backbone 0..{backbone_layers - 1}).",
-        )
+    eff = resolve_effective_local_layers(
+        model,
+        raw_local_layers,
+        getattr(args, "local_layer_mask", None),
+        rank1_local_layers,
+    )
+    local_layers = eff["local_layers"]
+    local_layer_mask = eff["local_layer_mask"]
+    backbone_layers = eff["backbone_layers"]
+    remote_start_layer = eff["remote_start_layer"]
+    remote_layers = eff["remote_moe_layers"]
 
     ep_world_raw = getattr(args, "ep_world", None)
     if ep_world_raw is None and lock_defaults.get("ep_world") is not None and slug == "deepseek-v41-flash":
@@ -570,8 +575,11 @@ def run_worker_cmd(
         raise HybridAFDError("ERR_INVALID_ARGS", f"--ep-rank {ep_rank} out of range for --ep-world {ep_world}.")
     if is_dual_striped and ep_world != 2:
         raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology {link_topology} requires --ep-world 2.")
-    if ep_world == 2 and slug != "deepseek-v41-flash":
-        raise HybridAFDError("ERR_INVALID_ARGS", f"--ep-world 2 is currently supported for deepseek-v41-flash (got {slug}).")
+    if ep_world == 2 and slug not in ("deepseek-v41-flash", "inkling2-small-nvfp4", "ergo-1.1t-mxfp4"):
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--ep-world 2 is currently supported for deepseek-v41-flash, inkling2-small-nvfp4, and ergo-1.1t-mxfp4 (got {slug}).",
+        )
     use_ep_fabric = (ep_world == 2 and not is_dual_striped)
     rdma_gid = _normalize_rdma_gid(rdma_gid_raw) if (use_ep_fabric and ep_transport != "tcp") else "auto"
     if use_ep_fabric and not (1 <= rdma_port <= 65535):
@@ -733,6 +741,7 @@ def run_worker_cmd(
         binary=binary,
         weights_dir=weights_dir,
         local_layers=remote_start_layer,
+        local_layer_mask=local_layer_mask,
         bind_ip=bind_ip,
         port=port,
         allow_peer=allow_peer,
@@ -772,9 +781,10 @@ def run_worker_cmd(
         topo_flag = f" --link-topology {link_topology}"
     else:
         topo_flag = ""
+    layer_flag = f"--local-layer-mask {local_layer_mask}" if local_layer_mask else f"--local-layers {local_layers}{rank1_flag}"
     serve_cmd = (
         f"{tok_prefix}./hybridafd serve --model {slug} --weights {serve_weights} "
-        f"--local-layers {local_layers}{rank1_flag}{gpus_flag}{drafter_flag} --worker {bind_ip}:{port}{topo_flag}"
+        f"{layer_flag}{gpus_flag}{drafter_flag} --worker {bind_ip}:{port}{topo_flag}"
     )
 
     payload: dict[str, Any] = {
@@ -782,6 +792,7 @@ def run_worker_cmd(
         "mode": "dry_run" if dry_run else "running",
         "model": slug,
         "local_layers": local_layers,
+        "local_layer_mask": local_layer_mask,
         "rank1_local_layers": rank1_local_layers,
         "remote_start_layer": remote_start_layer,
         "gpus": gpus,

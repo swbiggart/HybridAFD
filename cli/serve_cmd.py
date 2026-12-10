@@ -22,7 +22,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cli.catalog import Catalog, REPO_ROOT, model_backbone_layers, model_layer_stats, model_local_layer_bounds
+from cli.catalog import (
+    Catalog,
+    REPO_ROOT,
+    model_backbone_layers,
+    model_layer_stats,
+    model_local_layer_bounds,
+    resolve_effective_local_layers,
+)
 from cli.download_cmd import validate_drafter_weights, validate_local_weights
 from cli.errors import HybridAFDError
 from cli.plan_cmd import compute_standalone_memory_budget, mac_wired_cap_gib
@@ -153,6 +160,33 @@ def _validate_dsv41_gpu_layout(weights_dir: Path, local_layers: int) -> None:
                 f"  1) python3 slicer/prepare_dsv41_gpu.py --src {weights_dir} --dst {dst_hint} --local-layers {local_layers}\n"
                 f"  2) .build/bin/tf-dsv41-engram-pack pack {weights_dir} {dst_hint}\n"
                 f"  3) .build/bin/tf-dsv41-token-map --tokenizer {weights_dir}/tokenizer.json --config {weights_dir}/config.json --output {dst_hint}/engram-token-map.bin"
+            ),
+            details={"weights_dir": str(weights_dir), "missing": missing, "local_layers": local_layers},
+        )
+
+
+def _validate_ergo_gpu_layout(weights_dir: Path, local_layers: int) -> None:
+    """Validate prepared Amazon Ergo 1.1T GPU checkpoint files required by ergo_afd_engine.cu."""
+    required: list[str] = [
+        "model-top.safetensors",
+        "model-upper-nonrouted.safetensors",
+    ]
+    if local_layers > 0:
+        required.append("model-layer-00.safetensors")
+        if local_layers > 1:
+            required.append(f"model-layer-{local_layers - 1:02d}.safetensors")
+
+    missing = [fn for fn in required if not (weights_dir / fn).exists()]
+    if missing:
+        raw_shards = list(weights_dir.glob("model-*-of-*.safetensors"))
+        raw_hint = " (detected raw Hugging Face shards — prepare GPU layout first)" if raw_shards else ""
+        dst_hint = f"{weights_dir}-prepared"
+        raise HybridAFDError(
+            "ERR_WEIGHTS_MISMATCH",
+            f"Amazon Ergo GPU checkpoint in {weights_dir} is missing required prepared files: {', '.join(missing)}{raw_hint}.",
+            fix=(
+                f"Run:\n"
+                f"  python3 slicer/prepare_ergo.py --src {weights_dir} --out {dst_hint} --role gpu --start-layer {local_layers}"
             ),
             details={"weights_dir": str(weights_dir), "missing": missing, "local_layers": local_layers},
         )
@@ -519,7 +553,12 @@ def _collect_inherited_overrides() -> dict[str, str]:
 def resolve_coordinator_binary(model: dict[str, Any], explicit_bin: str | None = None) -> Path:
     if explicit_bin:
         return Path(explicit_bin).expanduser()
-    bin_name = "hybridafd-dsv41-server" if model["slug"] == "deepseek-v41-flash" else "hybridafd-server"
+    if model["slug"] == "deepseek-v41-flash":
+        bin_name = "hybridafd-dsv41-server"
+    elif model["slug"] == "ergo-1.1t-mxfp4":
+        bin_name = "hybridafd-ergo-server"
+    else:
+        bin_name = "hybridafd-server"
     repo_cand = REPO_ROOT / ".build" / "bin" / bin_name
     if repo_cand.exists():
         return repo_cand
@@ -835,6 +874,8 @@ def _run_standalone_serve(
         argv.append("--no-drafts")
     elif drafter_dir:
         argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
+    elif slug.startswith("inkling2-") and (weights_dir / "mtp.safetensors").is_file():
+        argv.extend(["--drafter", str(weights_dir)])
     context_val = getattr(args, "context", None)
     if context_val is not None:
         argv.extend(["--context", str(int(context_val))])
@@ -1053,19 +1094,16 @@ def run_serve_cmd(
             "--rank1-local-layers requires 2 local GPUs (--gpus 2).",
         )
 
-    stats = model_layer_stats(model, local_layers, rank1_local_layers)
+    eff = resolve_effective_local_layers(
+        model,
+        raw_local_layers,
+        getattr(args, "local_layer_mask", None),
+        rank1_local_layers,
+    )
+    local_layers = eff["local_layers"]
+    local_layer_mask = eff["local_layer_mask"]
+    stats = eff
     backbone_layers = stats["backbone_layers"]
-    min_k, max_k = model_local_layer_bounds(model)
-    if local_layers < min_k or stats["remote_start_layer"] > max_k:
-        raise HybridAFDError(
-            "ERR_INVALID_ARGS",
-            f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} out of engine-supported range [{min_k}, {max_k}] for {slug}.",
-        )
-    if stats["remote_start_layer"] >= backbone_layers or stats["remote_moe_layers"] < 1:
-        raise HybridAFDError(
-            "ERR_INVALID_ARGS",
-            f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} must leave at least 1 remote MoE layer on Mac (backbone 0..{backbone_layers - 1}).",
-        )
 
     dry_run = bool(getattr(args, "dry_run", False))
     strict = bool(getattr(args, "strict", False))
@@ -1151,8 +1189,11 @@ def run_serve_cmd(
     nic1_iface = getattr(args, "nic1_iface", None)
     nic1_src_ip = getattr(args, "nic1_src_ip", None)
     if is_dual_striped:
-        if slug != "deepseek-v41-flash":
-            raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology {link_topology} is currently supported for deepseek-v41-flash (got {slug}).")
+        if slug not in ("deepseek-v41-flash", "ergo-1.1t-mxfp4"):
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"--link-topology {link_topology} is currently supported for deepseek-v41-flash and ergo-1.1t-mxfp4 (got {slug}).",
+            )
         if not worker_peer1_raw:
             raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology {link_topology} requires `--worker-peer1 <rank1-ip[:port]>`.")
         peer1_host, peer1_port = parse_worker_addr(worker_peer1_raw, worker_port)
@@ -1169,7 +1210,8 @@ def run_serve_cmd(
         raise HybridAFDError("ERR_INVALID_ARGS", f"--dspark-policy must be adaptive or fixed (got {dspark_policy!r}).")
     dspark_min_k_raw = getattr(args, "dspark_min_k", None)
     dspark_min_k: int | None = int(dspark_min_k_raw) if dspark_min_k_raw is not None else None
-    eff_block = dspark_block if dspark_block is not None else 7
+    default_dspark_block = 8 if slug == "ergo-1.1t-mxfp4" else 7
+    eff_block = dspark_block if dspark_block is not None else default_dspark_block
     if dspark_min_k is not None and not (1 <= dspark_min_k <= eff_block):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--dspark-min-k must be in 1..{eff_block} (got {dspark_min_k}).")
     engram_offload_raw = getattr(args, "engram_offload", None)
@@ -1228,6 +1270,8 @@ def run_serve_cmd(
         wval = validate_local_weights(weights_dir, model, "gpu")
         if slug == "deepseek-v41-flash":
             _validate_dsv41_gpu_layout(weights_dir, local_layers)
+        elif slug == "ergo-1.1t-mxfp4":
+            _validate_ergo_gpu_layout(weights_dir, local_layers)
         checks.append({"check": "weights", "status": "PASS", "detail": f"{wval['shard_count']} shards ({wval['total_gib']:.1f} GiB)"})
     else:
         if not dry_run:
@@ -1253,7 +1297,12 @@ def run_serve_cmd(
             checks.append({"check": "drafter", "status": "WARN", "detail": f"missing in dry-run ({dp})"})
             warnings.append(f"Drafter directory not found: {dp}")
     drafter_gib = _estimate_drafter_vram_gib(model, drafter_arg, eff_slots_split)
-    est_gpu_gib = round(float(model["base_coord_gib"]) + drafter_gib + stats["local_moe_layers"] * float(model["per_layer_gib"]), 1)
+    if drafter_gib == 0.0 and not bool(getattr(args, "no_drafts", False)):
+        top_d = model.get("drafter")
+        if isinstance(top_d, dict) and bool(top_d.get("bundled", False)) and top_d.get("gib") is not None:
+            drafter_gib = float(top_d["gib"])
+    local_moe_gib = float(stats.get("local_moe_gib", stats["local_moe_layers"] * float(model["per_layer_gib"])))
+    est_gpu_gib = round(float(model["base_coord_gib"]) + drafter_gib + local_moe_gib, 1)
     if not gpu.get("driver_ok"):
         if not dry_run:
             raise HybridAFDError(
@@ -1280,7 +1329,8 @@ def run_serve_cmd(
                 details={"gpu": gpu, "requested_gpus": requested_gpus, "required_local_gpus": required_local_gpus},
             )
         checks.append({"check": "cuda_arch", "status": "PASS", "detail": f"{gpu['gpus']}x {', '.join(gpu['names'])} ({arch})"})
-        vram = float(gpu.get("total_vram_gib") or 0.0)
+        raw_vram = float(gpu.get("total_vram_gib") or 0.0)
+        vram = round(raw_vram * (required_local_gpus / detected_gpus), 1) if (detected_gpus > required_local_gpus and raw_vram > 0) else raw_vram
         per_host_est_gib = round(est_gpu_gib / 2.0, 1) if is_multihost_tp2 else est_gpu_gib
         if vram > 0 and per_host_est_gib > vram * 0.94:
             raise HybridAFDError(
@@ -1426,6 +1476,8 @@ def run_serve_cmd(
             argv.append("--no-drafts")
         elif drafter_dir:
             argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
+        elif slug.startswith("inkling2-") and (weights_dir / "mtp.safetensors").is_file():
+            argv.extend(["--drafter", str(weights_dir)])
         context_val = getattr(args, "context", None)
         if context_val is None and lock_defaults.get("context") is not None:
             context_val = lock_defaults["context"]
@@ -1459,24 +1511,28 @@ def run_serve_cmd(
         if tuning_cand.is_file():
             env_vars["HYBRIDAFD_TUNING_JSON"] = str(tuning_cand)
 
-    multi_rank = slug != "deepseek-v41-flash" and requested_gpus == 2
+    is_afd_inproc = slug in ("deepseek-v41-flash", "ergo-1.1t-mxfp4")
+    multi_rank = (not is_afd_inproc) and requested_gpus == 2
     rank0_env_extra: dict[str, str] = {}
     rank1_env_extra: dict[str, str] = {}
     rank1_argv: list[str] | None = None
 
-    if slug == "deepseek-v41-flash":
+    if is_afd_inproc:
         env_vars.update({
             "AFD_PEER_HOST": worker_host,
             "AFD_PEER_PORT": str(worker_port),
             "AFD_LOCAL_LAYERS": str(local_layers),
             "AFD_TP_SIZE": str(requested_gpus),
             "AFD_LINK_TOPOLOGY": engine_topology,
-            "AFD_DSPARK_BLOCK": str(dspark_block if dspark_block is not None else 7),
+            "AFD_DSPARK_BLOCK": str(dspark_block if dspark_block is not None else default_dspark_block),
             "AFD_DSPARK_POLICY": dspark_policy or "adaptive",
-            "AFD_ENGRAM_OFFLOAD": engram_offload or "auto",
             "AFD_STATS_PORT": str(stats_port if stats_port is not None else default_stats_port(port)),
             "AFD_STATS_BIND_LAN": "1" if (not _is_loopback(host) and bool(api_key)) else "0",
         })
+        if slug == "deepseek-v41-flash":
+            env_vars["AFD_ENGRAM_OFFLOAD"] = engram_offload or "auto"
+        if slug == "ergo-1.1t-mxfp4" and drafter_dir:
+            env_vars["ERGO_DSPARK_DIR"] = str(Path(drafter_dir).expanduser())
         if no_drafts:
             env_vars["AFD_NO_MTP"] = "1"
             env_vars["TF_AFD_NO_MTP"] = "1"
@@ -1512,12 +1568,18 @@ def run_serve_cmd(
             "TF_AFD_LOCAL_LAYERS": str(local_layers),
             "TF_AFD_FP8_WIRE": "0",
         })
+        if local_layer_mask:
+            env_vars["TF_AFD_LOCAL_LAYER_MASK"] = local_layer_mask
         if rank1_local_layers is not None and rank1_local_layers > local_layers:
             env_vars["TF_AFD_RANK1_LOCAL_LAYERS"] = str(rank1_local_layers)
         if no_drafts:
             env_vars["TF_AFD_NO_MTP"] = "1"
         if slug == "minimax-m3-nvfp4":
             env_vars["TF_MINIMAX_HOST_SNAPS"] = os.environ.get("TF_MINIMAX_HOST_SNAPS", "1")
+        if slug.startswith("inkling2-"):
+            env_vars["TF_INKLING2_HOST_SNAPS"] = os.environ.get("TF_INKLING2_HOST_SNAPS", "1")
+            if local_layer_mask or local_layers == 0:
+                env_vars["TF_AFD_ALLOW_REMOTE_MXFP8"] = os.environ.get("TF_AFD_ALLOW_REMOTE_MXFP8", "1")
         if slug in ("qwen4-35b-fp8", "qwen4-35b-bf16"):
             env_vars["AFD_WORKER"] = f"{worker_host}:{worker_port}"
             env_vars["AFD_LOCAL_LAYERS"] = str(local_layers)
@@ -1560,6 +1622,7 @@ def run_serve_cmd(
         "gpus": requested_gpus,
         "multi_rank": multi_rank,
         "local_layers": local_layers,
+        "local_layer_mask": local_layer_mask,
         "rank1_local_layers": rank1_local_layers,
         "local_moe_layers": stats["local_moe_layers"],
         "remote_moe_layers": stats["remote_moe_layers"],
