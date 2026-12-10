@@ -118,10 +118,31 @@ def canonical_sku_id(vendor: str, device_name: str, gpu_cores_or_sms: int) -> st
     if v == "nvidia":
         if "pro 6000" in name and "max-q" in name:
             return "nvidia_rtx_pro_6000_maxq"
+        if "pro 6000" in name and "server" in name:
+            return "nvidia_rtx_pro_6000_server"
+        if "pro 6000" in name:
+            return "nvidia_rtx_pro_6000"
         if "gb10" in name:
             return "nvidia_dgx_spark_gb10"
+        if "gh200" in name:
+            return "nvidia_gh200"
+        if "h100" in name:
+            if "pcie" in name:
+                return "nvidia_h100_pcie"
+            if "nvl" in name:
+                return "nvidia_h100_nvl"
+            return "nvidia_h100_sxm"
+        if "h200" in name:
+            if "nvl" in name:
+                return "nvidia_h200_nvl"
+            return "nvidia_h200_sxm"
+        if "a100" in name and "sxm" in name:
+            return "nvidia_a100_80gb_sxm4" if "80gb" in name else "nvidia_a100_sxm4"
+        if "a100" in name and "pcie" in name:
+            return "nvidia_a100_80gb_pcie" if "80gb" in name else "nvidia_a100_pcie"
         cleaned = re.sub(r"^nvidia\s+", "", name)
-        cleaned = re.sub(r"\b(geforce|workstation|edition|blackwell)\b", "", cleaned)
+        cleaned = re.sub(r"\b\d+gb\b", "", cleaned)
+        cleaned = re.sub(r"\b(geforce|workstation|edition|blackwell|generation)\b", "", cleaned)
         cleaned = re.sub(r"[^a-z0-9]+", "_", cleaned).strip("_")
         return f"nvidia_{cleaned}"
     cleaned = re.sub(r"[^a-z0-9]+", "_", name).strip("_")
@@ -632,7 +653,7 @@ def _detect_cuda_nvcc_arch_flags(device_index: int = 0) -> list[str]:
             parts = cap.split(".")
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                 maj, minor = int(parts[0]), int(parts[1])
-                if maj >= 12:
+                if maj >= 12 or (maj == 9 and minor == 0):
                     return ["-gencode", f"arch=compute_{maj}{minor}a,code=sm_{maj}{minor}a"]
                 return [f"-arch=sm_{maj}{minor}"]
     except OSError:
@@ -746,11 +767,14 @@ def probe_cuda_silicon(
         raise RuntimeError(f"fabrictune-cuda-probe failed (rc={proc.returncode}): {proc.stderr.strip()}")
     raw = json.loads(proc.stdout)
     prov = collect_nvidia_provenance(device_index=device_index)
+    raw_arch = str(raw.get("arch") or "sm_unknown")
+    if raw_arch == "sm_90":
+        raw_arch = "sm_90a"
     receipt = build_hardware_receipt_from_probe(
         raw,
         prov,
         vendor="nvidia",
-        arch=str(raw.get("arch") or "sm_unknown"),
+        arch=raw_arch,
         gpu_cores_or_sms=int(raw.get("gpu_cores_or_sms") or 1),
         source_override=source_override,
     )
