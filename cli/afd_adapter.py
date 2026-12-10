@@ -39,9 +39,13 @@ if _FABRICTUNE_SRC.is_dir() and str(_FABRICTUNE_SRC) not in sys.path:
     sys.path.insert(0, str(_FABRICTUNE_SRC))
 
 from cli.catalog import (  # noqa: E402
+    format_layer_mask_ranges,
     model_backbone_layers,
+    model_layer_costs,
     model_local_layer_bounds,
     model_moe_layer_indices,
+    model_supports_layer_mask,
+    select_local_layers,
 )
 from cli.errors import HybridAFDError  # noqa: E402
 from cli.schemas import (  # noqa: E402
@@ -109,7 +113,7 @@ SOLVER_PRIORS: dict[str, float] = {
     "gpu_pf_attn_eff": 0.22,
     "gpu_pf_moe_eff": 0.24,
     "mac_pf_eff": 0.42,
-    "mac_nax_fp4_speedup": 1.35,
+    "mac_nax_fp4_speedup": 1.75,
     "pf_attn_proj_flops_mult": 6.0,
     "pf_mla_proj_flops_mult": 18.0,
     "pf_overlap_rem_frac": 0.56,
@@ -635,6 +639,7 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
         "active_decode_bytes": total_active_bytes,
         "kv_bytes_per_token": kv_bytes_per_token,
         "kv_gib_per_131k_slot": kv_gib_131k,
+        "kv_shared_pool": (str(model.get("kv_cache") or "").lower() == "paged"),
         "activation_bytes_per_token": hidden_moe * 2,
         "min_local_layers": min_local_k,
         "max_local_layers": max_local_k,
@@ -949,17 +954,27 @@ def _node_peak_tensor_tflops(node: Mapping[str, Any], quant_family: str, default
                 v = nax.get(k)
                 if isinstance(v, (int, float)) and float(v) > 0:
                     return float(v)
-        # NVIDIA CUDA PTX Tensor Core ceiling
+        # NVIDIA CUDA Tensor Core ceiling (use max of PTX TC and cuBLASLt dense so Hopper wgmma isn't capped by mma.sync)
         ptx = tbp.get("ptx_tc")
+        clt = tbp.get("cublaslt_dense") if isinstance(tbp.get("cublaslt_dense"), Mapping) else {}
         if isinstance(ptx, Mapping):
             if qf in ("mxfp4", "nvfp4") and isinstance(ptx.get("fp4"), (int, float)) and float(ptx["fp4"]) > 0:
                 return float(ptx["fp4"])
-            if qf in ("fp8", "fp8_b128") and isinstance(ptx.get("fp8"), (int, float)) and float(ptx["fp8"]) > 0:
-                return float(ptx["fp8"])
-            for k in ("bf16", "fp16"):
-                v = ptx.get(k)
-                if isinstance(v, (int, float)) and float(v) > 0:
-                    return float(v)
+            if qf in ("fp8", "fp8_b128"):
+                cands_fp8 = [
+                    float(v)
+                    for v in (ptx.get("fp8"), clt.get("fp8"))
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+                ]
+                if cands_fp8:
+                    return max(cands_fp8)
+            cands_bf16 = [
+                float(v)
+                for v in (ptx.get("bf16"), ptx.get("fp16"), clt.get("bf16"), clt.get("fp16"))
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+            ]
+            if cands_bf16:
+                return max(cands_bf16)
     return _node_tflops(node, quant_family, default)
 
 
@@ -1347,6 +1362,15 @@ class AfdTopologyAdapter:
                                     ),
                                 }
                             )
+        dr_meta = graph.get("drafter") or {}
+        if (
+            candidates
+            and "drafter_enabled" not in constraints
+            and bool(dr_meta.get("active_speculative", False))
+            and not bool(dr_meta.get("bundled", True))
+            and not any(self.is_feasible(c, cluster, fabric, graph, constraints)[0] for c in candidates)
+        ):
+            candidates = [{**c, "drafter_enabled": False} for c in candidates]
         return candidates
 
     def _compute_memory_footprint(
@@ -1382,7 +1406,8 @@ class AfdTopologyAdapter:
 
         max_ctx = max(1024, int(cand.get("max_context") or 32768))
         kv_bytes_per_tok = float(graph.get("kv_bytes_per_token") or 20480)
-        kv_total_gib = (slots * max_ctx * kv_bytes_per_tok) / float(1024 ** 3)
+        kv_slots_mult = 1 if bool(graph.get("kv_shared_pool", False)) else slots
+        kv_total_gib = (kv_slots_mult * max_ctx * kv_bytes_per_tok) / float(1024 ** 3)
         # MLA compressed KV latent is replicated whole on every TP rank (cuda/hybrid_afd_engine.cu:1258);
         # standard multi-head KV caches shard across TP ranks.
         kv_per_gpu_gib = kv_total_gib if str(graph.get("attn_kind") or "") == "mla" else (kv_total_gib / float(tp))
@@ -2533,12 +2558,40 @@ class AfdCudaKernelRunner:
 # Offline 3-Tier Cluster Builder (Lock -> SKU -> Arch/RAM Conservative Fallback)
 # =============================================================================
 _CONSERVATIVE_GPU_FALLBACK: dict[str, tuple[float, float]] = {
-    "sm_120": (1580.0, 430.0),  # RTX 5090 / RTX PRO 6000 Blackwell conservative
-    "sm_121": (240.0, 106.0),   # DGX Spark GB10
-    "sm_90a": (2800.0, 900.0),  # H100
-    "sm_89": (950.0, 165.0),    # RTX 4090
-    "sm_86": (850.0, 140.0),    # RTX 3090
+    "sm_120": (1580.0, 430.0),
+    "sm_121": (240.0, 106.0),
+    "sm_90a": (1850.0, 560.0),
+    "sm_90": (1850.0, 560.0),
+    "sm_89": (700.0, 110.0),
+    "sm_86": (710.0, 75.0),
+    "sm_80": (1400.0, 290.0),
 }
+
+
+_GPU_AUTO_SKU_RULES: tuple[tuple[tuple[str, ...], float, float, str], ...] = (
+    (("sm_121", "sm_121a"), 100.0, 1e9, "nvidia_dgx_spark_gb10"),
+    (("sm_120", "sm_120a"), 28.0, 36.0, "nvidia_rtx_5090"),
+    (("sm_120", "sm_120a"), 88.0, 104.0, "nvidia_rtx_pro_6000_maxq"),
+    (("sm_90", "sm_90a"), 128.0, 1e9, "nvidia_h200_sxm"),
+    (("sm_90", "sm_90a"), 72.0, 88.0, "nvidia_h100_pcie"),
+    (("sm_89",), 20.0, 28.0, "nvidia_rtx_4090"),
+    (("sm_86",), 20.0, 28.0, "nvidia_rtx_3090"),
+    (("sm_80",), 36.0, 44.0, "nvidia_a100_sxm4"),
+    (("",), 28.0, 36.0, "nvidia_rtx_5090"),
+    (("",), 88.0, 104.0, "nvidia_rtx_pro_6000_maxq"),
+    (("",), 118.0, 132.0, "nvidia_dgx_spark_gb10"),
+    (("",), 136.0, 1e9, "nvidia_h200_sxm"),
+)
+
+
+def _infer_gpu_sku_from_vram_and_arch(vram_gib: float, gpu_arch: Optional[str]) -> Optional[str]:
+    """Auto-resolve unambiguous `(vram_gib, gpu_arch)` to a bundled NVIDIA Silicon Receipt SKU."""
+    v = float(vram_gib)
+    arch = str(gpu_arch or "").strip().lower()
+    for arches, lo, hi, sku in _GPU_AUTO_SKU_RULES:
+        if arch in arches and lo <= v <= hi:
+            return sku
+    return None
 
 
 def _infer_mac_sku_from_ram(mac_ram_gib: float) -> tuple[str, float, float]:
@@ -2586,14 +2639,20 @@ def build_offline_cluster_and_fabric(
         tier = "lock_digest" if has_matching_digest else "sku_only"
         return {"nodes": nodes}, links, tier
 
-    # Resolve GPU & Mac SKU receipts (fail closed with ERR_INVALID_ARGS on unknown explicit SKU!)
+    # Resolve GPU & Mac SKU receipts (fail closed with ERR_INVALID_ARGS on unknown explicit SKU;
+    # auto-resolve unambiguous (vram_gib, gpu_arch) and Mac RAM tiers to bundled Silicon Receipts).
     gpu_rec = load_hardware_receipt(gpu_sku) if gpu_sku else None
     if gpu_sku and gpu_rec is None:
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"Unknown --gpu-sku {gpu_sku!r} (no matching FabricTune hardware receipt).",
-            fix="Inspect bundled SKU IDs under packages/fabrictune/src/fabrictune/data/hw/ (e.g. nvidia_rtx_pro_6000_maxq, nvidia_dgx_spark_gb10).",
+            fix="Inspect bundled SKU IDs under packages/fabrictune/src/fabrictune/data/hw/ (e.g. nvidia_rtx_5090, nvidia_rtx_4090, nvidia_rtx_3090, nvidia_rtx_pro_6000_maxq, nvidia_dgx_spark_gb10).",
         )
+    if gpu_rec is None and not gpu_sku:
+        inferred_gpu = _infer_gpu_sku_from_vram_and_arch(vram_gib, gpu_arch)
+        if inferred_gpu:
+            gpu_rec = load_hardware_receipt(inferred_gpu)
+
     mac_rec = load_hardware_receipt(mac_sku) if mac_sku else None
     if mac_sku and mac_rec is None:
         raise HybridAFDError(
@@ -2601,6 +2660,7 @@ def build_offline_cluster_and_fabric(
             f"Unknown --mac-sku {mac_sku!r} (no matching FabricTune hardware receipt).",
             fix="Inspect bundled SKU IDs under packages/fabrictune/src/fabrictune/data/hw/ (e.g. apple_m5_ultra_80c, apple_m5_max_40c, apple_m4_pro_20c).",
         )
+
     tier = "sku_only" if (gpu_rec is not None and mac_rec is not None) else "arch_fallback"
 
     if gpu_rec is not None:
@@ -2613,7 +2673,7 @@ def build_offline_cluster_and_fabric(
             "dram_floor_GB_s": fb_bw,
             "fp16_tflops": fb_tf,
             "bf16_tflops": fb_tf,
-            "fp8_tflops": fb_tf * 2.0 if arch_key in ("sm_120", "sm_121", "sm_89", "sm_90a") else None,
+            "fp8_tflops": fb_tf * 2.0 if arch_key in ("sm_120", "sm_121", "sm_89", "sm_90", "sm_90a") else None,
             "fp4_tflops": fb_tf * 4.0 if arch_key in ("sm_120", "sm_121") else None,
         }
         g_sku_id = gpu_sku or ""
@@ -2718,49 +2778,20 @@ def inspect_remote_weights(_backend: Any, _host: str, path: str, role: str = "rt
 
 def _layer_costs(model: Mapping[str, Any]) -> list[float]:
     """Return per-layer routed expert GiB vector driven strictly by catalog metadata."""
-    n = int(model["layers"])
-    profile = model.get("bitwidth_profile")
-    if isinstance(profile, dict):
-        low_set = set(profile.get("low_bit_layers") or [])
-        low_gib = float(profile.get("low_bit_gib", model["per_layer_gib"]))
-        high_gib = float(profile.get("high_bit_gib", model["per_layer_gib"]))
-        dense_prefix = set(profile.get("dense_prefix") or [])
-        costs: list[float] = []
-        for idx in range(n):
-            if idx in dense_prefix:
-                costs.append(round(low_gib * 0.65, 3))
-            elif idx in low_set:
-                costs.append(low_gib)
-            else:
-                costs.append(high_gib)
-        return costs
-    return [float(model["per_layer_gib"])] * n
+    return model_layer_costs(dict(model))
 
 
 def _select_local_layers(model: Mapping[str, Any], k: int) -> list[int]:
     """Select which K layer indices stay on the CUDA coordinator according to placement_policy."""
-    n = int(model["layers"])
-    k = max(0, min(n, k))
-    policy = model["placement_policy"]
-    if policy == "3bit_first" and isinstance(model.get("bitwidth_profile"), dict):
-        prof = model["bitwidth_profile"]
-        ordered: list[int] = []
-        seen: set[int] = set()
-        for idx in list(prof.get("dense_prefix") or []) + list(prof.get("low_bit_layers") or []):
-            if 0 <= idx < n and idx not in seen:
-                ordered.append(idx)
-                seen.add(idx)
-        for idx in range(n):
-            if idx not in seen:
-                ordered.append(idx)
-                seen.add(idx)
-        return sorted(ordered[:k])
-    return list(range(k))
+    return select_local_layers(dict(model), k)
 
 
 def _placement_spec(model: Mapping[str, Any], local_indices: Sequence[int]) -> str:
     policy = model["placement_policy"]
     k = len(local_indices)
+    if model_supports_layer_mask(dict(model)):
+        mask_str = format_layer_mask_ranges(list(local_indices))
+        return f"mask:{mask_str}" if mask_str else "mask:none"
     if policy == "3bit_first":
         mask = 0
         for idx in local_indices:
@@ -3032,7 +3063,7 @@ def evaluate_model(
     }
 
     projected = (model.get("projected_tok_s") or {}).get(optimize)
-    kv_per_slot = float(model.get("kv_gib_per_131k_slot", 1.2))
+    kv_per_131k = float(model.get("kv_gib_per_131k_slot", 1.2))
     effective_context = int(
         mac_512_preset.get("max_context_tokens", model.get("default_context", 131072))
         if mac_512gb_active and mac_512_preset is not None
@@ -3043,7 +3074,16 @@ def evaluate_model(
         if mac_512gb_active and mac_512_preset is not None
         else 16
     )
-    est_slots = max(1, min(max_slots_cap, int(math.floor(max(1.0, chosen["vram_headroom_gib"]) / max(0.35, kv_per_slot)))))
+    headroom_for_kv = max(0.0, float(chosen["vram_headroom_gib"]))
+    kv_per_slot_ctx = kv_per_131k * (effective_context / 131072.0)
+    if effective_context > 131072 and kv_per_slot_ctx > headroom_for_kv + 0.05:
+        for cand_ctx in (524288, 262144, 131072, 65536, 32768):
+            if cand_ctx < effective_context:
+                effective_context = cand_ctx
+                kv_per_slot_ctx = kv_per_131k * (effective_context / 131072.0)
+                if kv_per_slot_ctx <= headroom_for_kv + 0.05:
+                    break
+    est_slots = max(1, min(max_slots_cap, int(math.floor(max(1.0, headroom_for_kv) / max(0.35, kv_per_slot_ctx)))))
 
     warnings: list[str] = []
     if mac_probe.get("wired_limit_mb", 0) != 0:
@@ -3082,6 +3122,11 @@ def evaluate_model(
             "policy": model["placement_policy"],
             "spec": _placement_spec(model, chosen["local_layers"]),
             "local_layers": chosen["k"],
+            "local_layer_mask": (
+                format_layer_mask_ranges(chosen["local_layers"])
+                if model_supports_layer_mask(dict(model)) and chosen["local_layers"]
+                else None
+            ),
             "remote_layers": chosen["remote_layers"],
             "total_layers": n_layers,
             "local_layer_indices": chosen["local_layers"],

@@ -2081,6 +2081,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     selected_tps = _num(metrics.get("c1") or {}, "pooled_tok_s", 0.0)
     selected_wall = 0.0
     st: dict[str, Any] = {}
+    st_is_run_avg = False
     if phase and phase.lower() == "c1":
         st = telem["c1_stats"] if isinstance(telem.get("c1_stats"), dict) else {}
         selected_c = 1
@@ -2109,6 +2110,35 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
         selected_c = 1
         prompts = (metrics.get("c1") or {}).get("prompts") or {}
         selected_wall = sum(_num(pr, "wall_s", 0.0) for pr in prompts.values() if isinstance(pr, dict))
+    elif isinstance(metrics.get("afd_stats"), dict) and _num(metrics["afd_stats"], "window_calls", 0.0) > 0:
+        st_is_run_avg = True
+        ast = metrics["afd_stats"]
+        wc = _num(ast, "window_calls", 1.0)
+        st = {
+            "l0_to_k_ms": _num(ast, "us_l0_to_k", 0.0) / (wc * 1000.0),
+            "rtx_upper_only_ms": _num(ast, "us_rtx_upper_only", 0.0) / (wc * 1000.0),
+            "upper_total_ms": _num(ast, "us_upper_total", 0.0) / (wc * 1000.0),
+            "lm_head_ms": _num(ast, "us_lm_head", 0.0) / (wc * 1000.0),
+            "dspark_ms": _num(ast, "us_dspark", 0.0) / (wc * 1000.0),
+            "overlap_saved_ms": _num(ast, "us_overlap_saved", 0.0) / (wc * 1000.0),
+            "mac_wall_sum_ms": _num(ast, "us_mac_wall", 0.0) / (wc * 1000.0),
+            "mac_gpu_sum_ms": _num(ast, "us_mac_gpu", 0.0) / (wc * 1000.0),
+            "wire_rtt_sum_ms": _num(ast, "us_wire_rtt", 0.0) / (wc * 1000.0),
+            "overlap_hidden_ratio": _num(ast, "overlap_hidden_ratio", 0.0),
+            "windows": wc,
+            "pingpong_calls": _num(ast, "pingpong_calls", 0.0),
+            "avg_rows_per_window": _num(ast, "window_rows", wc) / wc,
+            "wire_tx_kib_per_window": _num(ast, "wire_bytes_tx", 0.0) / (wc * 1024.0),
+            "wire_rx_kib_per_window": _num(ast, "wire_bytes_rx", 0.0) / (wc * 1024.0),
+            "dspark_avg_accepted": ast.get("dspark_avg_accepted"),
+            "dspark_last_target_k": ast.get("dspark_last_target_k"),
+            "dspark_block": ast.get("dspark_block"),
+        }
+        if conc_rows:
+            best_row = max(conc_rows, key=lambda r: int(r.get("concurrency") or 0))
+            selected_c = int(best_row.get("concurrency") or 1)
+            selected_tps = _num(best_row, "agg_tok_s", selected_tps)
+            selected_wall = _num(best_row, "wall_s", 0.0)
 
     max_slots = max([selected_c] + [int(r.get("concurrency") or 0) for r in conc_rows]) or 1
     spark_vals, spark_phases = _build_replay_staircase(rec, slots=30)
@@ -2152,17 +2182,32 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     rpc_gpu_ms = min(rpc_rtt_ms, (mac_gpu_sum / avg_rpcs)) if (has_rpc and avg_rpcs) else 0.0
     rpc_worker_ms = max(0.0, min(rpc_rtt_ms - rpc_gpu_ms, (mac_wall_ms - mac_gpu_sum) / avg_rpcs)) if (has_rpc and avg_rpcs) else 0.0
     rpc_wire_ms = max(0.0, rpc_rtt_ms - rpc_gpu_ms - rpc_worker_ms) if has_rpc else 0.0
-    windows_per_s = (windows / selected_wall) if (windows > 0 and selected_wall > 0) else None
-    wire_tx_gbps = (
-        (_num(st, "wire_tx_kib_per_window") * 1024.0 * windows * 8.0) / (selected_wall * 1e9)
-        if (windows > 0 and selected_wall > 0 and _num(st, "wire_tx_kib_per_window") > 0)
-        else None
-    )
-    wire_rx_gbps = (
-        (_num(st, "wire_rx_kib_per_window") * 1024.0 * windows * 8.0) / (selected_wall * 1e9)
-        if (windows > 0 and selected_wall > 0 and _num(st, "wire_rx_kib_per_window") > 0)
-        else None
-    )
+    if st_is_run_avg:
+        # Whole-run /afd_stats snapshot: derive per-window wire throughput directly from
+        # bytes_per_window / actual_step_ms instead of dividing whole-run windows by a single phase's wall_s.
+        windows_per_s = (1000.0 / actual_ms) if actual_ms > 0 else None
+        wire_tx_gbps = (
+            (_num(st, "wire_tx_kib_per_window") * 1024.0 * 8.0) / (actual_ms * 1e6)
+            if (actual_ms > 0 and _num(st, "wire_tx_kib_per_window") > 0)
+            else None
+        )
+        wire_rx_gbps = (
+            (_num(st, "wire_rx_kib_per_window") * 1024.0 * 8.0) / (actual_ms * 1e6)
+            if (actual_ms > 0 and _num(st, "wire_rx_kib_per_window") > 0)
+            else None
+        )
+    else:
+        windows_per_s = (windows / selected_wall) if (windows > 0 and selected_wall > 0) else None
+        wire_tx_gbps = (
+            (_num(st, "wire_tx_kib_per_window") * 1024.0 * windows * 8.0) / (selected_wall * 1e9)
+            if (windows > 0 and selected_wall > 0 and _num(st, "wire_tx_kib_per_window") > 0)
+            else None
+        )
+        wire_rx_gbps = (
+            (_num(st, "wire_rx_kib_per_window") * 1024.0 * windows * 8.0) / (selected_wall * 1e9)
+            if (windows > 0 and selected_wall > 0 and _num(st, "wire_rx_kib_per_window") > 0)
+            else None
+        )
 
     # Residency rows
     residency: list[ResidencyRow] = []
@@ -2326,7 +2371,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     parity_str = f"{matched} exact parity" if (matched and parity_status == "exact") else (f"parity {parity_status}" if parity_status else "")
     rig_short = _sanitize_text((rec.get("rig") or {}).get("short_name") or "", max_len=64)
     c1_tps = _num(metrics.get("c1") or {}, "pooled_tok_s", 0.0)
-    cap_parts = [x for x in (parity_str, rig_short) if x]
+    cap_parts = [x for x in (parity_str, "run-avg step" if st_is_run_avg else "", rig_short) if x]
     if c1_tps > 0 and selected_c > 1 and selected_tps > 0:
         cap_parts.append(f"C=1 {c1_tps:.1f} → C={selected_c} {selected_tps:.1f} tok/s")
     caption = " · ".join(cap_parts)

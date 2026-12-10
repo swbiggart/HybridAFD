@@ -17,7 +17,7 @@ HybridAFD runs over standard TCP/IP. For full attention/MoE overlap with sub-mil
 
 | Topology | Interconnect & Flags | Notes |
 |---|---|---|
-| **`100GbE / 25GbE` + `4×` TB5 RDMA** | `--link-topology single_100gbe` (or `single_25gbe`) `--ep-world 2 --ep-rank 0/1 --rdma-peer <RANK1_IP>` | ConnectX-5/6/7 (TB5 PCIe enclosure on Mac) + `4×` TB5 RDMA inter-Mac all-reduce (`~85 µs` host RTT, `~21–28.5 Gbps` DriverKit ingress, `BF16` return). See [HIGH_SPEED_FABRIC.md](HIGH_SPEED_FABRIC.md). |
+| **`100GbE / 25GbE` + `4×` TB5 RDMA** | `--link-topology single_100gbe` (or `single_25gbe`) `--ep-world 2 --ep-rank 0/1 --rdma-peer <RANK1_IP>` | ConnectX-5/6/7 (TB5 PCIe enclosure on Mac) + `4×` TB5 RDMA inter-Mac all-reduce (`~133 µs` host ping RTT, `~21–28.5 Gbps` DriverKit ingress, `BF16` return). See [HIGH_SPEED_FABRIC.md](HIGH_SPEED_FABRIC.md). |
 | **Dual `100GbE / 25GbE` Striped** | `--link-topology dual_100gbe_striped` (or `dual_25gbe_striped`) `--worker-peer1 <RANK1_IP>:29950` | Dual-port `25GbE`/`100GbE` directly to two Mac Studios (**zero TB5 cables**; maps cleanly onto `AFD_PROTO_VERSION = 1`). |
 | **10GbE / 2.5GbE + `4×` TB5 RDMA** | `--ep-world 2 --ep-rank 0/1 --rdma-peer <RANK1_IP>` | Supports both macOS `bridge0` in-bridge RDMA and **out-of-bridge RoCEv2 GID** discovery across unbridged `PORT_ACTIVE` TB5 ports (`MTU 4096`). |
 | **Plain TCP over TB5** | `--ep-world 2 --ep-rank 0/1 --ep-transport tcp` | Runs `EP=2` over standard macOS Thunderbolt Bridge IPv4/TCP with **zero macOS Recovery mode** or `rdma_ctl` enablement required. |

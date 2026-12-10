@@ -93,14 +93,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--vram", type=float, help="Total GPU VRAM in GiB (or per-GPU with --vram-per-gpu).")
     p_plan.add_argument("--vram-per-gpu", action="store_true", help="Treat --vram as per-GPU VRAM and multiply by --gpus.")
     p_plan.add_argument("--gpus", type=int, default=1, choices=(1, 2), help="Number of GPUs (1 or 2; default 1).")
-    p_plan.add_argument("--gpu-arch", choices=("sm_120", "sm_121"), default="sm_120", help="Blackwell CUDA target.")
-    p_plan.add_argument("--gpu-sku", default=None, help="Bundled GPU Silicon Receipt SKU ID (e.g. nvidia_rtx_pro_6000_maxq, nvidia_dgx_spark_gb10).")
+    p_plan.add_argument(
+        "--gpu-arch",
+        choices=("sm_120", "sm_121", "sm_90a", "sm_90", "sm_89", "sm_86", "sm_80"),
+        default=None,
+        help="CUDA compute capability target (defaults to sm_120 or derived from --gpu-sku).",
+    )
+    p_plan.add_argument(
+        "--gpu-sku",
+        default=None,
+        help="Bundled GPU Silicon Receipt SKU ID (e.g. nvidia_rtx_5090, nvidia_rtx_5080, nvidia_rtx_4090, nvidia_rtx_3090, nvidia_rtx_pro_6000_maxq, nvidia_rtx_pro_6000, nvidia_h100_pcie, nvidia_h200_sxm, nvidia_dgx_spark_gb10).",
+    )
     p_plan.add_argument("--mac-ram", type=float, help="Apple Silicon unified memory in GiB (per Mac when --mac-count 2).")
     p_plan.add_argument("--mac-sku", default=None, help="Bundled Apple Silicon Receipt SKU ID (e.g. apple_m5_ultra_80c, apple_m5_max_40c, apple_m4_pro_20c).")
     p_plan.add_argument("--mac-count", type=int, default=None, choices=(1, 2), help="Number of Apple Silicon Macs (1 or 2; 2 = EP=2 sharded experts for deepseek-v41-flash).")
     p_plan.add_argument("--host-ram", type=float, default=64.0, help="Linux GPU host usable RAM in GiB (default 64.0).")
     p_plan.add_argument("--link-class", default=None, choices=("1gbe", "2.5gbe", "10gbe", "25gbe", "40g_usb4", "80g_tb5", "100gbe", "tb5_pcie_100gbe", "400g_roce"), help="Physical fabric link class for predicted throughput.")
-    p_plan.add_argument("--link-topology", default=None, choices=("single_10gbe", "dual_10gbe_striped"), help="2-Mac transport topology: single_10gbe (TB5 RDMA) or dual_10gbe_striped (direct 2x 10GbE).")
+    p_plan.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="Transport topology: single_10gbe, dual_10gbe_striped, single_25gbe, dual_25gbe_striped, single_100gbe, dual_100gbe_striped, single_40g_usb4, or dual_40g_usb4.")
     p_plan.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode: auto (RAM >=220 GiB else NVMe <=8 GiB), rtx_ram, nvme (L1+L14), or l14_nvme.")
     p_plan.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode: auto, ram (host/unified RAM), rtx_ram, or nvme.")
     p_plan.add_argument("--standalone", default=None, choices=("gpu", "mac"), help="Plan a single-machine standalone run (1x CUDA GPU or 1x Apple Silicon Mac) instead of a split rig.")
@@ -137,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--role", required=True, choices=("mac", "gpu", "standalone", "drafter"), help="Host role (mac worker, gpu coordinator, standalone full checkpoint, or opt-in drafter).")
     p_dl.add_argument("--drafter-id", default=None, help="Optional drafter id from catalog optional_drafters when --role drafter (e.g. dflash2).")
     p_dl.add_argument("--local-layers", type=int, default=None, help="Backbone layer cutoff K (first remote layer on Mac).")
+    p_dl.add_argument("--local-layer-mask", default=None, help="Optional non-contiguous local GPU layer mask (hex 0x... or comma ranges like '6-17,20-23').")
     p_dl.add_argument("--dir", help="Target local directory for resumable HF download.")
     p_dl.add_argument("--index", default=None, help="Optional local model.safetensors.index.json path for offline shard planning.")
     p_dl.add_argument("--weights", help="Validate an existing local checkpoint directory offline (zero HF calls).")
@@ -150,6 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--model", default=None, help="Catalog model slug (required unless --probe-only or --lock).")
     p_w.add_argument("--weights", default=None, help="Local Mac checkpoint directory (required unless --probe-only).")
     p_w.add_argument("--local-layers", type=int, default=None, help="First remote layer K (or rank-0 cutoff K0 when --rank1-local-layers is set).")
+    p_w.add_argument("--local-layer-mask", default=None, help="Optional non-contiguous local GPU layer mask (hex 0x... or comma ranges like '6-17,20-23').")
     p_w.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 cutoff K1 (Mac serves >= K1; printed serve 1-liner includes --gpus 2 --rank1-local-layers K1).")
     p_w.add_argument("--gpus", type=int, default=None, choices=(1, 2), help="Optional GPU count (1 or 2) to include in printed copy-paste `serve` command.")
     p_w.add_argument("--bind", default=None, help="Bind IPv4 address (auto-detects LAN IP if omitted).")
@@ -180,6 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--weights", required=True, help="Local GPU or standalone checkpoint directory.")
     p_s.add_argument("--standalone", action="store_true", help="Run single-machine standalone inference (1x CUDA GPU on Linux or 1x Apple Silicon Mac on macOS; no remote worker).")
     p_s.add_argument("--local-layers", type=int, default=None, help="Local GPU backbone layer cutoff K (sets TF_AFD_LOCAL_LAYERS / AFD_LOCAL_LAYERS).")
+    p_s.add_argument("--local-layer-mask", default=None, help="Optional non-contiguous local GPU layer mask (sets TF_AFD_LOCAL_LAYER_MASK).")
     p_s.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 backbone layer cutoff K1 (sets TF_AFD_RANK1_LOCAL_LAYERS; implies --gpus 2).")
     p_s.add_argument("--gpus", type=int, default=None, choices=(1, 2), help="Number of GPUs in TP world (1 or 2; use with --tp-rank 0|1 for 2x 1-GPU DGX Spark).")
     p_s.add_argument("--tp-rank", type=int, default=None, choices=(0, 1), help="Multi-host TP=2 rank (0=coordinator, 1=rank-1 daemon for 2x DGX Spark).")

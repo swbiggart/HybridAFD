@@ -127,6 +127,259 @@ def backbone_cutoff_for_local_moe_count(model: dict[str, Any], target_local_moe:
     return moe_indices[target_local_moe]
 
 
+def model_supports_layer_mask(model: dict[str, Any]) -> bool:
+    """Return True if the model declares non-contiguous `--local-layer-mask` support."""
+    return bool(model.get("supports_local_layer_mask", False))
+
+
+def model_pinned_local_layers(model: dict[str, Any]) -> list[int]:
+    """Return sorted backbone indices that default local on GPU (e.g. MXFP8 boundary layers)."""
+    n = model_backbone_layers(model)
+    arch = model.get("architecture") or {}
+    raw = arch.get("fp8_boundary_layers") or []
+    return sorted({int(i) for i in raw if 0 <= int(i) < n})
+
+
+def model_layer_costs(model: dict[str, Any]) -> list[float]:
+    """Return per-layer routed expert GiB vector driven strictly by catalog metadata."""
+    n = int(model["layers"])
+    profile = model.get("bitwidth_profile")
+    if isinstance(profile, dict):
+        low_set = set(profile.get("low_bit_layers") or [])
+        low_gib = float(profile.get("low_bit_gib", model["per_layer_gib"]))
+        high_gib = float(profile.get("high_bit_gib", model["per_layer_gib"]))
+        dense_prefix = set(profile.get("dense_prefix") or [])
+        costs: list[float] = []
+        for idx in range(n):
+            if idx in dense_prefix:
+                costs.append(round(low_gib * 0.65, 3))
+            elif idx in low_set:
+                costs.append(low_gib)
+            else:
+                costs.append(high_gib)
+        return costs
+    arch = model.get("architecture") or {}
+    fp8_layers = set(model_pinned_local_layers(model))
+    fp8_gib = arch.get("fp8_boundary_layer_gib")
+    base_gib = float(model["per_layer_gib"])
+    if fp8_layers and fp8_gib is not None:
+        fg = float(fp8_gib)
+        return [fg if idx in fp8_layers else base_gib for idx in range(n)]
+    return [base_gib] * n
+
+
+def select_local_layers(model: dict[str, Any], k: int) -> list[int]:
+    """Select which K layer indices stay on the CUDA coordinator according to placement_policy."""
+    n = int(model["layers"])
+    k = max(0, min(n, k))
+    if k == 0:
+        return []
+    policy = model.get("placement_policy", "prefix")
+    if policy == "3bit_first" and isinstance(model.get("bitwidth_profile"), dict):
+        prof = model["bitwidth_profile"]
+        ordered: list[int] = []
+        seen: set[int] = set()
+        for idx in list(prof.get("dense_prefix") or []) + list(prof.get("low_bit_layers") or []):
+            if 0 <= idx < n and idx not in seen:
+                ordered.append(idx)
+                seen.add(idx)
+        for idx in range(n):
+            if idx not in seen:
+                ordered.append(idx)
+                seen.add(idx)
+        return sorted(ordered[:k])
+    if model_supports_layer_mask(model):
+        arch = model.get("architecture") or {}
+        ordered = []
+        seen = set()
+        # Priority 1: looped core layers (e.g. Inkling-2-Mini 3-pass L6..17)
+        for idx in arch.get("loop_core_layers") or []:
+            ii = int(idx)
+            if 0 <= ii < n and ii not in seen:
+                ordered.append(ii)
+                seen.add(ii)
+        # Priority 2: MXFP8 boundary layers (kept GPU-local whenever K fits them)
+        for ii in model_pinned_local_layers(model):
+            if ii not in seen:
+                ordered.append(ii)
+                seen.add(ii)
+        # Priority 3: remaining layers in ascending order
+        for ii in range(n):
+            if ii not in seen:
+                ordered.append(ii)
+                seen.add(ii)
+        return sorted(ordered[:k])
+    return list(range(k))
+
+
+def model_default_local_layer_mask(model: dict[str, Any]) -> str | None:
+    """Return catalog default `--local-layer-mask` string when declared, else None."""
+    arch = model.get("architecture") or {}
+    raw = arch.get("default_local_layer_mask")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def parse_layer_mask_spec(raw: str, num_layers: int) -> set[int]:
+    """Parse a hex bitmask ('0x...') or comma-separated index/range list ('6-17,20-23') into layer indices."""
+    s = raw.strip()
+    if not s:
+        return set()
+    if s.lower().startswith("0x"):
+        val = int(s, 16)
+        if val < 0:
+            raise ValueError(f"Negative layer mask: {raw!r}")
+        if num_layers > 0 and (val >> num_layers) != 0:
+            raise ValueError(f"Layer mask {raw!r} sets bits beyond backbone layers 0..{num_layers - 1}")
+        return {i for i in range(num_layers) if (val >> i) & 1}
+    out: set[int] = set()
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            pieces = tok.split("-")
+            if len(pieces) != 2:
+                raise ValueError(f"Invalid layer range {tok!r} in {raw!r}")
+            lo, hi = int(pieces[0].strip()), int(pieces[1].strip())
+            if lo < 0 or hi < lo or hi >= num_layers:
+                raise ValueError(f"Layer range {tok!r} out of bounds [0, {num_layers - 1}]")
+            out.update(range(lo, hi + 1))
+        else:
+            idx = int(tok)
+            if idx < 0 or idx >= num_layers:
+                raise ValueError(f"Layer index {idx} out of bounds [0, {num_layers - 1}]")
+            out.add(idx)
+    return out
+
+
+def format_layer_mask_ranges(layers: set[int] | list[int]) -> str:
+    """Format a set of layer indices into compact sorted range notation (e.g. '6-17,20-23')."""
+    if not layers:
+        return ""
+    s = sorted(set(int(x) for x in layers))
+    ranges: list[str] = []
+    start = prev = s[0]
+    for x in s[1:]:
+        if x == prev + 1:
+            prev = x
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = x
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def resolve_effective_local_layers(
+    model: dict[str, Any],
+    local_layers_arg: int | None,
+    local_layer_mask_arg: str | None,
+    rank1_local_layers: int | None = None,
+) -> dict[str, Any]:
+    """Resolve effective local/remote layer sets across worker and serve commands."""
+    slug = model["slug"]
+    mask_raw = local_layer_mask_arg.strip() if isinstance(local_layer_mask_arg, str) else None
+    if mask_raw == "":
+        mask_raw = None
+
+    supports_mask = model_supports_layer_mask(model)
+    if mask_raw is not None and not supports_mask:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--local-layer-mask is not supported for {slug} (use --local-layers K).",
+        )
+
+    backbone_layers = model_backbone_layers(model)
+    min_k, max_k = model_local_layer_bounds(model)
+
+    if supports_mask and (mask_raw is not None or local_layers_arg is None):
+        if local_layers_arg is None and mask_raw is None:
+            default_mask = model_default_local_layer_mask(model)
+            if default_mask:
+                mask_raw = default_mask
+                local_layers = 0
+            else:
+                local_layers = int(model.get("default_local_layers", 0))
+        else:
+            local_layers = int(local_layers_arg if local_layers_arg is not None else 0)
+        if local_layers < 0 or local_layers > backbone_layers:
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"--local-layers {local_layers} out of range [0, {backbone_layers}] for {slug}.",
+            )
+        masked_set: set[int] = set()
+        if mask_raw is not None:
+            try:
+                masked_set = parse_layer_mask_spec(mask_raw, backbone_layers)
+            except ValueError as exc:
+                raise HybridAFDError(
+                    "ERR_INVALID_ARGS",
+                    f"Invalid --local-layer-mask {mask_raw!r}: {exc}",
+                ) from exc
+        effective_local = set(range(local_layers)) | masked_set
+        effective_local_sorted = sorted(effective_local)
+        effective_remote_sorted = sorted(set(range(backbone_layers)) - effective_local)
+        if len(effective_local) < min_k or len(effective_local) > max_k:
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"Effective local layer count {len(effective_local)} out of range [{min_k}, {max_k}] for {slug}.",
+            )
+        if len(effective_remote_sorted) < 1:
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"Local layer selection must leave at least 1 remote MoE layer on Mac (backbone 0..{backbone_layers - 1}).",
+            )
+        is_contiguous_prefix = effective_local_sorted == list(range(len(effective_local_sorted)))
+        canonical_mask = format_layer_mask_ranges(effective_local) if not is_contiguous_prefix else None
+        start_layer = len(effective_local_sorted) if is_contiguous_prefix else 0
+        costs = model_layer_costs(model)
+        local_moe_gib = round(sum(costs[i] for i in effective_local_sorted if i < len(costs)), 2)
+        remote_moe_gib = round(sum(costs[i] for i in effective_remote_sorted if i < len(costs)), 2)
+        return {
+            "backbone_layers": backbone_layers,
+            "local_layers": start_layer,
+            "rank1_local_layers": None,
+            "remote_start_layer": start_layer,
+            "local_layer_mask": canonical_mask,
+            "local_layer_indices": effective_local_sorted,
+            "remote_layer_indices": effective_remote_sorted,
+            "local_moe_layers": len(effective_local_sorted),
+            "remote_moe_layers": len(effective_remote_sorted),
+            "local_moe_gib": local_moe_gib,
+            "remote_moe_gib": remote_moe_gib,
+        }
+
+    local_layers = int(local_layers_arg if local_layers_arg is not None else model.get("default_local_layers", 0))
+    stats = model_layer_stats(model, local_layers, rank1_local_layers)
+    remote_start_layer = stats["remote_start_layer"]
+    if local_layers < min_k or remote_start_layer > max_k:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} out of engine-supported range [{min_k}, {max_k}] for {slug}.",
+        )
+    if remote_start_layer >= backbone_layers or stats["remote_moe_layers"] < 1:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--local-layers {local_layers} / --rank1-local-layers {stats['rank1_local_layers']} must leave at least 1 remote MoE layer on Mac (backbone 0..{backbone_layers - 1}).",
+        )
+    per_layer = float(model.get("per_layer_gib", 0.0))
+    mac_per_layer = float(model.get("mac_per_layer_gib") or per_layer)
+    return {
+        "backbone_layers": backbone_layers,
+        "local_layers": local_layers,
+        "rank1_local_layers": stats["rank1_local_layers"],
+        "remote_start_layer": remote_start_layer,
+        "local_layer_mask": None,
+        "local_layer_indices": list(range(remote_start_layer)),
+        "remote_layer_indices": list(range(remote_start_layer, backbone_layers)),
+        "local_moe_layers": stats["local_moe_layers"],
+        "remote_moe_layers": stats["remote_moe_layers"],
+        "local_moe_gib": round(stats["local_moe_layers"] * per_layer, 2),
+        "remote_moe_gib": round(stats["remote_moe_layers"] * mac_per_layer, 2),
+    }
+
+
 def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
     """Strictly validate the declarative catalog structure and cross-references."""
     if not isinstance(data, dict):
@@ -213,6 +466,14 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
             raise CatalogValidationError(
                 f"Model {slug}: shard_layout must be one of {ALLOWED_SHARD_LAYOUTS}."
             )
+        if not is_lab:
+            golden_shas = model.get("golden_shas")
+            if isinstance(golden_shas, dict):
+                for gname, gval in golden_shas.items():
+                    if isinstance(gval, str) and gval.strip().lower().startswith("pending"):
+                        raise CatalogValidationError(
+                            f"Model {slug}: public model cannot have placeholder golden_shas[{gname!r}] = {gval!r}."
+                        )
         if model["layers"] <= 0:
             raise CatalogValidationError(f"Model {slug}: layers must be positive.")
         for num_field in ("total_gib", "per_layer_gib", "base_coord_gib", "min_rtx_gib", "min_mac_gib"):
