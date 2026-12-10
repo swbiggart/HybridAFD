@@ -256,6 +256,23 @@ kernel void mxfp4_down_combine_ptrs_dec(
       ACT, EXPS, IDS, WTS, Y, a, partial, sg, lane, tg);
 }
 
+// Per-slot pointer-table down_proj decode (outputs SLOT_OUT for models with per-expert output RMSNorm, e.g. Ergo):
+// grid = (ceil(hidden / (CFG_SG_PER_TG * CFG_RPS)), n_rows * topk, 1), TG = (CFG_SG_PER_TG * 32, 1, 1)
+kernel void mxfp4_down_slots_ptrs_dec(
+    const device bfloat* ACT [[buffer(0)]],
+    const device Fp4ExpertPtrs* EXPS [[buffer(1)]],
+    const device uint* IDS [[buffer(2)]],
+    device bfloat* SLOT_OUT [[buffer(3)]],
+    constant GroupedArgs& a [[buffer(4)]],
+    threadgroup bfloat4* tg_a [[threadgroup(0)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  rs_ptrs_down_slots_dec<Mxfp4Codec>(
+      ACT, EXPS, IDS, SLOT_OUT, a, tg_a, tid, sg, lane, tg);
+}
+
 // Grouped-by-expert pointer-table gate+up+act (BM <= 8, threadgroup X staging, ZERO spills):
 // grid = (ceil(inter / 4), n_tiles, 1), TG = (128, 1, 1)
 kernel void mxfp4_gate_up_glu_ptrs_grouped(
@@ -299,9 +316,10 @@ kernel void mxfp4_gate_up_glu_ptrs_grouped(
 
   const uint K = a.hidden;
   const uint K4 = K >> 5;
+  const bool has_gate = (ep.wg != 0ull) && (a.act_mode != 3u);
   const uint r_clamped = min(row, a.inter - 1u);
-  const device uint2* wg0 = (const device uint2*)ep.wg + (size_t(r_clamped) * K4 + lane) * 2u;
-  const device uchar* sg0 = (const device uchar*)ep.sg + size_t(r_clamped) * K4 + lane;
+  const device uint2* wg0 = has_gate ? ((const device uint2*)ep.wg + (size_t(r_clamped) * K4 + lane) * 2u) : nullptr;
+  const device uchar* sg0 = has_gate ? ((const device uchar*)ep.sg + size_t(r_clamped) * K4 + lane) : nullptr;
   const device uint2* wu0 = (const device uint2*)ep.wu + (size_t(r_clamped) * K4 + lane) * 2u;
   const device uchar* su0 = (const device uchar*)ep.su + size_t(r_clamped) * K4 + lane;
 
@@ -316,8 +334,8 @@ kernel void mxfp4_gate_up_glu_ptrs_grouped(
 
     if (row_valid && (k0 + lane * 32u) < K) {
       const uint off4 = k0 >> 5;
-      const uint4 wgv = load_u4_al8(wg0 + off4 * 2u);
-      const uchar sgv = sg0[off4];
+      const uint4 wgv = has_gate ? load_u4_al8(wg0 + off4 * 2u) : uint4(0u);
+      const uchar sgv = has_gate ? sg0[off4] : uchar(0u);
       const uint4 wuv = load_u4_al8(wu0 + off4 * 2u);
       const uchar suv = su0[off4];
       const uint lane_x = lane * 8u;
@@ -326,7 +344,7 @@ kernel void mxfp4_gate_up_glu_ptrs_grouped(
         if (m < m_cnt) {
           bfloat4 xv[8];
           load_bf16_32_tg(&tg_x[m][lane_x], xv);
-          acc_g[m] = mxfp4_scaled_fma(mxfp4_dot32_bf4(xv, wgv), sgv, acc_g[m]);
+          if (has_gate) acc_g[m] = mxfp4_scaled_fma(mxfp4_dot32_bf4(xv, wgv), sgv, acc_g[m]);
           acc_u[m] = mxfp4_scaled_fma(mxfp4_dot32_bf4(xv, wuv), suv, acc_u[m]);
         }
       }
@@ -338,11 +356,11 @@ kernel void mxfp4_gate_up_glu_ptrs_grouped(
   #pragma unroll
   for (uint m = 0; m < MXFP4_GRP_BM; ++m) {
     if (m < m_cnt) {
-      const float gval = simd_sum(acc_g[m]);
+      const float gval = has_gate ? simd_sum(acc_g[m]) : 0.0f;
       const float uval = simd_sum(acc_u[m]);
       if (lane == 0) {
         ACT[size_t(tg_slot[m]) * a.inter + row] =
-            fp4_apply_act(gval, uval, a.act_mode, a.act_limit, a.act_alpha);
+            fp4_apply_act(gval, uval, a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap);
       }
     }
   }
@@ -476,11 +494,12 @@ kernel void mxfp4_gate_up_glu_mma_prefill(
 
   const uint n0 = tg.x * 32u;
   const Fp4ExpertPtrs ep = EXPS[tile.expert];
+  const bool has_gate = (ep.wg != 0ull) && (a.act_mode != 3u);
   const uint K = a.hidden;
   const uint K_u32 = K >> 3;
   const uint K_s32 = K >> 5;
-  const device uint* wg_base = (const device uint*)ep.wg;
-  const device uchar* sg_base = (const device uchar*)ep.sg;
+  const device uint* wg_base = has_gate ? (const device uint*)ep.wg : nullptr;
+  const device uchar* sg_base = has_gate ? (const device uchar*)ep.sg : nullptr;
   const device uint* wu_base = (const device uint*)ep.wu;
   const device uchar* su_base = (const device uchar*)ep.su;
 
@@ -492,7 +511,7 @@ kernel void mxfp4_gate_up_glu_mma_prefill(
   for (uint mi = 0; mi < 2u; ++mi) {
     #pragma unroll
     for (uint ni = 0; ni < 2u; ++ni) {
-      acc_g[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      if (has_gate) acc_g[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
       acc_u[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
   }
@@ -521,14 +540,18 @@ kernel void mxfp4_gate_up_glu_mma_prefill(
       const uint rs = wr_row0 + pass * 16u;
       const uint rg = n0 + rs;
       if (rg < a.inter && (k0 + q * 8u) < K) {
-        const float sc_g = mxfp4_ue8m0_scale_x16384(sg_base[size_t(rg) * K_s32 + s_off]);
+        if (has_gate) {
+          const float sc_g = mxfp4_ue8m0_scale_x16384(sg_base[size_t(rg) * K_s32 + s_off]);
+          fp4_unpack8_bf16(wg_base[size_t(rg) * K_u32 + w_off], sc_g, &tg_wg[rs][q * 8u]);
+        }
         const float sc_u = mxfp4_ue8m0_scale_x16384(su_base[size_t(rg) * K_s32 + s_off]);
-        fp4_unpack8_bf16(wg_base[size_t(rg) * K_u32 + w_off], sc_g, &tg_wg[rs][q * 8u]);
         fp4_unpack8_bf16(wu_base[size_t(rg) * K_u32 + w_off], sc_u, &tg_wu[rs][q * 8u]);
       } else {
-        threadgroup bfloat4* dg = (threadgroup bfloat4*)(&tg_wg[rs][q * 8u]);
+        if (has_gate) {
+          threadgroup bfloat4* dg = (threadgroup bfloat4*)(&tg_wg[rs][q * 8u]);
+          dg[0] = bfloat4(bfloat(0.0f)); dg[1] = bfloat4(bfloat(0.0f));
+        }
         threadgroup bfloat4* du = (threadgroup bfloat4*)(&tg_wu[rs][q * 8u]);
-        dg[0] = bfloat4(bfloat(0.0f)); dg[1] = bfloat4(bfloat(0.0f));
         du[0] = bfloat4(bfloat(0.0f)); du[1] = bfloat4(bfloat(0.0f));
       }
     }
@@ -541,10 +564,13 @@ kernel void mxfp4_gate_up_glu_mma_prefill(
       simdgroup_load(mx1, &tg_x[sg_m * 16u + 8u][ks], 64);
       #pragma unroll
       for (uint ni = 0; ni < 2u; ++ni) {
-        simdgroup_bfloat8x8 mwg, mwu;
-        simdgroup_load(mwg, &tg_wg[sg_n * 16u + ni * 8u][ks], 64, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(acc_g[0][ni], mx0, mwg, acc_g[0][ni]);
-        simdgroup_multiply_accumulate(acc_g[1][ni], mx1, mwg, acc_g[1][ni]);
+        simdgroup_bfloat8x8 mwu;
+        if (has_gate) {
+          simdgroup_bfloat8x8 mwg;
+          simdgroup_load(mwg, &tg_wg[sg_n * 16u + ni * 8u][ks], 64, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_g[0][ni], mx0, mwg, acc_g[0][ni]);
+          simdgroup_multiply_accumulate(acc_g[1][ni], mx1, mwg, acc_g[1][ni]);
+        }
         simdgroup_load(mwu, &tg_wu[sg_n * 16u + ni * 8u][ks], 64, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc_u[0][ni], mx0, mwu, acc_u[0][ni]);
         simdgroup_multiply_accumulate(acc_u[1][ni], mx1, mwu, acc_u[1][ni]);
@@ -560,7 +586,7 @@ kernel void mxfp4_gate_up_glu_mma_prefill(
     #pragma unroll
     for (uint ni = 0; ni < 2u; ++ni) {
       const uint off = (sg_m * 16u + mi * 8u) * 32u + (sg_n * 16u + ni * 8u);
-      simdgroup_store(acc_g[mi][ni], tg_og + off, 32);
+      if (has_gate) simdgroup_store(acc_g[mi][ni], tg_og + off, 32);
       simdgroup_store(acc_u[mi][ni], tg_ou + off, 32);
     }
   }
@@ -571,7 +597,9 @@ kernel void mxfp4_gate_up_glu_mma_prefill(
     const uint c = idx & 31u;
     const uint out_r = n0 + c;
     if (out_r < a.inter) {
-      ACT[size_t(tg_slot[m]) * a.inter + out_r] = fp4_apply_act(tg_og[m * 32u + c], tg_ou[m * 32u + c], a.act_mode, a.act_limit, a.act_alpha);
+      const float gv = has_gate ? tg_og[m * 32u + c] : 0.0f;
+      ACT[size_t(tg_slot[m]) * a.inter + out_r] =
+          fp4_apply_act(gv, tg_ou[m * 32u + c], a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap);
     }
   }
 }
@@ -686,3 +714,140 @@ kernel void mxfp4_down_proj_mma_prefill(
     }
   }
 }
+
+#if defined(HYBRIDAFD_HAS_NAX) && HYBRIDAFD_HAS_NAX
+// ============================================================================
+// Metal 4 NAX Grouped MoE Prefill (Apple M5+ / applegpu_g17+):
+//   BM=64, BN=64 (gate+up+act) / BN=128 (down), BK=64, TG=256 (8-SG NAX).
+//   Supports both pointer-table (Ergo/generic) and contiguous (DeepSeek-V4.1) layouts.
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void mxfp4_gate_up_glu_nax_prefill(
+    const device bfloat* X [[buffer(0)]],
+    const device Fp4ExpertPtrs* EXPS [[buffer(1)]],
+    const device GroupedTile* TILES [[buffer(2)]],
+    const device uint* SLOTS [[buffer(3)]],
+    device ushort* ACT [[buffer(4)]],
+    constant GroupedArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= a.n_tiles) return;
+  const GroupedTile tile = TILES[tg.y];
+  const uint m_cnt = min(tile.count, NAX_MOE_BM);
+  if (m_cnt == 0u) return;
+
+  threadgroup bfloat Xs[64][64];
+  threadgroup bfloat Wg[64][64];
+  threadgroup bfloat Wu[64][64];
+  threadgroup uint tg_slot[64];
+  threadgroup uint tg_tok[64];
+
+  const Fp4ExpertPtrs ep = EXPS[tile.expert];
+  const bool has_gate = (ep.wg != 0ull) && (a.act_mode != 3u);
+  nax_moe_mxfp4_gu_m64n64_body(
+      X,
+      has_gate ? (const device uint2*)ep.wg : nullptr,
+      has_gate ? (const device uchar*)ep.sg : nullptr,
+      (const device uint2*)ep.wu,
+      (const device uchar*)ep.su,
+      has_gate,
+      SLOTS, tile.offset, m_cnt, ACT, a.hidden, a.inter, a.topk,
+      a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap,
+      Xs, Wg, Wu, tg_slot, tg_tok, tid, tg.x * 64u);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void mxfp4_down_proj_nax_prefill(
+    const device bfloat* ACT [[buffer(0)]],
+    const device Fp4ExpertPtrs* EXPS [[buffer(1)]],
+    const device GroupedTile* TILES [[buffer(2)]],
+    const device uint* SLOTS [[buffer(3)]],
+    device ushort* SLOT_OUT [[buffer(4)]],
+    constant GroupedArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= a.n_tiles) return;
+  const GroupedTile tile = TILES[tg.y];
+  const uint m_cnt = min(tile.count, NAX_MOE_BM);
+  if (m_cnt == 0u) return;
+
+  threadgroup bfloat Xs[64][64];
+  threadgroup bfloat Wd[128][64];
+  threadgroup uint tg_slot[64];
+
+  const Fp4ExpertPtrs ep = EXPS[tile.expert];
+  nax_moe_mxfp4_dn_m64n128_body(
+      ACT, (const device uint2*)ep.wd, (const device uchar*)ep.sd,
+      SLOTS, tile.offset, m_cnt, SLOT_OUT, a.inter, a.hidden,
+      Xs, Wd, tg_slot, tid, tg.x * 128u);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void mxfp4_contig_gate_up_glu_nax_prefill(
+    const device bfloat* X [[buffer(0)]],
+    const device uint4* WG [[buffer(1)]],
+    const device uchar* SG [[buffer(2)]],
+    const device uint4* WU [[buffer(3)]],
+    const device uchar* SU [[buffer(4)]],
+    const device GroupedTile* TILES [[buffer(5)]],
+    const device uint* SLOTS [[buffer(6)]],
+    device ushort* ACT [[buffer(7)]],
+    constant GroupedArgs& a [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= a.n_tiles) return;
+  const GroupedTile tile = TILES[tg.y];
+  const uint m_cnt = min(tile.count, NAX_MOE_BM);
+  if (m_cnt == 0u) return;
+
+  threadgroup bfloat Xs[64][64];
+  threadgroup bfloat Wg[64][64];
+  threadgroup bfloat Wu[64][64];
+  threadgroup uint tg_slot[64];
+  threadgroup uint tg_tok[64];
+
+  const uint K = a.hidden;
+  const size_t e_w_stride = size_t(a.inter) * size_t(K >> 4);
+  const size_t e_s_stride = size_t(a.inter) * size_t(K >> 5);
+  const device uint2* wg_e = (const device uint2*)WG + size_t(tile.expert) * e_w_stride;
+  const device uchar* sg_e = SG + size_t(tile.expert) * e_s_stride;
+  const device uint2* wu_e = (const device uint2*)WU + size_t(tile.expert) * e_w_stride;
+  const device uchar* su_e = SU + size_t(tile.expert) * e_s_stride;
+  const bool has_gate = (a.act_mode != 3u);
+  nax_moe_mxfp4_gu_m64n64_body(
+      X, wg_e, sg_e, wu_e, su_e, has_gate,
+      SLOTS, tile.offset, m_cnt, ACT, K, a.inter, a.topk,
+      a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap,
+      Xs, Wg, Wu, tg_slot, tg_tok, tid, tg.x * 64u);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void mxfp4_contig_down_proj_nax_prefill(
+    const device bfloat* ACT [[buffer(0)]],
+    const device uint4* WD [[buffer(1)]],
+    const device uchar* SD [[buffer(2)]],
+    const device GroupedTile* TILES [[buffer(3)]],
+    const device uint* SLOTS [[buffer(4)]],
+    device ushort* SLOT_OUT [[buffer(5)]],
+    constant GroupedArgs& a [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= a.n_tiles) return;
+  const GroupedTile tile = TILES[tg.y];
+  const uint m_cnt = min(tile.count, NAX_MOE_BM);
+  if (m_cnt == 0u) return;
+
+  threadgroup bfloat Xs[64][64];
+  threadgroup bfloat Wd[128][64];
+  threadgroup uint tg_slot[64];
+
+  const uint K = a.inter;
+  const size_t e_w_stride = size_t(a.hidden) * size_t(K >> 4);
+  const size_t e_s_stride = size_t(a.hidden) * size_t(K >> 5);
+  const device uint2* wd_e = (const device uint2*)WD + size_t(tile.expert) * e_w_stride;
+  const device uchar* sd_e = SD + size_t(tile.expert) * e_s_stride;
+  nax_moe_mxfp4_dn_m64n128_body(
+      ACT, wd_e, sd_e, SLOTS, tile.offset, m_cnt, SLOT_OUT, K, a.hidden,
+      Xs, Wd, tg_slot, tid, tg.x * 128u);
+}
+#endif // HYBRIDAFD_HAS_NAX

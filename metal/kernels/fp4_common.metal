@@ -86,7 +86,7 @@ struct GroupedTile {
 struct GroupedArgs {
   uint hidden, inter, e_start, e_count, topk, n_rows, n_tiles, act_mode;
   float scale_g, scale_u, scale_d, act_limit;
-  float act_alpha, pad0, pad1, pad2;
+  float act_alpha, gate_softcap, up_softcap, pad2;
 };
 
 // Shared activation helper for grouped prefill & pointer-table decode:
@@ -94,22 +94,34 @@ struct GroupedArgs {
 //   act_mode == 1: clamped SwiGLU (DeepSeek-V4.1, limit=10.0)
 //   act_mode == 2: SwiGLU-OAI (alpha=a.act_alpha [default 1.702], limit=7.0)
 //   act_mode == 3: ReLU^2 (non-gated up_proj only)
-//   act_mode == 4: SoftcappedSwiGLU (gate_cap=limit [default 4.0], up_cap=alpha [default 25.0])
-inline bfloat fp4_apply_act(float gval, float uval, uint act_mode, float limit, float alpha = 1.702f) {
+//   act_mode == 4: SoftcappedSwiGLU (Inkling-2: exact BF16-rounded inputs matching CUDA ink2o::act)
+inline bfloat fp4_apply_act(
+    float gval,
+    float uval,
+    uint act_mode,
+    float limit,
+    float alpha = 1.702f,
+    float gate_softcap = 0.0f,
+    float up_softcap = 0.0f) {
+  if (act_mode == 4u) {
+    // Match TensorFold CUDA modelopt.cu ink2o::act: BF16-rounded gate & up inputs,
+    // g = gate_cap * tanh(raw / gate_cap), u = up_cap * tanh(up / up_cap),
+    // sigmoid = 1 / (1 + exp(-raw)), out = bfloat((g * sigmoid) * u).
+    const float raw = float(bfloat(gval));
+    const float u_in = float(bfloat(uval));
+    const float gcap = (gate_softcap > 0.0f) ? gate_softcap : 4.0f;
+    const float ucap = (up_softcap > 0.0f) ? up_softcap : 25.0f;
+    const float g_eff = gcap * precise::tanh(precise::divide(raw, gcap));
+    const float u_eff = ucap * precise::tanh(precise::divide(u_in, ucap));
+    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-raw));
+    return bfloat((g_eff * sig) * u_eff);
+  }
   float up = float(bfloat(uval));
   if (act_mode == 3u) {
     const float r = max(up, 0.0f);
     return bfloat(r * r);
   }
   float gate = float(bfloat(gval));
-  if (act_mode == 4u) {
-    const float gcap = (limit > 0.0f) ? limit : 4.0f;
-    const float ucap = (alpha > 0.0f) ? alpha : 25.0f;
-    const float gc = gcap * precise::tanh(precise::divide(gate, gcap));
-    const float uc = ucap * precise::tanh(precise::divide(up, ucap));
-    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-gate));
-    return bfloat((gc * sig) * uc);
-  }
   if (act_mode == 2u) {
     const float a_val = (alpha > 0.0f) ? alpha : 1.702f;
     const float gc = min(gate, limit);
@@ -244,7 +256,133 @@ kernel void fp4_weighted_combine(
   Y[size_t(r) * a.hidden + c] = bfloat(acc * a.scale_d);
 }
 
-// Zero-compute raw DRAM bandwidth floor kernel shared by MXFP4 and NVFP4.
+// Exact FP32 weighted top-k combine after grouped down_proj (for lossless EP=2 TB5 RDMA/TCP reduction).
+// grid = (ceil(hidden / 256), n_rows, 1), TG = (256, 1, 1)
+kernel void fp4_weighted_combine_f32(
+    const device bfloat* EOUT [[buffer(0)]],
+    const device uint* IDS [[buffer(1)]],
+    const device float* WTS [[buffer(2)]],
+    device float* Y_F32 [[buffer(3)]],
+    constant FusedArgs& a [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint c = gid.x;
+  const uint r = gid.y;
+  if (r >= a.n_rows || c >= a.hidden) return;
+  const uint row_base = r * a.topk;
+  float acc = 0.0f;
+  for (uint tk = 0u; tk < a.topk; ++tk) {
+    const uint raw = IDS[row_base + tk];
+    if (raw >= a.e_start && raw < a.e_start + a.e_count) {
+      const uint slot = row_base + tk;
+      acc = fma(WTS[slot], float(EOUT[size_t(slot) * a.hidden + c]), acc);
+    }
+  }
+  Y_F32[size_t(r) * a.hidden + c] = acc * a.scale_d;
+}
+
+// High-parallelism 2-stage per-expert RMSNorm + weighted combine (Amazon Ergo):
+// Stage 1: compute per-slot rstd[slot] = rsqrt(mean(EOUT[slot, :]^2) + rms_eps) across all (n_rows * topk) slots.
+// grid = (1, n_rows * topk, 1), TG = (256, 1, 1)
+kernel void fp4_rmsnorm_slot_rstd(
+    const device bfloat* EOUT [[buffer(0)]],
+    const device uint* IDS [[buffer(1)]],
+    device float* RSTD [[buffer(2)]],
+    constant FusedArgs& a [[buffer(3)]],
+    constant float& rms_eps [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint slot = tg.y;
+  const uint raw = IDS[slot];
+  if (raw < a.e_start || raw >= a.e_start + a.e_count) {
+    if (tid == 0u) RSTD[slot] = 0.0f;
+    return;
+  }
+  const uint H = a.hidden;
+  const device bfloat* e_row = EOUT + size_t(slot) * H;
+  float lsq = 0.0f;
+  if ((H & 3u) == 0u) {
+    for (uint c0 = tid * 4u; c0 < H; c0 += 1024u) {
+      const bfloat4 bv = *(const device bfloat4*)(e_row + c0);
+      const float4 fv = float4(float(bv.x), float(bv.y), float(bv.z), float(bv.w));
+      lsq = fma(fv.x, fv.x, fma(fv.y, fv.y, fma(fv.z, fv.z, fma(fv.w, fv.w, lsq))));
+    }
+  } else {
+    for (uint c = tid; c < H; c += 256u) {
+      const float v = float(e_row[c]);
+      lsq = fma(v, v, lsq);
+    }
+  }
+  lsq = simd_sum(lsq);
+  threadgroup float sg_sq[8];
+  if (lane == 0u) sg_sq[sg] = lsq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const float tot = simd_sum((lane < 8u) ? sg_sq[lane] : 0.0f);
+    if (lane == 0u) {
+      RSTD[slot] = precise::rsqrt(tot / float(H) + rms_eps);
+    }
+  }
+}
+
+// Stage 2: barrier-free parallel apply scale + BF16 round + FP32 weighted combine.
+// grid = (ceil(hidden / 256), n_rows, 1), TG = (256, 1, 1)
+template <typename OutT>
+inline void fp4_rmsnorm_apply_combine_impl(
+    const device bfloat* EOUT,
+    const device float* E_NORM,
+    const device float* RSTD,
+    const device uint* IDS,
+    const device float* WTS,
+    device OutT* Y,
+    constant FusedArgs& a,
+    uint2 gid) {
+  const uint c = gid.x;
+  const uint r = gid.y;
+  if (r >= a.n_rows || c >= a.hidden) return;
+  const uint H = a.hidden;
+  const uint row_base = r * a.topk;
+  float acc = 0.0f;
+  for (uint tk = 0u; tk < a.topk; ++tk) {
+    const uint slot = row_base + tk;
+    const uint raw = IDS[slot];
+    if (raw >= a.e_start && raw < a.e_start + a.e_count) {
+      const uint local_e = raw - a.e_start;
+      const float v = float(EOUT[size_t(slot) * H + c]);
+      const float sc = E_NORM[size_t(local_e) * H + c];
+      const float normed = float(bfloat(v * RSTD[slot] * sc));
+      acc = fma(WTS[slot], normed, acc);
+    }
+  }
+  Y[size_t(r) * H + c] = OutT(acc * a.scale_d);
+}
+
+kernel void fp4_rmsnorm_apply_combine(
+    const device bfloat* EOUT [[buffer(0)]],
+    const device float* E_NORM [[buffer(1)]],
+    const device float* RSTD [[buffer(2)]],
+    const device uint* IDS [[buffer(3)]],
+    const device float* WTS [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant FusedArgs& a [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  fp4_rmsnorm_apply_combine_impl<bfloat>(EOUT, E_NORM, RSTD, IDS, WTS, Y, a, gid);
+}
+
+kernel void fp4_rmsnorm_apply_combine_f32(
+    const device bfloat* EOUT [[buffer(0)]],
+    const device float* E_NORM [[buffer(1)]],
+    const device float* RSTD [[buffer(2)]],
+    const device uint* IDS [[buffer(3)]],
+    const device float* WTS [[buffer(4)]],
+    device float* Y_F32 [[buffer(5)]],
+    constant FusedArgs& a [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  fp4_rmsnorm_apply_combine_impl<float>(EOUT, E_NORM, RSTD, IDS, WTS, Y_F32, a, gid);
+}
+
+// Zero-compute raw DRAM bandwidth floor kernel shared by MXFP4, NVFP4, and MXFP8.
 kernel void afd_mxfp4_mem_copy(
     const device uint4* W [[buffer(0)]],
     const device uint* UNIQ_IDS [[buffer(1)]],

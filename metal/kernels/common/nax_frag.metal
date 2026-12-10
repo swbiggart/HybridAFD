@@ -89,9 +89,27 @@ inline float nax_silu_f32(float x) {
 // Unified activation helper:
 //   act_mode == 0xFFu: standalone Qwen4 exact F32 SwiGLU -> BF16
 //   act_mode == 0..4:  AFD worker fp4_apply_act contract (standard, clamped, OAI, ReLU^2, softcapped)
-inline ushort nax_apply_act_bf16_bits(float gval, float uval, uint act_mode, float limit, float alpha) {
+inline ushort nax_apply_act_bf16_bits(
+    float gval,
+    float uval,
+    uint act_mode,
+    float limit,
+    float alpha,
+    float gate_softcap = 0.0f,
+    float up_softcap = 0.0f) {
     if (act_mode == 0xFFu) {
         return nax_round_bf16(nax_silu_f32(gval) * uval);
+    }
+    if (act_mode == 4u) {
+        // Matches TensorFold CUDA modelopt.cu ink2o::act formula & fp4_apply_act.
+        const float raw = float(bfloat(gval));
+        const float u_in = float(bfloat(uval));
+        const float gcap = (gate_softcap > 0.0f) ? gate_softcap : 4.0f;
+        const float ucap = (up_softcap > 0.0f) ? up_softcap : 25.0f;
+        const float g_eff = gcap * precise::tanh(precise::divide(raw, gcap));
+        const float u_eff = ucap * precise::tanh(precise::divide(u_in, ucap));
+        const float sig = precise::divide(1.0f, 1.0f + precise::exp(-raw));
+        return as_type<ushort>(bfloat((g_eff * sig) * u_eff));
     }
     float up = float(bfloat(uval));
     if (act_mode == 3u) {
@@ -99,14 +117,6 @@ inline ushort nax_apply_act_bf16_bits(float gval, float uval, uint act_mode, flo
         return as_type<ushort>(bfloat(r * r));
     }
     float gate = float(bfloat(gval));
-    if (act_mode == 4u) {
-        const float gcap = (limit > 0.0f) ? limit : 4.0f;
-        const float ucap = (alpha > 0.0f) ? alpha : 25.0f;
-        const float gc = gcap * precise::tanh(precise::divide(gate, gcap));
-        const float uc = ucap * precise::tanh(precise::divide(up, ucap));
-        const float sig = precise::divide(1.0f, 1.0f + precise::exp(-gate));
-        return as_type<ushort>(bfloat((gc * sig) * uc));
-    }
     if (act_mode == 2u) {
         const float a_val = (alpha > 0.0f) ? alpha : 1.702f;
         const float gc = min(gate, limit);
@@ -121,6 +131,85 @@ inline ushort nax_apply_act_bf16_bits(float gval, float uval, uint act_mode, flo
     }
     const float silu = float(bfloat(gate / (1.0f + precise::exp(-gate))));
     return as_type<ushort>(bfloat(silu * up));
+}
+
+// Unpack 8 E2M1 weights from one uint32 word (with implicit 2^-14 half2 scale) into 8 BF16 values in SMEM.
+inline void nax_unpack_fp4_8_scaled_to_smem(uint u, float sc, threadgroup bfloat* dst) {
+    const half2 a = as_type<half2>(((u << 9) & 0x0E000E00u) | ((u << 12) & 0x80008000u));
+    const half2 b = as_type<half2>(((u << 5) & 0x0E000E00u) | ((u << 8) & 0x80008000u));
+    const half2 c = as_type<half2>(((u << 1) & 0x0E000E00u) | ((u << 4) & 0x80008000u));
+    const half2 d = as_type<half2>(((u >> 3) & 0x0E000E00u) | (u & 0x80008000u));
+    threadgroup bfloat4* d4 = (threadgroup bfloat4*)dst;
+    d4[0] = bfloat4(bfloat(float(a.x) * sc), bfloat(float(b.x) * sc), bfloat(float(c.x) * sc), bfloat(float(d.x) * sc));
+    d4[1] = bfloat4(bfloat(float(a.y) * sc), bfloat(float(b.y) * sc), bfloat(float(c.y) * sc), bfloat(float(d.y) * sc));
+}
+
+// Lossless MXFP4 (16 E2M1 weights + UE8M0 block-32 scale) -> 16 BF16 values in SMEM.
+// Exact on Apple GPU FTZ hardware for all normal UE8M0 codes e in [2, 254] (e == 255 -> NAN).
+inline void nax_unpack_mxfp4_16_to_smem(uint2 raw, uchar sc_u8, threadgroup bfloat* dst) {
+    if (sc_u8 < 241u) {
+        const float sc = as_type<float>((uint(sc_u8) + 14u) << 23);
+        nax_unpack_fp4_8_scaled_to_smem(raw.x, sc, dst + 0u);
+        nax_unpack_fp4_8_scaled_to_smem(raw.y, sc, dst + 8u);
+        return;
+    }
+    const float sc_hi = (sc_u8 == 255u) ? NAN : as_type<float>(uint(sc_u8) << 23);
+    const uint words[2] = { raw.x, raw.y };
+    threadgroup bfloat4* d4 = (threadgroup bfloat4*)dst;
+    #pragma clang loop unroll(full)
+    for (uint wi = 0u; wi < 2u; ++wi) {
+        const uint u = words[wi];
+        const half2 a = as_type<half2>(((u << 9) & 0x0E000E00u) | ((u << 12) & 0x80008000u));
+        const half2 b = as_type<half2>(((u << 5) & 0x0E000E00u) | ((u << 8) & 0x80008000u));
+        const half2 c = as_type<half2>(((u << 1) & 0x0E000E00u) | ((u << 4) & 0x80008000u));
+        const half2 d = as_type<half2>(((u >> 3) & 0x0E000E00u) | (u & 0x80008000u));
+        d4[wi * 2u + 0u] = bfloat4(
+            bfloat((float(a.x) * 16384.0f) * sc_hi), bfloat((float(b.x) * 16384.0f) * sc_hi),
+            bfloat((float(c.x) * 16384.0f) * sc_hi), bfloat((float(d.x) * 16384.0f) * sc_hi));
+        d4[wi * 2u + 1u] = bfloat4(
+            bfloat((float(a.y) * 16384.0f) * sc_hi), bfloat((float(b.y) * 16384.0f) * sc_hi),
+            bfloat((float(c.y) * 16384.0f) * sc_hi), bfloat((float(d.y) * 16384.0f) * sc_hi));
+    }
+}
+
+// Lossless NVFP4 (16 E2M1 weights + FP8 E4M3FN block-16 scale) -> 16 BF16 values in SMEM.
+// Every finite E2M1 (3 sig bits) x E4M3 (4 sig bits) product has <= 7 sig bits -> bit-exact in BF16.
+inline void nax_unpack_nvfp4_16_to_smem(uint2 raw, uchar sc_e4m3, threadgroup bfloat* dst) {
+    const uint mag = uint(sc_e4m3 & 0x7Fu);
+    const float sc = (mag == 0x7Fu)
+        ? NAN
+        : (float(as_type<half>(ushort(((uint(sc_e4m3 & 0x80u)) << 8) | (mag << 7)))) * 4194304.0f);
+    nax_unpack_fp4_8_scaled_to_smem(raw.x, sc, dst + 0u);
+    nax_unpack_fp4_8_scaled_to_smem(raw.y, sc, dst + 8u);
+}
+
+// Lossless MXFP8 (16 OCP FP8 E4M3FN weights + UE8M0 block-32 scale) -> 16 BF16 values in SMEM.
+// Exact on Apple GPU FTZ hardware for all normal UE8M0 codes e in [10, 254] (e == 255 -> NAN).
+inline void nax_unpack_mxfp8_16_to_smem(uint4 raw, uchar sc_u8, threadgroup bfloat* dst) {
+    const uchar4 c0 = as_type<uchar4>(raw.x);
+    const uchar4 c1 = as_type<uchar4>(raw.y);
+    const uchar4 c2 = as_type<uchar4>(raw.z);
+    const uchar4 c3 = as_type<uchar4>(raw.w);
+    const float sc = (sc_u8 == 0u)
+        ? (as_type<float>(1u << 23) * 0.5f)
+        : ((sc_u8 == 255u) ? NAN : as_type<float>(uint(sc_u8) << 23));
+    const float4 v0 = float4(
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c0.x])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c0.y])),
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c0.z])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c0.w]))) * sc;
+    const float4 v1 = float4(
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c1.x])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c1.y])),
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c1.z])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c1.w]))) * sc;
+    const float4 v2 = float4(
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c2.x])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c2.y])),
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c2.z])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c2.w]))) * sc;
+    const float4 v3 = float4(
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c3.x])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c3.y])),
+        float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c3.z])), float(as_type<bfloat>(q4_fp8_e4m3_bf16_lut[c3.w]))) * sc;
+    threadgroup bfloat4* d4 = (threadgroup bfloat4*)dst;
+    d4[0] = bfloat4(bfloat(v0.x), bfloat(v0.y), bfloat(v0.z), bfloat(v0.w));
+    d4[1] = bfloat4(bfloat(v1.x), bfloat(v1.y), bfloat(v1.z), bfloat(v1.w));
+    d4[2] = bfloat4(bfloat(v2.x), bfloat(v2.y), bfloat(v2.z), bfloat(v2.w));
+    d4[3] = bfloat4(bfloat(v3.x), bfloat(v3.y), bfloat(v3.z), bfloat(v3.w));
 }
 
 #if HYBRIDAFD_HAS_NAX
@@ -1290,6 +1379,357 @@ inline void nax_moe_fp8_dn_m64n128_body(
             }
         }
     }
+}
+
+// ============================================================================
+// 7. Shared Quantized (MXFP4 / NVFP4 / MXFP8) Grouped MoE NAX Bodies
+//    Hardware-pipelined 8-simdgroup NAX (`execution_simdgroups<8>`, BM=64,
+//    BN=64 for gate+up+act / BN=128 for down, BK=64, TG=256).
+//    Losslessly dequantizes E2M1/FP8 + UE8M0/E4M3 scales into BF16 threadgroup
+//    tiles in 1 coalesced pass (2 passes for BN=128 down), then executes NAX
+//    FP32-accumulated matmul2d. Strictly row-independent along M -> 0-ULP
+//    chunk/pass-size invariant (`cold == warm`).
+//    QuantKind: 0 = MXFP4 (E2M1 + UE8M0 g32), 1 = NVFP4 (E2M1 + E4M3 g16 + s2),
+//               2 = MXFP8 (FP8 E4M3 + UE8M0 g32).
+// ============================================================================
+template <uint QuantKind>
+inline void nax_load_quant_w16_to_smem(
+    const device uint2* w_base,
+    const device uchar* s_base,
+    uint row_idx,
+    uint k0,
+    uint wq,
+    uint K_u2,
+    uint K_s,
+    threadgroup bfloat* dst) {
+    if (QuantKind == 0u) {
+        const uint2 raw = w_base[size_t(row_idx) * K_u2 + (k0 >> 4) + wq];
+        const uchar sc = s_base[size_t(row_idx) * K_s + (k0 >> 5) + (wq >> 1)];
+        nax_unpack_mxfp4_16_to_smem(raw, sc, dst);
+    } else if (QuantKind == 1u) {
+        const uint2 raw = w_base[size_t(row_idx) * K_u2 + (k0 >> 4) + wq];
+        const uchar sc = s_base[size_t(row_idx) * K_s + (k0 >> 4) + wq];
+        nax_unpack_nvfp4_16_to_smem(raw, sc, dst);
+    } else {
+        const size_t w_off2 = size_t(row_idx) * K_u2 + ((k0 >> 4) + wq) * 2u;
+        const uint4 raw = uint4(w_base[w_off2], w_base[w_off2 + 1u]);
+        const uchar sc = s_base[size_t(row_idx) * K_s + (k0 >> 5) + (wq >> 1)];
+        nax_unpack_mxfp8_16_to_smem(raw, sc, dst);
+    }
+}
+
+inline void nax_zero_bf16_16(threadgroup bfloat* dst) {
+    threadgroup uint4* d = (threadgroup uint4*)dst;
+    d[0] = uint4(0u);
+    d[1] = uint4(0u);
+}
+
+template <uint QuantKind>
+inline void nax_moe_quant_gu_m64n64_body(
+    const device bfloat* X,
+    const device uint2* wg_e,
+    const device uchar* sg_e,
+    const device uint2* wu_e,
+    const device uchar* su_e,
+    float s2_g,
+    float s2_u,
+    bool has_gate,
+    const device uint* SLOTS,
+    uint tile_offset,
+    uint m_cnt,
+    device ushort* ACT,
+    uint K, uint inter, uint topk,
+    uint act_mode, float act_limit, float act_alpha,
+    float gate_softcap, float up_softcap,
+    threadgroup bfloat (*Xs)[64],
+    threadgroup bfloat (*Wg)[64],
+    threadgroup bfloat (*Wu)[64],
+    threadgroup uint* tg_slot,
+    threadgroup uint* tg_tok,
+    uint tid, uint n0) {
+    using namespace mpp::tensor_ops;
+    if (K == 0u || m_cnt == 0u) return;
+    if (tid < m_cnt) {
+        const uint s = SLOTS[tile_offset + tid];
+        tg_slot[tid] = s;
+        tg_tok[tid] = s / topk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc_sg8 = matmul2d_descriptor(
+        64, 64, 64, false, true, HYBRIDAFD_NAX_RELAXED, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_sg8, execution_simdgroups<8>> op_sg8;
+    auto xs_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &Xs[0][0], dextents<int32_t, 2>(64, 64));
+    auto wg_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &Wg[0][0], dextents<int32_t, 2>(64, 64));
+    auto wu_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &Wu[0][0], dextents<int32_t, 2>(64, 64));
+
+    auto acc_g = op_sg8.template get_destination_cooperative_tensor<decltype(xs_ten), decltype(wg_ten), float>();
+    auto acc_u = op_sg8.template get_destination_cooperative_tensor<decltype(xs_ten), decltype(wu_ten), float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < acc_u.get_capacity(); ++i) {
+        if (has_gate) acc_g[i] = 0.0f;
+        acc_u[i] = 0.0f;
+    }
+
+    const uint rx0 = tid >> 3;        // 0..31 (256 threads)
+    const uint cx8 = (tid & 7u) * 8u; // 0,8,..,56
+    const uint wr = tid >> 2;         // 0..63 (single pass!)
+    const uint wq = tid & 3u;         // 0..3
+    const uint wc16 = wq * 16u;       // 0,16,32,48
+    const uint rg = n0 + wr;
+    const uint K_u2 = (QuantKind == 2u) ? (K >> 3) : (K >> 4);
+    const uint K_s  = (QuantKind == 1u) ? (K >> 4) : (K >> 5);
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint r = rx0 + pass * 32u;
+            threadgroup uint4* dx = (threadgroup uint4*)(&Xs[r][cx8]);
+            if (r < m_cnt && (k0 + cx8 + 8u) <= K) {
+                *dx = *(const device uint4*)(X + size_t(tg_tok[r]) * K + k0 + cx8);
+            } else {
+                *dx = uint4(0u);
+                if (r < m_cnt && (k0 + cx8) < K) {
+                    const device bfloat* xs_src = X + size_t(tg_tok[r]) * K + k0 + cx8;
+                    for (uint ci = 0u; ci < 8u && (k0 + cx8 + ci) < K; ++ci) {
+                        Xs[r][cx8 + ci] = xs_src[ci];
+                    }
+                }
+            }
+        }
+        if (rg < inter && (k0 + wc16) < K) {
+            if (has_gate) {
+                nax_load_quant_w16_to_smem<QuantKind>(wg_e, sg_e, rg, k0, wq, K_u2, K_s, &Wg[wr][wc16]);
+            }
+            nax_load_quant_w16_to_smem<QuantKind>(wu_e, su_e, rg, k0, wq, K_u2, K_s, &Wu[wr][wc16]);
+        } else {
+            if (has_gate) nax_zero_bf16_16(&Wg[wr][wc16]);
+            nax_zero_bf16_16(&Wu[wr][wc16]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (has_gate) op_sg8.run(xs_ten, wg_ten, acc_g);
+        op_sg8.run(xs_ten, wu_ten, acc_u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto cb = op_sg8.template get_destination_cooperative_tensor<decltype(xs_ten), decltype(wu_ten), bfloat>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < acc_u.get_capacity(); ++i) {
+        const float gv = has_gate ? ((QuantKind == 1u) ? (acc_g[i] * s2_g) : acc_g[i]) : 0.0f;
+        const float uv = (QuantKind == 1u) ? (acc_u[i] * s2_u) : acc_u[i];
+        cb[i] = as_type<bfloat>(nax_apply_act_bf16_bits(
+            gv, uv, act_mode, act_limit, act_alpha, gate_softcap, up_softcap));
+    }
+    cb.store(xs_ten);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        const uint r = rx0 + pass * 32u;
+        if (r < m_cnt) {
+            if (n0 + cx8 + 8u <= inter) {
+                *(device uint4*)(ACT + size_t(tg_slot[r]) * inter + n0 + cx8) = *(threadgroup uint4*)(&Xs[r][cx8]);
+            } else if (n0 + cx8 < inter) {
+                device ushort* dst_row = ACT + size_t(tg_slot[r]) * inter + n0 + cx8;
+                for (uint ci = 0u; ci < 8u && (n0 + cx8 + ci) < inter; ++ci) {
+                    dst_row[ci] = as_type<ushort>(Xs[r][cx8 + ci]);
+                }
+            }
+        }
+    }
+}
+
+template <uint QuantKind>
+inline void nax_moe_quant_dn_m64n128_body(
+    const device bfloat* ACT,
+    const device uint2* wd_e,
+    const device uchar* sd_e,
+    float s2_d,
+    const device uint* SLOTS,
+    uint tile_offset,
+    uint m_cnt,
+    device ushort* EOUT,
+    uint K, uint hidden,
+    threadgroup bfloat (*Xs)[64],
+    threadgroup bfloat (*Wd)[64],
+    threadgroup uint* tg_slot,
+    uint tid, uint n0) {
+    using namespace mpp::tensor_ops;
+    if (K == 0u || m_cnt == 0u) return;
+    if (tid < m_cnt) tg_slot[tid] = SLOTS[tile_offset + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc_sg8 = matmul2d_descriptor(
+        64, 128, 64, false, true, HYBRIDAFD_NAX_RELAXED, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_sg8, execution_simdgroups<8>> op_sg8;
+    auto xs_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &Xs[0][0], dextents<int32_t, 2>(64, 64));
+    auto wd_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &Wd[0][0], dextents<int32_t, 2>(64, 128));
+
+    auto acc = op_sg8.template get_destination_cooperative_tensor<decltype(xs_ten), decltype(wd_ten), float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    const uint rx0 = tid >> 3;        // 0..31 (256 threads)
+    const uint cx8 = (tid & 7u) * 8u; // 0,8,..,56
+    const uint wr0 = tid >> 2;        // 0..63 (2 passes -> 128 rows)
+    const uint wq = tid & 3u;         // 0..3
+    const uint wc16 = wq * 16u;       // 0,16,32,48
+    const uint K_u2 = (QuantKind == 2u) ? (K >> 3) : (K >> 4);
+    const uint K_s  = (QuantKind == 1u) ? (K >> 4) : (K >> 5);
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint r = rx0 + pass * 32u;
+            threadgroup uint4* dx = (threadgroup uint4*)(&Xs[r][cx8]);
+            if (r < m_cnt && (k0 + cx8 + 8u) <= K) {
+                *dx = *(const device uint4*)(ACT + size_t(tg_slot[r]) * K + k0 + cx8);
+            } else {
+                *dx = uint4(0u);
+                if (r < m_cnt && (k0 + cx8) < K) {
+                    const device bfloat* act_src = ACT + size_t(tg_slot[r]) * K + k0 + cx8;
+                    for (uint ci = 0u; ci < 8u && (k0 + cx8 + ci) < K; ++ci) {
+                        Xs[r][cx8 + ci] = act_src[ci];
+                    }
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint wr = wr0 + pass * 64u;
+            const uint cg = n0 + wr;
+            if (cg < hidden && (k0 + wc16) < K) {
+                nax_load_quant_w16_to_smem<QuantKind>(wd_e, sd_e, cg, k0, wq, K_u2, K_s, &Wd[wr][wc16]);
+            } else {
+                nax_zero_bf16_16(&Wd[wr][wc16]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op_sg8.run(xs_ten, wd_ten, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto cb = op_sg8.template get_destination_cooperative_tensor<decltype(xs_ten), decltype(wd_ten), bfloat>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < acc.get_capacity(); ++i) {
+        cb[i] = bfloat((QuantKind == 1u) ? (acc[i] * s2_d) : acc[i]);
+    }
+    auto ys_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &Wd[0][0], dextents<int32_t, 2>(128, 64));
+    cb.store(ys_ten);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup bfloat (*Ys)[128] = (threadgroup bfloat (*)[128])(&Wd[0][0]);
+    const uint sr0 = tid >> 4;         // 0..15 (256 threads)
+    const uint sc8 = (tid & 15u) * 8u; // 0,8,..,120
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint r = sr0 + pass * 16u;
+        if (r < m_cnt) {
+            if (n0 + sc8 + 8u <= hidden) {
+                *(device uint4*)(EOUT + size_t(tg_slot[r]) * hidden + n0 + sc8) = *(threadgroup uint4*)(&Ys[r][sc8]);
+            } else if (n0 + sc8 < hidden) {
+                device ushort* dst_row = EOUT + size_t(tg_slot[r]) * hidden + n0 + sc8;
+                for (uint ci = 0u; ci < 8u && (n0 + sc8 + ci) < hidden; ++ci) {
+                    dst_row[ci] = as_type<ushort>(Ys[r][sc8 + ci]);
+                }
+            }
+        }
+    }
+}
+
+// Named public wrappers matching V030_BLOWOUT_PLAN.md PR 1 contract:
+inline void nax_moe_mxfp4_gu_m64n64_body(
+    const device bfloat* X,
+    const device uint2* wg_e, const device uchar* sg_e,
+    const device uint2* wu_e, const device uchar* su_e,
+    bool has_gate,
+    const device uint* SLOTS, uint tile_offset, uint m_cnt,
+    device ushort* ACT, uint K, uint inter, uint topk,
+    uint act_mode, float act_limit, float act_alpha, float gate_softcap, float up_softcap,
+    threadgroup bfloat (*Xs)[64], threadgroup bfloat (*Wg)[64], threadgroup bfloat (*Wu)[64],
+    threadgroup uint* tg_slot, threadgroup uint* tg_tok, uint tid, uint n0) {
+    nax_moe_quant_gu_m64n64_body<0u>(
+        X, wg_e, sg_e, wu_e, su_e, 1.0f, 1.0f, has_gate,
+        SLOTS, tile_offset, m_cnt, ACT, K, inter, topk,
+        act_mode, act_limit, act_alpha, gate_softcap, up_softcap,
+        Xs, Wg, Wu, tg_slot, tg_tok, tid, n0);
+}
+
+inline void nax_moe_mxfp4_dn_m64n128_body(
+    const device bfloat* ACT,
+    const device uint2* wd_e, const device uchar* sd_e,
+    const device uint* SLOTS, uint tile_offset, uint m_cnt,
+    device ushort* EOUT, uint K, uint hidden,
+    threadgroup bfloat (*Xs)[64], threadgroup bfloat (*Wd)[64],
+    threadgroup uint* tg_slot, uint tid, uint n0) {
+    nax_moe_quant_dn_m64n128_body<0u>(
+        ACT, wd_e, sd_e, 1.0f, SLOTS, tile_offset, m_cnt,
+        EOUT, K, hidden, Xs, Wd, tg_slot, tid, n0);
+}
+
+inline void nax_moe_nvfp4_gu_m64n64_body(
+    const device bfloat* X,
+    const device uint2* wg_e, const device uchar* sg_e,
+    const device uint2* wu_e, const device uchar* su_e,
+    float s2_g, float s2_u, bool has_gate,
+    const device uint* SLOTS, uint tile_offset, uint m_cnt,
+    device ushort* ACT, uint K, uint inter, uint topk,
+    uint act_mode, float act_limit, float act_alpha, float gate_softcap, float up_softcap,
+    threadgroup bfloat (*Xs)[64], threadgroup bfloat (*Wg)[64], threadgroup bfloat (*Wu)[64],
+    threadgroup uint* tg_slot, threadgroup uint* tg_tok, uint tid, uint n0) {
+    nax_moe_quant_gu_m64n64_body<1u>(
+        X, wg_e, sg_e, wu_e, su_e, s2_g, s2_u, has_gate,
+        SLOTS, tile_offset, m_cnt, ACT, K, inter, topk,
+        act_mode, act_limit, act_alpha, gate_softcap, up_softcap,
+        Xs, Wg, Wu, tg_slot, tg_tok, tid, n0);
+}
+
+inline void nax_moe_nvfp4_dn_m64n128_body(
+    const device bfloat* ACT,
+    const device uint2* wd_e, const device uchar* sd_e,
+    float s2_d,
+    const device uint* SLOTS, uint tile_offset, uint m_cnt,
+    device ushort* EOUT, uint K, uint hidden,
+    threadgroup bfloat (*Xs)[64], threadgroup bfloat (*Wd)[64],
+    threadgroup uint* tg_slot, uint tid, uint n0) {
+    nax_moe_quant_dn_m64n128_body<1u>(
+        ACT, wd_e, sd_e, s2_d, SLOTS, tile_offset, m_cnt,
+        EOUT, K, hidden, Xs, Wd, tg_slot, tid, n0);
+}
+
+inline void nax_moe_mxfp8_gu_m64n64_body(
+    const device bfloat* X,
+    const device uint2* wg_e, const device uchar* sg_e,
+    const device uint2* wu_e, const device uchar* su_e,
+    bool has_gate,
+    const device uint* SLOTS, uint tile_offset, uint m_cnt,
+    device ushort* ACT, uint K, uint inter, uint topk,
+    uint act_mode, float act_limit, float act_alpha, float gate_softcap, float up_softcap,
+    threadgroup bfloat (*Xs)[64], threadgroup bfloat (*Wg)[64], threadgroup bfloat (*Wu)[64],
+    threadgroup uint* tg_slot, threadgroup uint* tg_tok, uint tid, uint n0) {
+    nax_moe_quant_gu_m64n64_body<2u>(
+        X, wg_e, sg_e, wu_e, su_e, 1.0f, 1.0f, has_gate,
+        SLOTS, tile_offset, m_cnt, ACT, K, inter, topk,
+        act_mode, act_limit, act_alpha, gate_softcap, up_softcap,
+        Xs, Wg, Wu, tg_slot, tg_tok, tid, n0);
+}
+
+inline void nax_moe_mxfp8_dn_m64n128_body(
+    const device bfloat* ACT,
+    const device uint2* wd_e, const device uchar* sd_e,
+    const device uint* SLOTS, uint tile_offset, uint m_cnt,
+    device ushort* EOUT, uint K, uint hidden,
+    threadgroup bfloat (*Xs)[64], threadgroup bfloat (*Wd)[64],
+    threadgroup uint* tg_slot, uint tid, uint n0) {
+    nax_moe_quant_dn_m64n128_body<2u>(
+        ACT, wd_e, sd_e, 1.0f, SLOTS, tile_offset, m_cnt,
+        EOUT, K, hidden, Xs, Wd, tg_slot, tid, n0);
 }
 
 #endif // HYBRIDAFD_HAS_NAX

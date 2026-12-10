@@ -236,7 +236,7 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["selected"]["split"]["local_layers"], 22)
         self.assertEqual(res["selected"]["performance"]["source"], "measured")
-        self.assertEqual(res["selected"]["performance"]["tok_s"], 142.1)
+        self.assertEqual(res["selected"]["performance"]["tok_s"], 147.7)
         self.assertEqual(res["selected"]["wire_format"], "bf16")
 
         # Unmeasured context/slots exceeding receipt envelope -> estimated (NEVER "measured"!)
@@ -291,9 +291,9 @@ class TestHybridAFDCLI(unittest.TestCase):
         if "minimax-m3-nvfp4" in self._active_slugs():
             res_mm = run_plan_cmd(SimpleNamespace(preset="1x-rtx6000-256g-minimax-m3", list_presets=False))
             self.assertTrue(res_mm["ok"])
-            self.assertEqual(res_mm["selected"]["split"]["local_layers"], 18)
+            self.assertEqual(res_mm["selected"]["split"]["local_layers"], 17)
             self.assertEqual(res_mm["selected"]["performance"]["source"], "measured")
-            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 29.2)
+            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 49.3)
 
     def test_download_index_driven_all_4_launch_models_and_zero_shard_hard_fail(self) -> None:
         cat = Catalog.load()
@@ -620,7 +620,7 @@ class TestHybridAFDCLI(unittest.TestCase):
             srv.stop()
 
     def test_monitor_replay_and_serve_default_ports(self) -> None:
-        receipt = REPO_ROOT / "benchmarks" / "receipts" / "workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json"
+        receipt = REPO_ROOT / "benchmarks" / "receipts" / "workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json"
         res = run_monitor_cmd(
             SimpleNamespace(
                 replay=str(receipt),
@@ -634,7 +634,7 @@ class TestHybridAFDCLI(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "replay")
-        self.assertAlmostEqual(res["tok_s"], 284.1, places=1)
+        self.assertAlmostEqual(res["tok_s"], 392.7, places=1)
 
         with tempfile.TemporaryDirectory() as td:
             wdir = _make_fake_dsv41_gpu_weights(Path(td) / "dsv41", local_layers=20)
@@ -800,12 +800,27 @@ class TestHybridAFDCLI(unittest.TestCase):
                             local_layers=preset.local_layers,
                         )
                     s_args.weights = str(dsv41_wdirs[preset.local_layers])
+                elif preset.model == "ergo-1.1t-mxfp4":
+                    ew = Path(td) / f"ergo_gpu_k{preset.local_layers}"
+                    ew.mkdir(parents=True, exist_ok=True)
+                    (ew / "config.json").write_text('{"model_type": "ergo"}\n', encoding="utf-8")
+                    (ew / "model-top.safetensors").write_bytes(b"0" * 64)
+                    (ew / "model-upper-nonrouted.safetensors").write_bytes(b"0" * 64)
+                    for li in range(preset.local_layers):
+                        (ew / f"model-layer-{li:02d}.safetensors").write_bytes(b"0" * 64)
+                    s_args.weights = str(ew)
                 else:
                     s_args.weights = str(wdir)
                 s_args.binary = str(fake_bin)
+                if getattr(s_args, "drafter", None):
+                    dr_dir = Path(td) / "fake_drafter"
+                    dr_dir.mkdir(parents=True, exist_ok=True)
+                    (dr_dir / "config.json").write_text('{"model_type": "qwen3"}\n', encoding="utf-8")
+                    (dr_dir / "model.safetensors").write_bytes(b"0" * 64)
+                    s_args.drafter = str(dr_dir)
                 s_args.skip_worker_probe = True
                 s_args.json = True
-                if preset.gpus == 2 and preset.model != "deepseek-v41-flash":
+                if preset.gpus == 2 and preset.model not in ("deepseek-v41-flash", "ergo-1.1t-mxfp4"):
                     s_args.dry_run = True  # verify 2-rank plan cleanly without spawning real subprocesses
                 s_res = run_serve_cmd(
                     s_args,
@@ -822,7 +837,7 @@ class TestHybridAFDCLI(unittest.TestCase):
                 self.assertTrue(s_res["ok"], f"preset {name} serve_cmd failed")
                 vram_checks = [c for c in s_res["checks"] if c["check"] == "vram"]
                 self.assertEqual(vram_checks[0]["status"], "PASS", f"preset {name} failed vram check: {vram_checks}")
-                if preset.gpus == 2 and preset.model != "deepseek-v41-flash":
+                if preset.gpus == 2 and preset.model not in ("deepseek-v41-flash", "ergo-1.1t-mxfp4"):
                     self.assertTrue(s_res["multi_rank"])
                     self.assertIn("rank0_env", s_res)
                     self.assertIn("rank1_env", s_res)

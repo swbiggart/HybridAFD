@@ -6,7 +6,7 @@ services:
       dockerfile: docker/Dockerfile
       args:
         TENSORFOLD_SHA: ${TENSORFOLD_SHA:-}
-    image: ghcr.io/swbiggart/hybridafd:${HYBRIDAFD_IMAGE_TAG:-0.2.2}
+    image: ghcr.io/swbiggart/hybridafd:${HYBRIDAFD_IMAGE_TAG:-0.3.0}
     network_mode: host
     # Required for NCCL shared-memory (SHM) transport across multi-GPU TP=2 ranks
     ipc: host

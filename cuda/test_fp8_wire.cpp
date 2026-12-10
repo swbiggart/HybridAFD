@@ -17,7 +17,16 @@
 #include <thread>
 #include <vector>
 
+// GCC 13 -Wextra flags `enum : 0u` inside afd_client.h under -Werror; keep
+// afd_client.h untouched here to preserve locked kernel fingerprints.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wextra"
+#endif
 #include "afd_client.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "afd_engine_api.h"
 #include "afd_model_spec.h"
 

@@ -775,7 +775,7 @@ inline void rs_ptrs_gate_up_dec(
     if (j < CFG_RPS && (row0 + j) < a.inter) {
       const float gv = has_gate ? (Codec::HAS_TENSOR_SCALE ? (simd_sum(acc_g[j]) * ep.s2_g) : simd_sum(acc_g[j])) : 0.0f;
       const float uv = Codec::HAS_TENSOR_SCALE ? (simd_sum(acc_u[j]) * ep.s2_u) : simd_sum(acc_u[j]);
-      res[j] = fp4_apply_act(gv, uv, act_mode, a.act_limit, a.act_alpha);
+      res[j] = fp4_apply_act(gv, uv, act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap);
     }
   }
   if (lane == 0) {
@@ -1119,6 +1119,129 @@ inline void rs_ptrs_up_relu2_narrow_dec(
       #pragma unroll
       for (uint j = 0; j < RS_MAX_RPS; ++j) {
         if (j < CFG_RPS && (row0 + j) < a.inter) out[j] = res[j];
+      }
+    }
+  }
+}
+
+// Per-slot pointer-table down_proj decode (outputs SLOT_OUT[slot, hidden] for models with
+// per-expert output RMSNorm before weighted combine, e.g. Amazon Ergo).
+// grid = (ceil(hidden / (CFG_SG_PER_TG * CFG_RPS)), n_rows * topk, 1), TG = (CFG_SG_PER_TG * 32, 1, 1)
+template <typename Codec>
+inline void rs_ptrs_down_slots_dec(
+    const device bfloat* ACT,
+    const device Fp4ExpertPtrs* EXPS,
+    const device uint* IDS,
+    device bfloat* SLOT_OUT,
+    constant GroupedArgs& a,
+    threadgroup bfloat4* tg_a,
+    uint tid,
+    uint sg,
+    uint lane,
+    uint3 tg) {
+  const uint slot = tg.y;
+  const uint raw = IDS[slot];
+  if (raw < a.e_start || raw >= a.e_start + a.e_count) return;
+  const uint col0 = (tg.x * CFG_SG_PER_TG + sg) * CFG_RPS;
+  const bool col_valid = (col0 < a.hidden);
+  if (CFG_STAGE_X == 0u && !col_valid) return;
+
+  const Fp4ExpertPtrs ep = EXPS[raw - a.e_start];
+  const uint K = a.inter;
+  const uint K4 = K >> Codec::W_SHIFT;
+  const uint KG = K >> Codec::S_SHIFT;
+  const device bfloat* a_base = ACT + size_t(slot) * K;
+  const device bfloat* ar = a_base + lane * Codec::LANE_WIDTH;
+  const uint c_safe = min(col0, a.hidden - 1u);
+  const size_t sc_safe = rs_scale_row_index<Codec::SCALE_ADDR>(size_t(c_safe));
+  const device uint2* wd0 = (const device uint2*)ep.wd + (size_t(c_safe) * K4 + lane) * 2u;
+  const device typename Codec::ScaleT* sd0 = RS_CODEC_HAS_SCALE
+      ? ((const device typename Codec::ScaleT*)ep.sd + sc_safe * KG + (lane >> Codec::LANE_S_SHIFT))
+      : nullptr;
+
+  float edot[RS_MAX_RPS];
+  #pragma unroll
+  for (uint j = 0; j < RS_MAX_RPS; ++j) {
+    if (j < CFG_RPS) edot[j] = 0.0f;
+  }
+
+  for (uint k0 = 0; k0 < K; k0 += Codec::K_STEP) {
+    typename Codec::ActVec av;
+    if (CFG_STAGE_X != 0u) {
+      const uint nthreads = CFG_SG_PER_TG * 32u;
+      const uint rem_k4 = min(Codec::TG_X_BF4, (K - k0) >> 2);
+      const device bfloat4* src4 = (const device bfloat4*)(a_base + k0);
+      for (uint idx = tid; idx < rem_k4; idx += nthreads) {
+        tg_a[idx] = src4[idx];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (col_valid && (k0 + lane * Codec::LANE_WIDTH) < K) {
+        Codec::load_act_tg(tg_a + lane * (Codec::LANE_WIDTH >> 2), av);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      if (col_valid && (k0 + lane * Codec::LANE_WIDTH) < K) {
+        Codec::load_act_dev(ar + k0, av);
+      }
+    }
+    if (col_valid && (k0 + lane * Codec::LANE_WIDTH) < K) {
+      const uint off4 = k0 >> Codec::W_SHIFT;
+      const uint offg = (Codec::W_SHIFT == Codec::S_SHIFT) ? off4 : (k0 >> Codec::S_SHIFT);
+      if (CFG_RPS >= Codec::DC_PTRS_MLP_MIN_RPS) {
+        uint4 wv[RS_MAX_RPS];
+        typename Codec::ScaleT sv[RS_MAX_RPS];
+        #pragma unroll
+        for (uint j = 0; j < RS_MAX_RPS; ++j) {
+          if (j < CFG_RPS && (col0 + j) < a.hidden) {
+            const size_t j4 = size_t(j) * K4 + off4;
+            const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
+            wv[j] = load_u4_al8(wd0 + j4 * 2u);
+            if (RS_CODEC_HAS_SCALE) sv[j] = sd0[jg];
+          }
+        }
+        #pragma unroll
+        for (uint j = 0; j < RS_MAX_RPS; ++j) {
+          if (j < CFG_RPS && (col0 + j) < a.hidden) {
+            const typename Codec::ScaleT sval = RS_CODEC_HAS_SCALE ? sv[j] : typename Codec::ScaleT(0);
+            edot[j] = Codec::dot_fma(av, wv[j], sval, typename Codec::BiasT(0.0f), edot[j]);
+          }
+        }
+      } else {
+        #pragma unroll
+        for (uint j = 0; j < RS_MAX_RPS; ++j) {
+          if (j < CFG_RPS && (col0 + j) < a.hidden) {
+            const size_t j4 = size_t(j) * K4 + off4;
+            const size_t jg = rs_scale_j_from_j4<Codec>(j4, j, KG, offg);
+            const typename Codec::ScaleT sval = RS_CODEC_HAS_SCALE ? sd0[jg] : typename Codec::ScaleT(0);
+            edot[j] = Codec::dot_fma(av, load_u4_al8(wd0 + j4 * 2u), sval, typename Codec::BiasT(0.0f), edot[j]);
+          }
+        }
+      }
+    }
+  }
+
+  if (!col_valid) return;
+  device bfloat* out = SLOT_OUT + size_t(slot) * a.hidden + col0;
+  bfloat res[RS_MAX_RPS];
+  #pragma unroll
+  for (uint j = 0; j < RS_MAX_RPS; ++j) {
+    if (j < CFG_RPS && (col0 + j) < a.hidden) {
+      const float dv = Codec::HAS_TENSOR_SCALE ? (simd_sum(edot[j]) * ep.s2_d) : simd_sum(edot[j]);
+      if (lane == 0) res[j] = bfloat(dv);
+    }
+  }
+  if (lane == 0) {
+    if (CFG_RPS == 8u && (col0 + 8u) <= a.hidden && ((a.hidden & 3u) == 0u)) {
+      *(device bfloat4*)(out + 0u) = bfloat4(res[0], res[1], res[2], res[3]);
+      *(device bfloat4*)(out + 4u) = bfloat4(res[4], res[5], res[6], res[7]);
+    } else if (CFG_RPS == 4u && (col0 + 4u) <= a.hidden && ((a.hidden & 3u) == 0u)) {
+      *(device bfloat4*)(out) = bfloat4(res[0], res[1], res[2], res[3]);
+    } else if (CFG_RPS == 2u && (col0 + 2u) <= a.hidden && ((a.hidden & 1u) == 0u)) {
+      *(device bfloat2*)(out) = bfloat2(res[0], res[1]);
+    } else {
+      #pragma unroll
+      for (uint j = 0; j < RS_MAX_RPS; ++j) {
+        if (j < CFG_RPS && (col0 + j) < a.hidden) out[j] = res[j];
       }
     }
   }

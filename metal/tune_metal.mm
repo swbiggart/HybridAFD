@@ -18,9 +18,16 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,9 +40,11 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -46,17 +55,19 @@ enum class QuantKind {
   Affine8,
   Mxfp4,
   Nvfp4,
+  Mxfp8,
   Fp8,
   Bf16,
 };
 
 static inline bool is_fp4_or_fp8_or_bf16(QuantKind q) {
-  return q == QuantKind::Mxfp4 || q == QuantKind::Nvfp4 || q == QuantKind::Fp8 || q == QuantKind::Bf16;
+  return q == QuantKind::Mxfp4 || q == QuantKind::Nvfp4 || q == QuantKind::Mxfp8 || q == QuantKind::Fp8 || q == QuantKind::Bf16;
 }
 
 static inline size_t stage_x_bytes_for(QuantKind q) {
   switch (q) {
     case QuantKind::Affine8:
+    case QuantKind::Mxfp8:
     case QuantKind::Fp8:  return 128u * 8u;
     case QuantKind::Bf16: return 64u * 8u;
     default:              return 256u * 8u;
@@ -103,8 +114,8 @@ struct GroupedArgs {
   float scale_d;
   float act_limit;
   float act_alpha;
-  uint32_t pad0;
-  uint32_t pad1;
+  float gate_softcap;
+  float up_softcap;
   uint32_t pad2;
 };
 static_assert(sizeof(GroupedArgs) == 64, "GroupedArgs must be 64 bytes");
@@ -464,9 +475,10 @@ static QuantKind parse_quant(const std::string& q) {
   if (q == "affine8" || q == "affine8_g64") return QuantKind::Affine8;
   if (q == "mxfp4" || q == "mxfp4_g32") return QuantKind::Mxfp4;
   if (q == "nvfp4" || q == "nvfp4_g16") return QuantKind::Nvfp4;
+  if (q == "mxfp8" || q == "mxfp8_g32") return QuantKind::Mxfp8;
   if (q == "fp8" || q == "fp8b128" || q == "fp8_b128") return QuantKind::Fp8;
   if (q == "bf16") return QuantKind::Bf16;
-  std::cerr << "Unknown --quant: " << q << " (expected affine4|affine8|mxfp4|nvfp4|fp8|bf16)\n";
+  std::cerr << "Unknown --quant: " << q << " (expected affine4|affine8|mxfp4|nvfp4|mxfp8|fp8|bf16)\n";
   std::exit(2);
 }
 
@@ -476,6 +488,7 @@ static std::string quant_short_name(QuantKind q) {
     case QuantKind::Affine8: return "affine8";
     case QuantKind::Mxfp4:   return "mxfp4";
     case QuantKind::Nvfp4:   return "nvfp4";
+    case QuantKind::Mxfp8:   return "mxfp8";
     case QuantKind::Fp8:     return "fp8";
     case QuantKind::Bf16:    return "bf16";
   }
@@ -488,6 +501,7 @@ static std::string quant_schema_tag(QuantKind q) {
     case QuantKind::Affine8: return "affine8_g64";
     case QuantKind::Mxfp4:   return "mxfp4_g32";
     case QuantKind::Nvfp4:   return "nvfp4_g16";
+    case QuantKind::Mxfp8:   return "mxfp8_g32";
     case QuantKind::Fp8:     return "fp8_b128";
     case QuantKind::Bf16:    return "bf16";
   }
@@ -508,6 +522,7 @@ static std::string default_shape_for_quant(QuantKind q) {
     case QuantKind::Affine8: return "qwen35_122b";
     case QuantKind::Mxfp4:   return "dsv41";
     case QuantKind::Nvfp4:   return "minimax_m3";
+    case QuantKind::Mxfp8:   return "inkling2_mxfp8";
     case QuantKind::Fp8:     return "qwen4_35b";
     case QuantKind::Bf16:    return "qwen4_35b";
   }
@@ -521,6 +536,7 @@ static Tier1Config default_cfg_for(QuantKind q, const std::string& op) {
     case QuantKind::Affine8: return {8, 4, 1, 0};
     case QuantKind::Mxfp4:   return {4, 4, 1, 0};
     case QuantKind::Nvfp4:   return {4, 4, 1, 0};
+    case QuantKind::Mxfp8:   return {4, 4, 1, 0};
     case QuantKind::Fp8:     return {4, 4, 1, 0};
     case QuantKind::Bf16:    return {4, 4, 1, 0};
   }
@@ -537,6 +553,8 @@ static std::string kernel_fn_name(QuantKind q, const std::string& op) {
       return (op == "gate_up_glu") ? "mxfp4_gate_up_glu" : "mxfp4_down_combine";
     case QuantKind::Nvfp4:
       return (op == "gate_up_glu") ? "nvfp4_gate_up_glu" : "nvfp4_down_combine";
+    case QuantKind::Mxfp8:
+      return (op == "gate_up_glu") ? "mxfp8_gate_up_glu" : "mxfp8_down_combine";
     case QuantKind::Fp8:
       return (op == "gate_up_glu") ? "fp8_gate_up_glu" : "fp8_down_combine";
     case QuantKind::Bf16:
@@ -553,6 +571,9 @@ static std::string kernel_fn_name_for_shape(QuantKind q, const ShapeSpec& sp, co
       }
       return "nvfp4_down_combine_ptrs_dec";
     }
+    if (q == QuantKind::Mxfp8) {
+      return (op == "gate_up_glu") ? "mxfp8_gate_up_glu_ptrs_dec" : "mxfp8_down_combine_ptrs_dec";
+    }
     if (q == QuantKind::Fp8) {
       return (op == "gate_up_glu") ? "fp8_gate_up_glu_ptrs_dec" : "fp8_down_combine_ptrs_dec";
     }
@@ -567,6 +588,9 @@ static std::string kernel_fn_name_for_shape(QuantKind q, const ShapeSpec& sp, co
 static std::string baseline_ptrs_fn_name(QuantKind q, const std::string& op) {
   if (q == QuantKind::Mxfp4) {
     return (op == "gate_up_glu") ? "mxfp4_gate_up_glu_ptrs_dec" : "mxfp4_down_combine_ptrs_dec";
+  }
+  if (q == QuantKind::Mxfp8) {
+    return (op == "gate_up_glu") ? "mxfp8_gate_up_glu_ptrs_dec" : "mxfp8_down_combine_ptrs_dec";
   }
   if (q == QuantKind::Fp8) {
     return (op == "gate_up_glu") ? "fp8_gate_up_glu_ptrs_dec" : "fp8_down_combine_ptrs_dec";
@@ -583,6 +607,7 @@ static std::string mem_copy_fn_name(QuantKind q) {
     case QuantKind::Affine8: return "afd_affine_mem_copy";
     case QuantKind::Mxfp4:   return "afd_mxfp4_mem_copy";
     case QuantKind::Nvfp4:   return "afd_mxfp4_mem_copy";
+    case QuantKind::Mxfp8:   return "afd_mxfp4_mem_copy";
     case QuantKind::Fp8:     return "afd_mxfp4_mem_copy";
     case QuantKind::Bf16:    return "afd_mxfp4_mem_copy";
   }
@@ -638,6 +663,7 @@ static bool validate_recipe_layout(QuantKind q, const ShapeSpec& sp, std::string
   switch (q) {
     case QuantKind::Mxfp4:   lane_width = 32u; group_size = 32u; break;
     case QuantKind::Nvfp4:   lane_width = 32u; group_size = 16u; break;
+    case QuantKind::Mxfp8:   lane_width = 16u; group_size = 32u; break;
     case QuantKind::Affine4: lane_width = 32u; group_size = 64u; down_max_topk = 10u; break;
     case QuantKind::Affine8: lane_width = 16u; group_size = 64u; down_max_topk = 10u; break;
     case QuantKind::Fp8:     lane_width = 16u; group_size = 128u; break;
@@ -662,8 +688,8 @@ static bool validate_recipe_layout(QuantKind q, const ShapeSpec& sp, std::string
       return false;
     }
   }
-  if (sp.no_gate && !(q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4)) {
-    err = "UnsupportedCombination: no_gate is only supported for mxfp4 and nvfp4";
+  if (sp.no_gate && !(q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4 || q == QuantKind::Mxfp8)) {
+    err = "UnsupportedCombination: no_gate is only supported for mxfp4, nvfp4, and mxfp8";
     return false;
   }
   if ((q == QuantKind::Affine4 || q == QuantKind::Affine8) && (sp.use_ptrs || sp.act_mode != 0u)) {
@@ -712,6 +738,14 @@ static uint64_t bytes_per_expert_for_shape(QuantKind q, const ShapeSpec& sp) {
     b_sg = I * (H / 16ULL);
     b_wd = H * (I / 32ULL) * 16ULL;
     b_sd = H * (I / 16ULL);
+    uint64_t gu_mult = sp.no_gate ? 1ULL : 2ULL;
+    return gu_mult * (b_wg + b_sg) + (b_wd + b_sd) + (sp.use_ptrs ? 64ULL : 0ULL);
+  }
+  if (q == QuantKind::Mxfp8) {
+    b_wg = I * H;
+    b_sg = I * (H / 32ULL);
+    b_wd = H * I;
+    b_sd = H * (I / 32ULL);
     uint64_t gu_mult = sp.no_gate ? 1ULL : 2ULL;
     return gu_mult * (b_wg + b_sg) + (b_wd + b_sd) + (sp.use_ptrs ? 64ULL : 0ULL);
   }
@@ -947,8 +981,14 @@ static ShapeSpec get_shape(QuantKind q, const std::string& name_in) {
   if (name == "nemotron3_super") {
     return {"nemotron3_super", 1024u, 2688u, 22u, 96u, 8u, true, true, 3u, 0.0f, 1.702f, 1.0f, "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"};
   }
-  if (name == "moe_d2304_i1152_softcap") {
-    return {"moe_d2304_i1152_softcap", 2304u, 1152u, 8u, 64u, 8u, true, false, 4u, 4.0f, 25.0f, 1.0f, "generic/moe-2304x1152-softcap"};
+  if (name == "moe_d2304_i1152_softcap" || name == "inkling2_mxfp8") {
+    return {name, 2304u, 1152u, 8u, 64u, 8u, true, false, 4u, 4.0f, 25.0f, 1.0f, "generic/moe-2304x1152-softcap"};
+  }
+  if (name == "inkling2_small" || name == "inkling2_small_mxfp8") {
+    return {name, 4608u, 2304u, 8u, 32u, 8u, true, false, 4u, 4.0f, 25.0f, 8.0f, "inkling2/small"};
+  }
+  if (name == "ergo" || name == "ergo_1t") {
+    return {name, 8192u, 4096u, 8u, 12u, 8u, true, true, 3u, 0.0f, 1.702f, 2.8284271247f, "Amazon-FMR/Ergo"};
   }
   if (name == "mxfp4_ptrs_swiglu") {
     return {"mxfp4_ptrs_swiglu", 2048u, 1024u, 8u, 32u, 8u, true, false, 0u, 0.0f, 1.702f, 1.0f, "generic/mxfp4-ptrs-swiglu"};
@@ -982,7 +1022,10 @@ static ShapeSpec get_shape(QuantKind q, const std::string& name_in) {
 static GroupedArgs make_grouped_args(const ShapeSpec& sp, uint32_t es, uint32_t ec, uint32_t B) {
   return {
       sp.hidden, sp.inter, es, ec, sp.topk, B, 0u, sp.act_mode,
-      1.0f, 1.0f, sp.routed_scale, sp.act_limit, sp.act_alpha, 0u, 0u, 0u,
+      1.0f, 1.0f, sp.routed_scale, sp.act_limit, sp.act_alpha,
+      (sp.act_mode == 4u) ? sp.act_limit : 0.0f,
+      (sp.act_mode == 4u) ? sp.act_alpha : 0.0f,
+      0u,
   };
 }
 
@@ -1180,6 +1223,42 @@ static id<MTLLibrary> compile_metal_library(
   return lib;
 }
 
+static id<MTLLibrary> compile_metal_library_nax(
+    id<MTLDevice> device,
+    const std::string& path,
+    std::string& err_out,
+    double& compile_ms_out) {
+  auto t0 = std::chrono::steady_clock::now();
+  std::string nax_src = read_metal_source("metal/kernels/common/nax_frag.metal");
+  std::string body_src = read_metal_source(path);
+  if (nax_src.empty() || body_src.empty()) {
+    err_out = "Failed to read NAX/Metal source file: " + path;
+    return nil;
+  }
+  std::string src = "#define HYBRIDAFD_USE_NAX 1\n" + nax_src + "\n" + body_src;
+  NSString* ns_src = [NSString stringWithUTF8String:src.c_str()];
+  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+  if (@available(macOS 26.0, *)) {
+    opts.languageVersion = MTLLanguageVersion4_0;
+  } else {
+    err_out = "Metal 4.0 NAX requires macOS 26.0+";
+    return nil;
+  }
+  if (@available(macOS 15.0, *)) {
+    opts.mathMode = MTLMathModeSafe;
+    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+  }
+  NSError* err = nil;
+  id<MTLLibrary> lib = [device newLibraryWithSource:ns_src options:opts error:&err];
+  auto t1 = std::chrono::steady_clock::now();
+  compile_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  if (!lib) {
+    err_out = err ? std::string([[err localizedDescription] UTF8String]) : "Unknown Metal 4.0 NAX compile error";
+    return nil;
+  }
+  return lib;
+}
+
 static id<MTLComputePipelineState> make_pipeline(
     id<MTLDevice> device,
     id<MTLLibrary> lib,
@@ -1343,6 +1422,11 @@ struct TuneWorkspace {
       bytes_sg = E * I * (H / 32) * 1;
       bytes_wd = E * H * (I / 32) * 16;
       bytes_sd = E * H * (I / 32) * 1;
+    } else if (q == QuantKind::Mxfp8) {
+      bytes_wg = E * I * H;
+      bytes_sg = E * I * (H / 32);
+      bytes_wd = E * H * I;
+      bytes_sd = E * H * (I / 32);
     } else if (q == QuantKind::Fp8) {
       bytes_wg = E * I * H;
       bytes_sg = E * ((I + 127) / 128) * ((H + 127) / 128) * 4;
@@ -1408,7 +1492,7 @@ struct TuneWorkspace {
         if (i + 1 < n_u32) p[i + 1] = static_cast<uint32_t>(r >> 32);
       }
     };
-    if (q == QuantKind::Fp8) {
+    if (q == QuantKind::Fp8 || q == QuantKind::Mxfp8) {
       auto fill_fp8_w = [&](id<MTLBuffer> buf, size_t n_bytes, size_t byte_off) {
         uint8_t* raw = reinterpret_cast<uint8_t*>([buf contents]);
         if (byte_off > 0) std::memset(raw, 0, byte_off);
@@ -1468,8 +1552,8 @@ struct TuneWorkspace {
       fill_sb(sg, bg, bytes_sg / 2);
       fill_sb(su, bu, bytes_sg / 2);
       fill_sb(sd, bd, bytes_sd / 2);
-    } else if (q == QuantKind::Mxfp4) {
-      // Realistic UE8M0 exponents around 2^-6 .. 2^-2 (121..125)
+    } else if (q == QuantKind::Mxfp4 || q == QuantKind::Mxfp8) {
+      // Realistic UE8M0 exponents around 2^-9 .. 2^-2 (118..125)
       auto fill_ue8m0 = [&](id<MTLBuffer> sbuf, size_t n_bytes, size_t byte_off) {
         uint8_t* raw = reinterpret_cast<uint8_t*>([sbuf contents]);
         if (byte_off > 0) std::memset(raw, 0, byte_off);
@@ -1532,9 +1616,10 @@ struct TuneWorkspace {
         ep[e].su = su_base + e * s_per_e;
         ep[e].wd = wd_base + e * wd_per_e;
         ep[e].sd = sd_base + e * sd_per_e;
-        ep[e].s2_g = sp.no_gate ? 0.0f : ((q == QuantKind::Mxfp4) ? 1.0f : 0.75f);
-        ep[e].s2_u = (q == QuantKind::Mxfp4) ? 1.0f : 0.875f;
-        ep[e].s2_d = (q == QuantKind::Mxfp4) ? 1.0f : 0.625f;
+        const bool unit_s2 = (q == QuantKind::Mxfp4 || q == QuantKind::Mxfp8 || q == QuantKind::Fp8 || q == QuantKind::Bf16);
+        ep[e].s2_g = sp.no_gate ? 0.0f : (unit_s2 ? 1.0f : 0.75f);
+        ep[e].s2_u = unit_s2 ? 1.0f : 0.875f;
+        ep[e].s2_d = unit_s2 ? 1.0f : 0.625f;
         ep[e].pad = 0.0f;
       }
     }
@@ -1640,6 +1725,7 @@ struct TuneWorkspace {
       case QuantKind::Affine8: return (P * 17ULL) / 16ULL;  // 1.0625 B/param
       case QuantKind::Mxfp4:   return (P * 17ULL) / 32ULL;  // 0.53125 B/param
       case QuantKind::Nvfp4:   return (P * 9ULL) / 16ULL;   // 0.5625 B/param (E2M1 + E4M3 g16)
+      case QuantKind::Mxfp8:   return (P * 33ULL) / 32ULL;  // 1.03125 B/param (FP8 + UE8M0 g32)
       case QuantKind::Fp8:     return P + ((uint64_t(shape.hidden) + 127ULL) / 128ULL) * ((uint64_t(shape.inter) + 127ULL) / 128ULL) * 4ULL;
       case QuantKind::Bf16:    return P * 2ULL;             // 2.0 B/param
     }
@@ -1649,7 +1735,7 @@ struct TuneWorkspace {
   uint32_t u4_per_expert() const {
     const uint64_t P = uint64_t(shape.hidden) * uint64_t(shape.inter);
     if (quant == QuantKind::Bf16) return static_cast<uint32_t>(P / 8ULL);
-    if (quant == QuantKind::Affine8 || quant == QuantKind::Fp8) return static_cast<uint32_t>(P / 16ULL);
+    if (quant == QuantKind::Affine8 || quant == QuantKind::Mxfp8 || quant == QuantKind::Fp8) return static_cast<uint32_t>(P / 16ULL);
     return static_cast<uint32_t>(P / 32ULL);
   }
 };
@@ -1998,7 +2084,7 @@ static id<MTLCommandBuffer> enqueue_down_combine_async(
       [enc setBuffer:ws.wts offset:0 atIndex:4];
       [enc setBuffer:y_out offset:0 atIndex:5];
       [enc setBytes:&args length:sizeof(args) atIndex:6];
-      if (has_tg_arg || ws.quant == QuantKind::Fp8 || ws.quant == QuantKind::Bf16) {
+      if (has_tg_arg || ws.quant == QuantKind::Mxfp8 || ws.quant == QuantKind::Fp8 || ws.quant == QuantKind::Bf16) {
         size_t raw_tg = size_t(args.topk) * (cfg.rps + 1u) * sizeof(float);
         size_t tg_bytes = (cfg.sg_per_tg > 1u)
             ? std::max<size_t>(16u, (raw_tg + 15u) & ~size_t(15u))
@@ -2183,7 +2269,7 @@ static double dispatch_down_combine_burst(
         [enc setBuffer:ws.wts offset:0 atIndex:4];
         [enc setBuffer:y_out offset:0 atIndex:5];
         [enc setBytes:&args length:sizeof(args) atIndex:6];
-        if (has_tg_arg || ws.quant == QuantKind::Fp8 || ws.quant == QuantKind::Bf16) {
+        if (has_tg_arg || ws.quant == QuantKind::Mxfp8 || ws.quant == QuantKind::Fp8 || ws.quant == QuantKind::Bf16) {
           size_t raw_tg = size_t(args.topk) * (cfg.rps + 1u) * sizeof(float);
           size_t tg_bytes = (cfg.sg_per_tg > 1u)
               ? std::max<size_t>(16u, (raw_tg + 15u) & ~size_t(15u))
@@ -3117,6 +3203,636 @@ void emit_prog_done(const std::string& quant, const std::string& kernel, const s
   std::fflush(stderr);
 }
 
+// ============================================================================
+// H0 Measure-First Hop-Latency Microbenchmark (--mode hop-latency)
+// ============================================================================
+struct HopStats {
+  double p50_us = 0.0;
+  double p90_us = 0.0;
+  double min_us = 0.0;
+  double gpu_p50_us = 0.0;
+  double non_gpu_p50_us = 0.0;
+  double encode_p50_us = 0.0;
+  double commit_p50_us = 0.0;
+  double wait_p50_us = 0.0;
+};
+
+static inline void cpu_spin_hint() {
+#if defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#else
+  asm volatile("pause" ::: "memory");
+#endif
+}
+
+static double pct_of(std::vector<double> v, double q) {
+  if (v.empty()) return 0.0;
+  std::sort(v.begin(), v.end());
+  size_t idx = static_cast<size_t>(std::min(
+      static_cast<double>(v.size() - 1),
+      std::max(0.0, q * static_cast<double>(v.size() - 1))));
+  return v[idx];
+}
+
+static HopStats summarize_hop(const std::vector<double>& wall,
+                              const std::vector<double>& gpu,
+                              const std::vector<double>& enc,
+                              const std::vector<double>& com,
+                              const std::vector<double>& wt) {
+  HopStats s;
+  s.p50_us = pct_of(wall, 0.50);
+  s.p90_us = pct_of(wall, 0.90);
+  s.min_us = pct_of(wall, 0.0);
+  s.gpu_p50_us = pct_of(gpu, 0.50);
+  s.encode_p50_us = pct_of(enc, 0.50);
+  s.commit_p50_us = pct_of(com, 0.50);
+  s.wait_p50_us = pct_of(wt, 0.50);
+  s.non_gpu_p50_us = std::max(0.0, s.p50_us - s.gpu_p50_us);
+  return s;
+}
+
+static bool recv_all_block(int fd, void* dst, size_t len) {
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::recv(fd, p + off, len - off, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+static bool recv_all_spin(int fd, void* dst, size_t len, uint64_t spin_us) {
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  size_t off = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  while (off < len) {
+    ssize_t n = ::recv(fd, p + off, len - off, MSG_DONTWAIT);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) return false;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      auto elapsed_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t0).count());
+      if (elapsed_us < spin_us) {
+        cpu_spin_hint();
+        continue;
+      }
+      return recv_all_block(fd, p + off, len - off);
+    }
+    return false;
+  }
+  return true;
+}
+
+static bool send_all_loop(int fd, const void* src, size_t len) {
+  const uint8_t* p = static_cast<const uint8_t*>(src);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::send(fd, p + off, len - off, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+struct SockBenchResult {
+  double split_block_p50_us = 0.0;
+  double coalesced_spin_p50_us = 0.0;
+  double saved_us = 0.0;
+};
+
+static SockBenchResult bench_loopback_recv(size_t payload_bytes, int warmup, int iters) {
+  SockBenchResult res;
+  int sv[2] = {-1, -1};
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listen_fd < 0) return res;
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+      ::listen(listen_fd, 2) != 0) {
+    ::close(listen_fd);
+    return res;
+  }
+  socklen_t alen = sizeof(addr);
+  ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+  sv[0] = ::socket(AF_INET, SOCK_STREAM, 0);
+  ::setsockopt(sv[0], IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  if (::connect(sv[0], reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(sv[0]);
+    ::close(listen_fd);
+    return res;
+  }
+  sv[1] = ::accept(listen_fd, nullptr, nullptr);
+  ::close(listen_fd);
+  if (sv[1] < 0) {
+    ::close(sv[0]);
+    return res;
+  }
+  ::setsockopt(sv[1], IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+  const size_t hdr_len = 16;
+  const size_t meta_len = 8;
+  const size_t req_len = hdr_len + meta_len + payload_bytes;
+  const size_t resp_len = hdr_len + 24 + payload_bytes;
+
+  auto run_mode = [&](bool spin_coalesced) -> double {
+    std::vector<uint8_t> tx_req(req_len, 0x5A);
+    std::vector<uint8_t> rx_resp(resp_len, 0);
+    std::atomic<bool> ok{true};
+    int total = warmup + iters;
+    std::thread server([&]() {
+      std::vector<uint8_t> buf_hdr(hdr_len + meta_len);
+      std::vector<uint8_t> buf_body(payload_bytes);
+      std::vector<uint8_t> buf_reply(resp_len, 0x3C);
+      for (int i = 0; i < total; ++i) {
+        if (spin_coalesced) {
+          if (!recv_all_spin(sv[1], buf_hdr.data(), hdr_len + meta_len, 400)) { ok = false; break; }
+          if (!recv_all_spin(sv[1], buf_body.data(), payload_bytes, 400)) { ok = false; break; }
+        } else {
+          if (!recv_all_block(sv[1], buf_hdr.data(), hdr_len)) { ok = false; break; }
+          if (!recv_all_block(sv[1], buf_hdr.data() + hdr_len, meta_len)) { ok = false; break; }
+          if (!recv_all_block(sv[1], buf_body.data(), payload_bytes)) { ok = false; break; }
+        }
+        if (!send_all_loop(sv[1], buf_reply.data(), resp_len)) { ok = false; break; }
+      }
+    });
+    std::vector<double> rtts;
+    rtts.reserve(iters);
+    for (int i = 0; i < total; ++i) {
+      // Simulate ~150 us client GPU work between hops so server blocks/spins realistically
+      auto gap_end = std::chrono::steady_clock::now() + std::chrono::microseconds(150);
+      while (std::chrono::steady_clock::now() < gap_end) cpu_spin_hint();
+      auto t0 = std::chrono::steady_clock::now();
+      if (!send_all_loop(sv[0], tx_req.data(), req_len)) break;
+      if (!recv_all_block(sv[0], rx_resp.data(), resp_len)) break;
+      auto t1 = std::chrono::steady_clock::now();
+      if (i >= warmup) {
+        rtts.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+      }
+    }
+    server.join();
+    return ok ? pct_of(rtts, 0.50) : 0.0;
+  };
+
+  res.split_block_p50_us = run_mode(false);
+  res.coalesced_spin_p50_us = run_mode(true);
+  res.saved_us = res.split_block_p50_us - res.coalesced_spin_p50_us;
+  ::close(sv[0]);
+  ::close(sv[1]);
+  return res;
+}
+
+static int run_hop_latency_mode(id<MTLDevice> device, id<MTLCommandQueue> queue3,
+                                const std::string& gpu_name,
+                                int warmup, int iters,
+                                const std::string& out_path) {
+  int eff_warmup = std::max(warmup, 20);
+  int eff_iters = std::max(iters, 100);
+
+  NSString* src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void hop_null(device uint* out [[buffer(0)]],
+                     constant uint& tag [[buffer(1)]],
+                     uint tid [[thread_position_in_grid]]) {
+  if (tid == 0) out[0] = tag;
+}
+kernel void hop_stream(const device float4* in_buf [[buffer(0)]],
+                       device float* out_buf [[buffer(1)]],
+                       constant uint& vec_count [[buffer(2)]],
+                       uint tid [[thread_position_in_grid]],
+                       uint tgs [[threads_per_grid]]) {
+  float4 acc = float4(0.0f);
+  for (uint i = tid; i < vec_count; i += tgs) {
+    acc += in_buf[i];
+  }
+  if (tid < 256u) out_buf[tid] = acc.x + acc.y + acc.z + acc.w;
+}
+)";
+  NSError* err = nil;
+  MTLCompileOptions* copts = [[MTLCompileOptions alloc] init];
+  id<MTLLibrary> lib = [device newLibraryWithSource:src options:copts error:&err];
+  if (!lib) {
+    std::cerr << "hop-latency shader compile failed: " << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
+    return 1;
+  }
+  id<MTLFunction> fn_null = [lib newFunctionWithName:@"hop_null"];
+  id<MTLFunction> fn_stream = [lib newFunctionWithName:@"hop_stream"];
+  id<MTLComputePipelineState> pso_null = [device newComputePipelineStateWithFunction:fn_null error:&err];
+  id<MTLComputePipelineState> pso_stream = [device newComputePipelineStateWithFunction:fn_stream error:&err];
+  if (!pso_null || !pso_stream) {
+    std::cerr << "hop-latency PSO creation failed\n";
+    return 1;
+  }
+
+  // 128 MiB synthetic weight stream buffer (<= 512 MiB cap)
+  const size_t stream_bytes = 128ull * 1024ull * 1024ull;
+  id<MTLBuffer> in_buf = [device newBufferWithLength:stream_bytes options:MTLResourceStorageModeShared];
+  id<MTLBuffer> out_buf = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> tag_buf = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+  id<MTLBuffer> ind_buf = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+  if (!in_buf || !out_buf || !tag_buf || !ind_buf) {
+    std::cerr << "hop-latency buffer alloc failed\n";
+    return 1;
+  }
+  std::memset([in_buf contents], 0, stream_bytes);
+  std::memset([out_buf contents], 0, 4096);
+  std::memset([tag_buf contents], 0, 256);
+  std::memset([ind_buf contents], 0, 256);
+
+  struct Workload {
+    const char* name;
+    uint32_t vec_count;  // 0 = null kernel; >0 = float4 elements read (~16B each)
+    uint32_t groups;
+  };
+  const std::array<Workload, 3> workloads = {{
+      {"null_kernel", 0u, 1u},
+      {"qwen4_c1_36mb", static_cast<uint32_t>((36ull * 1024ull * 1024ull) / 16ull), 256u},
+      {"minimax_c1_100mb", static_cast<uint32_t>((100ull * 1024ull * 1024ull) / 16ull), 256u},
+  }};
+
+  auto bench_mtl3 = [&](const Workload& wl, bool spin_status) -> HopStats {
+    std::vector<double> wall, gpu, enc, com, wt;
+    wall.reserve(eff_iters); gpu.reserve(eff_iters); enc.reserve(eff_iters); com.reserve(eff_iters); wt.reserve(eff_iters);
+    for (int i = 0; i < eff_warmup + eff_iters; ++i) {
+      @autoreleasepool {
+        uint32_t tag = static_cast<uint32_t>(i + 1);
+        auto t0 = std::chrono::steady_clock::now();
+        id<MTLCommandBuffer> cb = [queue3 commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        if (wl.vec_count == 0) {
+          [e setComputePipelineState:pso_null];
+          [e setBuffer:out_buf offset:0 atIndex:0];
+          [e setBytes:&tag length:sizeof(tag) atIndex:1];
+          [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+          uint32_t vc = wl.vec_count;
+          [e setComputePipelineState:pso_stream];
+          [e setBuffer:in_buf offset:0 atIndex:0];
+          [e setBuffer:out_buf offset:0 atIndex:1];
+          [e setBytes:&vc length:sizeof(vc) atIndex:2];
+          [e dispatchThreadgroups:MTLSizeMake(wl.groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [e endEncoding];
+        auto t1 = std::chrono::steady_clock::now();
+        [cb commit];
+        auto t2 = std::chrono::steady_clock::now();
+        if (spin_status) {
+          auto deadline = t2 + std::chrono::microseconds(2000);
+          while ([cb status] < MTLCommandBufferStatusCompleted) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+              [cb waitUntilCompleted];
+              break;
+            }
+            cpu_spin_hint();
+          }
+        } else {
+          [cb waitUntilCompleted];
+        }
+        auto t3 = std::chrono::steady_clock::now();
+        if (i >= eff_warmup) {
+          wall.push_back(std::chrono::duration<double, std::micro>(t3 - t0).count());
+          enc.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+          com.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+          wt.push_back(std::chrono::duration<double, std::micro>(t3 - t2).count());
+          double g = ([cb GPUEndTime] > [cb GPUStartTime]) ? (([cb GPUEndTime] - [cb GPUStartTime]) * 1e6) : 0.0;
+          gpu.push_back(g);
+        }
+      }
+    }
+    return summarize_hop(wall, gpu, enc, com, wt);
+  };
+
+  bool has_mtl4 = false;
+  id<MTL4CommandQueue> q4 = nil;
+  id<MTLResidencySet> rset = nil;
+  id<MTL4CommandAllocator> allocs[4] = {nil, nil, nil, nil};
+  id<MTL4CommandBuffer> cbs[4] = {nil, nil, nil, nil};
+  id<MTL4ArgumentTable> tables[4] = {nil, nil, nil, nil};
+  id<MTLSharedEvent> done_ev = [device newSharedEvent];
+  id<MTLSharedEvent> gate_ev = [device newSharedEvent];
+
+  if (@available(macOS 26.0, *)) {
+    q4 = [device newMTL4CommandQueue];
+    if (q4) {
+      MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+      rdesc.initialCapacity = 16;
+      rset = [device newResidencySetWithDescriptor:rdesc error:&err];
+      [rset addAllocation:in_buf];
+      [rset addAllocation:out_buf];
+      [rset addAllocation:tag_buf];
+      [rset addAllocation:ind_buf];
+      [rset commit];
+      [rset requestResidency];
+      [q4 addResidencySet:rset];
+
+      MTL4ArgumentTableDescriptor* tdesc = [[MTL4ArgumentTableDescriptor alloc] init];
+      tdesc.maxBufferBindCount = 8;
+      has_mtl4 = true;
+      for (int s = 0; s < 4; ++s) {
+        allocs[s] = [device newCommandAllocator];
+        cbs[s] = [device newCommandBuffer];
+        tables[s] = [device newArgumentTableWithDescriptor:tdesc error:&err];
+        if (!allocs[s] || !cbs[s] || !tables[s]) has_mtl4 = false;
+      }
+    }
+  }
+
+  uint64_t done_tick = 0;
+  uint64_t gate_tick = 0;
+
+  auto bench_mtl4 = [&](const Workload& wl, bool spin_event, bool with_opts) -> HopStats {
+    if (!has_mtl4) return HopStats{};
+    std::vector<double> wall, gpu, enc, com, wt;
+    wall.reserve(eff_iters); gpu.reserve(eff_iters); enc.reserve(eff_iters); com.reserve(eff_iters); wt.reserve(eff_iters);
+    if (@available(macOS 26.0, *)) {
+      auto last_gpu_ptr = std::make_shared<std::atomic<double>>(0.0);
+      for (int i = 0; i < eff_warmup + eff_iters; ++i) {
+        @autoreleasepool {
+          int slot = i & 3;
+          auto t0 = std::chrono::steady_clock::now();
+          [allocs[slot] reset];
+          id<MTL4CommandBuffer> cb = cbs[slot];
+          [cb beginCommandBufferWithAllocator:allocs[slot]];
+          id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+          id<MTL4ArgumentTable> tbl = tables[slot];
+          if (wl.vec_count == 0) {
+            uint32_t* p = static_cast<uint32_t*>([tag_buf contents]);
+            p[0] = static_cast<uint32_t>(i + 1);
+            [tbl setAddress:[out_buf gpuAddress] atIndex:0];
+            [tbl setAddress:[tag_buf gpuAddress] atIndex:1];
+            [e setArgumentTable:tbl];
+            [e setComputePipelineState:pso_null];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          } else {
+            uint32_t* p = static_cast<uint32_t*>([tag_buf contents]);
+            p[0] = wl.vec_count;
+            [tbl setAddress:[in_buf gpuAddress] atIndex:0];
+            [tbl setAddress:[out_buf gpuAddress] atIndex:1];
+            [tbl setAddress:[tag_buf gpuAddress] atIndex:2];
+            [e setArgumentTable:tbl];
+            [e setComputePipelineState:pso_stream];
+            [e dispatchThreadgroups:MTLSizeMake(wl.groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+          [e endEncoding];
+          [cb endCommandBuffer];
+          auto t1 = std::chrono::steady_clock::now();
+          id<MTL4CommandBuffer> list[1] = {cb};
+          if (with_opts) {
+            MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+              double dt = (fb.GPUEndTime > fb.GPUStartTime) ? ((fb.GPUEndTime - fb.GPUStartTime) * 1e6) : 0.0;
+              last_gpu_ptr->store(dt, std::memory_order_release);
+            }];
+            [q4 commit:list count:1 options:opts];
+          } else {
+            [q4 commit:list count:1];
+          }
+          ++done_tick;
+          [q4 signalEvent:done_ev value:done_tick];
+          auto t2 = std::chrono::steady_clock::now();
+          if (spin_event) {
+            auto deadline = t2 + std::chrono::microseconds(2000);
+            while ([done_ev signaledValue] < done_tick) {
+              if (std::chrono::steady_clock::now() >= deadline) {
+                [done_ev waitUntilSignaledValue:done_tick timeoutMS:1000];
+                break;
+              }
+              cpu_spin_hint();
+            }
+          } else {
+            [done_ev waitUntilSignaledValue:done_tick timeoutMS:1000];
+          }
+          auto t3 = std::chrono::steady_clock::now();
+          if (i >= eff_warmup) {
+            wall.push_back(std::chrono::duration<double, std::micro>(t3 - t0).count());
+            enc.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            com.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+            wt.push_back(std::chrono::duration<double, std::micro>(t3 - t2).count());
+            gpu.push_back(with_opts ? last_gpu_ptr->load(std::memory_order_acquire) : 0.0);
+          }
+        }
+      }
+    }
+    return summarize_hop(wall, gpu, enc, com, wt);
+  };
+
+  auto bench_mtl4_prearmed = [&](const Workload& wl, bool spin_event, bool use_indirect_verify) -> HopStats {
+    if (!has_mtl4) return HopStats{};
+    std::vector<double> wall, gpu, enc, com, wt;
+    wall.reserve(eff_iters); gpu.reserve(eff_iters); enc.reserve(eff_iters); com.reserve(eff_iters); wt.reserve(eff_iters);
+    if (@available(macOS 26.0, *)) {
+      auto last_gpu_ptr = std::make_shared<std::atomic<double>>(0.0);
+      for (int i = 0; i < eff_warmup + eff_iters; ++i) {
+        @autoreleasepool {
+          int slot = i & 3;
+          // Pre-encode & pre-commit BEFORE the simulated hop arrival!
+          [allocs[slot] reset];
+          id<MTL4CommandBuffer> cb = cbs[slot];
+          [cb beginCommandBufferWithAllocator:allocs[slot]];
+          id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+          id<MTL4ArgumentTable> tbl = tables[slot];
+          if (wl.vec_count == 0) {
+            [tbl setAddress:[out_buf gpuAddress] atIndex:0];
+            [tbl setAddress:[tag_buf gpuAddress] atIndex:1];
+            [e setArgumentTable:tbl];
+            [e setComputePipelineState:pso_null];
+            if (use_indirect_verify) {
+              [e dispatchThreadgroupsWithIndirectBuffer:[ind_buf gpuAddress] threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+              [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+          } else {
+            [tbl setAddress:[in_buf gpuAddress] atIndex:0];
+            [tbl setAddress:[out_buf gpuAddress] atIndex:1];
+            [tbl setAddress:[tag_buf gpuAddress] atIndex:2];
+            [e setArgumentTable:tbl];
+            [e setComputePipelineState:pso_stream];
+            if (use_indirect_verify) {
+              [e dispatchThreadgroupsWithIndirectBuffer:[ind_buf gpuAddress] threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+              [e dispatchThreadgroups:MTLSizeMake(wl.groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+          }
+          [e endEncoding];
+          [cb endCommandBuffer];
+          ++gate_tick;
+          ++done_tick;
+          [q4 waitForEvent:gate_ev value:gate_tick];
+          id<MTL4CommandBuffer> list[1] = {cb};
+          if (use_indirect_verify) {
+            MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+              double dt = (fb.GPUEndTime > fb.GPUStartTime) ? ((fb.GPUEndTime - fb.GPUStartTime) * 1e6) : 0.0;
+              last_gpu_ptr->store(dt, std::memory_order_release);
+            }];
+            [q4 commit:list count:1 options:opts];
+          } else {
+            [q4 commit:list count:1];
+          }
+          [q4 signalEvent:done_ev value:done_tick];
+          // Give GPU 150 us to reach waitForEvent (simulating GPU-attention window on peer)
+          auto prep_end = std::chrono::steady_clock::now() + std::chrono::microseconds(150);
+          while (std::chrono::steady_clock::now() < prep_end) cpu_spin_hint();
+
+          // Critical path: host writes args + indirect grid, releases gate_ev, and waits!
+          uint32_t expected_tag = static_cast<uint32_t>(i + 100);
+          auto t0 = std::chrono::steady_clock::now();
+          uint32_t* p = static_cast<uint32_t*>([tag_buf contents]);
+          p[0] = (wl.vec_count == 0) ? expected_tag : wl.vec_count;
+          if (use_indirect_verify) {
+            uint32_t* ind = static_cast<uint32_t*>([ind_buf contents]);
+            ind[0] = (wl.vec_count == 0) ? 1u : wl.groups;
+            ind[1] = 1u;
+            ind[2] = 1u;
+          }
+          [gate_ev setSignaledValue:gate_tick];
+          auto t1 = std::chrono::steady_clock::now();
+          if (spin_event) {
+            auto deadline = t1 + std::chrono::microseconds(2000);
+            while ([done_ev signaledValue] < done_tick) {
+              if (std::chrono::steady_clock::now() >= deadline) {
+                [done_ev waitUntilSignaledValue:done_tick timeoutMS:1000];
+                break;
+              }
+              cpu_spin_hint();
+            }
+          } else {
+            [done_ev waitUntilSignaledValue:done_tick timeoutMS:1000];
+          }
+          auto t2 = std::chrono::steady_clock::now();
+          if (use_indirect_verify && wl.vec_count == 0) {
+            uint32_t got = static_cast<uint32_t*>([out_buf contents])[0];
+            if (got != expected_tag) {
+              std::cerr << "ERROR: prearmed coherency mismatch got=" << got << " expected=" << expected_tag << "\n";
+              return HopStats{};
+            }
+          }
+          if (i >= eff_warmup) {
+            wall.push_back(std::chrono::duration<double, std::micro>(t2 - t0).count());
+            enc.push_back(0.0);
+            com.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            wt.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+            gpu.push_back(use_indirect_verify ? last_gpu_ptr->load(std::memory_order_acquire) : 0.0);
+          }
+        }
+      }
+      // Verify {0,0,0} indirect disarm does not modify out_buf and produces no GPU error
+      if (use_indirect_verify && wl.vec_count == 0) {
+        static_cast<uint32_t*>([out_buf contents])[0] = 0xDEADBEEFu;
+        static_cast<uint32_t*>([tag_buf contents])[0] = 0x12345678u;
+        uint32_t* ind = static_cast<uint32_t*>([ind_buf contents]);
+        ind[0] = 0u; ind[1] = 0u; ind[2] = 0u;
+        [allocs[0] reset];
+        [cbs[0] beginCommandBufferWithAllocator:allocs[0]];
+        id<MTL4ComputeCommandEncoder> e = [cbs[0] computeCommandEncoder];
+        [tables[0] setAddress:[out_buf gpuAddress] atIndex:0];
+        [tables[0] setAddress:[tag_buf gpuAddress] atIndex:1];
+        [e setArgumentTable:tables[0]];
+        [e setComputePipelineState:pso_null];
+        [e dispatchThreadgroupsWithIndirectBuffer:[ind_buf gpuAddress] threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e endEncoding];
+        [cbs[0] endCommandBuffer];
+        ++gate_tick;
+        ++done_tick;
+        [q4 waitForEvent:gate_ev value:gate_tick];
+        id<MTL4CommandBuffer> list[1] = {cbs[0]};
+        [q4 commit:list count:1];
+        [q4 signalEvent:done_ev value:done_tick];
+        [gate_ev setSignaledValue:gate_tick];
+        [done_ev waitUntilSignaledValue:done_tick timeoutMS:1000];
+        if (static_cast<uint32_t*>([out_buf contents])[0] != 0xDEADBEEFu) {
+          std::cerr << "ERROR: indirect {0,0,0} disarm modified output buffer!\n";
+          return HopStats{};
+        }
+      }
+    }
+    return summarize_hop(wall, gpu, enc, com, wt);
+  };
+
+  auto fmt_stats = [](const HopStats& s) -> std::string {
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(2)
+      << "{\"p50_us\": " << s.p50_us
+      << ", \"p90_us\": " << s.p90_us
+      << ", \"min_us\": " << s.min_us
+      << ", \"gpu_p50_us\": " << s.gpu_p50_us
+      << ", \"non_gpu_p50_us\": " << s.non_gpu_p50_us
+      << ", \"encode_p50_us\": " << s.encode_p50_us
+      << ", \"commit_p50_us\": " << s.commit_p50_us
+      << ", \"wait_p50_us\": " << s.wait_p50_us << "}";
+    return o.str();
+  };
+
+  SockBenchResult sock_4k = bench_loopback_recv(4096, 20, 100);
+  SockBenchResult sock_28k = bench_loopback_recv(28672, 20, 100);
+
+  std::ostringstream js;
+  js << std::fixed << std::setprecision(2);
+  js << "{\n";
+  js << "  \"mode\": \"hop-latency\",\n";
+  js << "  \"gpu\": \"" << json_escape(gpu_name) << "\",\n";
+  js << "  \"metal4_available\": " << (has_mtl4 ? "true" : "false") << ",\n";
+  js << "  \"warmup\": " << eff_warmup << ",\n";
+  js << "  \"iters\": " << eff_iters << ",\n";
+  js << "  \"workloads\": {\n";
+  for (size_t wi = 0; wi < workloads.size(); ++wi) {
+    const auto& wl = workloads[wi];
+    HopStats m3_blk = bench_mtl3(wl, false);
+    HopStats m3_spn = bench_mtl3(wl, true);
+    HopStats m4_blk = bench_mtl4(wl, false, true);
+    HopStats m4_spn = bench_mtl4(wl, true, true);
+    HopStats m4_noopt = bench_mtl4(wl, true, false);
+    HopStats m4_pre_blk = bench_mtl4_prearmed(wl, false, false);
+    HopStats m4_pre_spn = bench_mtl4_prearmed(wl, true, false);
+    HopStats m4_pre_ind = bench_mtl4_prearmed(wl, true, true);
+    if (wi > 0) js << ",\n";
+    js << "    \"" << wl.name << "\": {\n";
+    js << "      \"mtl3_blocking\": " << fmt_stats(m3_blk) << ",\n";
+    js << "      \"mtl3_spin_status\": " << fmt_stats(m3_spn) << ",\n";
+    js << "      \"mtl4_blocking_opts\": " << fmt_stats(m4_blk) << ",\n";
+    js << "      \"mtl4_spin_event_opts\": " << fmt_stats(m4_spn) << ",\n";
+    js << "      \"mtl4_spin_event_no_opts\": " << fmt_stats(m4_noopt) << ",\n";
+    js << "      \"mtl4_prearmed_blocking\": " << fmt_stats(m4_pre_blk) << ",\n";
+    js << "      \"mtl4_prearmed_spin\": " << fmt_stats(m4_pre_spn) << ",\n";
+    js << "      \"mtl4_prearmed_indirect_verified\": " << fmt_stats(m4_pre_ind) << ",\n";
+    js << "      \"delta_mtl4_spin_vs_block_us\": " << (m4_blk.p50_us - m4_spn.p50_us) << ",\n";
+    js << "      \"delta_mtl4_noopt_vs_block_us\": " << (m4_blk.p50_us - m4_noopt.p50_us) << ",\n";
+    js << "      \"delta_mtl4_prearmed_spin_vs_block_us\": " << (m4_blk.p50_us - m4_pre_spn.p50_us) << ",\n";
+    js << "      \"delta_mtl4_prearmed_ind_vs_block_us\": " << (m4_blk.p50_us - m4_pre_ind.p50_us) << "\n";
+    js << "    }";
+  }
+  js << "\n  },\n";
+  js << "  \"loopback_socket\": {\n";
+  js << "    \"payload_4kb\": {\"split_block_p50_us\": " << sock_4k.split_block_p50_us
+     << ", \"coalesced_spin_p50_us\": " << sock_4k.coalesced_spin_p50_us
+     << ", \"saved_us\": " << sock_4k.saved_us << "},\n";
+  js << "    \"payload_28kb\": {\"split_block_p50_us\": " << sock_28k.split_block_p50_us
+     << ", \"coalesced_spin_p50_us\": " << sock_28k.coalesced_spin_p50_us
+     << ", \"saved_us\": " << sock_28k.saved_us << "}\n";
+  js << "  }\n";
+  js << "}";
+  if (!write_output(out_path, js.str())) return 1;
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3238,6 +3954,10 @@ int main(int argc, char** argv) {
     if (!queue) {
       std::cerr << "Failed to create Metal command queue.\n";
       return 1;
+    }
+
+    if (mode == "hop-latency") {
+      return run_hop_latency_mode(device, queue, gpu_name, warmup, iters, out_path);
     }
 
     // =========================================================================
@@ -3609,6 +4329,473 @@ int main(int argc, char** argv) {
       return overall_ok ? 0 : 1;
     }
 
+    // =========================================================================
+    // MODE 7: verify-nax-prefill (Metal 4 NAX MXFP4/NVFP4/MXFP8 Grouped-MoE Prefill
+    //         parity vs scalar reference, 0-ULP chunk-invariance, Ergo RMSNorm, & speedup)
+    // =========================================================================
+    if (mode == "verify-nax-prefill") {
+      struct TileSpecHost {
+        uint32_t expert;
+        uint32_t offset;
+        uint32_t count;
+        uint32_t pad;
+      };
+      struct NaxCase {
+        std::string name;
+        QuantKind quant;
+        ShapeSpec shape;
+        bool contig;
+        bool test_ergo_rmsnorm;
+      };
+      const std::vector<NaxCase> cases = {
+          {"mxfp4_contig_dsv41", QuantKind::Mxfp4,
+           {"dsv41_nax", 2048u, 1024u, 6u, 16u, 8u, false, false, 1u, 10.0f, 1.702f, 1.0f, "deepseek-ai/DeepSeek-V4.1"},
+           true, false},
+          {"mxfp4_ptrs_ergo", QuantKind::Mxfp4,
+           {"ergo_nax", 2048u, 1024u, 8u, 16u, 8u, true, true, 3u, 0.0f, 1.702f, 1.0f, "amazon/ergo-1.1t"},
+           false, true},
+          {"nvfp4_ptrs_minimax", QuantKind::Nvfp4,
+           {"minimax_nax", 2048u, 1024u, 4u, 16u, 8u, true, false, 2u, 7.0f, 1.702f, 2.0f, "nvidia/MiniMax-M3-NVFP4"},
+           false, false},
+          {"nvfp4_ptrs_nemotron", QuantKind::Nvfp4,
+           {"nemotron_nax", 1024u, 2688u, 8u, 16u, 8u, true, true, 3u, 0.0f, 1.702f, 1.0f, "nvidia/Nemotron-3-Super"},
+           false, false},
+          {"nvfp4_ptrs_inkling2", QuantKind::Nvfp4,
+           {"inkling2_nvfp4_nax", 2304u, 1152u, 8u, 16u, 8u, true, false, 4u, 4.0f, 25.0f, 1.0f, "inkling2/nvfp4"},
+           false, false},
+          {"mxfp8_ptrs_inkling2", QuantKind::Mxfp8,
+           {"inkling2_mxfp8_nax", 2304u, 1152u, 8u, 16u, 8u, true, false, 4u, 4.0f, 25.0f, 1.0f, "inkling2/mxfp8"},
+           false, false},
+          {"mxfp8_ptrs_ragged_tail", QuantKind::Mxfp8,
+           {"ragged_mxfp8_nax", 1344u, 1344u, 8u, 16u, 8u, true, false, 4u, 4.0f, 25.0f, 2.0f, "control/ragged-tail"},
+           false, false},
+      };
+
+      std::string nerr;
+      double cms_mx = 0.0, cms_nv = 0.0, cms_m8 = 0.0;
+      id<MTLLibrary> lib_mx = compile_metal_library_nax(device, default_tier1_path(QuantKind::Mxfp4), nerr, cms_mx);
+      id<MTLLibrary> lib_nv = lib_mx ? compile_metal_library_nax(device, default_tier1_path(QuantKind::Nvfp4), nerr, cms_nv) : nil;
+      id<MTLLibrary> lib_m8 = lib_nv ? compile_metal_library_nax(device, default_tier1_path(QuantKind::Mxfp8), nerr, cms_m8) : nil;
+      if (!lib_mx || !lib_nv || !lib_m8) {
+        std::ostringstream ej;
+        ej << "{\"mode\": \"verify-nax-prefill\", \"ok\": false, \"error\": \"" << json_escape(nerr) << "\"}";
+        if (!write_output(out_path, ej.str())) return 1;
+        return 1;
+      }
+
+      auto build_tiles = [](const uint32_t* ids, uint32_t M, uint32_t tk, uint32_t E, uint32_t max_tile_m,
+                            std::vector<TileSpecHost>& tiles,
+                            std::vector<uint32_t>& sorted_slots) {
+        std::vector<std::vector<uint32_t>> by_e(E);
+        for (uint32_t r = 0; r < M; ++r) {
+          for (uint32_t k = 0; k < tk; ++k) {
+            uint32_t slot = r * tk + k;
+            uint32_t e = ids[slot];
+            if (e < E) by_e[e].push_back(slot);
+          }
+        }
+        tiles.clear();
+        sorted_slots.clear();
+        for (uint32_t e = 0; e < E; ++e) {
+          const auto& v = by_e[e];
+          uint32_t base_off = static_cast<uint32_t>(sorted_slots.size());
+          for (uint32_t s : v) sorted_slots.push_back(s);
+          uint32_t rem = static_cast<uint32_t>(v.size());
+          uint32_t cur = 0u;
+          while (rem > 0u) {
+            uint32_t chunk = std::min(rem, max_tile_m);
+            tiles.push_back({e, base_off + cur, chunk, 0u});
+            cur += chunk;
+            rem -= chunk;
+          }
+        }
+      };
+
+      bool all_ok = true;
+      std::ostringstream js;
+      js << std::fixed << std::setprecision(4);
+      js << "{\n";
+      js << "  \"mode\": \"verify-nax-prefill\",\n";
+      js << "  \"gpu\": \"" << json_escape(gpu_name) << "\",\n";
+      js << "  \"compile_ms\": {\"mxfp4\": " << cms_mx << ", \"nvfp4\": " << cms_nv << ", \"mxfp8\": " << cms_m8 << "},\n";
+      js << "  \"cases\": [\n";
+
+      for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& tc = cases[ci];
+        id<MTLLibrary> lib = (tc.quant == QuantKind::Mxfp4) ? lib_mx :
+                             ((tc.quant == QuantKind::Nvfp4) ? lib_nv : lib_m8);
+        const uint32_t M_full = (tc.name == "mxfp8_ptrs_ragged_tail") ? 78u : 128u;
+        const uint32_t M_bench = 256u;
+        TuneWorkspace ws;
+        if (!ws.init(device, tc.quant, tc.shape, {M_full, M_bench}, TuneWorkspace::MAX_FOOTPRINT_BYTES, 0u)) return 1;
+        const ShapeSpec& sp = ws.shape;
+        const uint32_t H = sp.hidden, I = sp.inter, TK = sp.topk, E = sp.num_experts;
+
+        double pms = 0.0;
+        const std::string qname = quant_short_name(tc.quant);
+        std::string nax_gu_fn = tc.contig ? "mxfp4_contig_gate_up_glu_nax_prefill" : (qname + "_gate_up_glu_nax_prefill");
+        std::string nax_dn_fn = tc.contig ? "mxfp4_contig_down_proj_nax_prefill" : (qname + "_down_proj_nax_prefill");
+        std::string ref_gu_fn = tc.contig ? "mxfp4_gate_up_glu" : (qname + "_gate_up_glu_ptrs_grouped");
+        std::string ref_dn_fn = tc.contig ? "mxfp4_down_combine" : (qname + "_down_proj_ptrs_grouped");
+        std::string mma_gu_fn = tc.contig ? "" : (qname + "_gate_up_glu_mma_prefill");
+        std::string mma_dn_fn = tc.contig ? "" : (qname + "_down_proj_mma_prefill");
+
+        id<MTLComputePipelineState> p_nax_gu = make_pipeline(device, lib, nax_gu_fn, nullptr, nerr, pms);
+        id<MTLComputePipelineState> p_nax_dn = make_pipeline(device, lib, nax_dn_fn, nullptr, nerr, pms);
+        Tier1Config def_gu = default_cfg_for(tc.quant, "gate_up_glu");
+        Tier1Config def_dc = default_cfg_for(tc.quant, "down_combine");
+        id<MTLComputePipelineState> p_ref_gu = tc.contig
+            ? make_pipeline(device, lib, ref_gu_fn, &def_gu, nerr, pms, -1, static_cast<int>(sp.act_mode), sp.act_limit)
+            : make_pipeline(device, lib, ref_gu_fn, nullptr, nerr, pms);
+        id<MTLComputePipelineState> p_ref_dn = tc.contig
+            ? make_pipeline(device, lib, ref_dn_fn, &def_dc, nerr, pms)
+            : make_pipeline(device, lib, ref_dn_fn, nullptr, nerr, pms);
+        id<MTLComputePipelineState> p_comb = make_pipeline(device, lib, "fp4_weighted_combine", nullptr, nerr, pms);
+        id<MTLComputePipelineState> p_mma_gu = mma_gu_fn.empty() ? nil : make_pipeline(device, lib, mma_gu_fn, nullptr, nerr, pms);
+        id<MTLComputePipelineState> p_mma_dn = mma_dn_fn.empty() ? nil : make_pipeline(device, lib, mma_dn_fn, nullptr, nerr, pms);
+        id<MTLComputePipelineState> p_rms_rstd = tc.test_ergo_rmsnorm ? make_pipeline(device, lib, "fp4_rmsnorm_slot_rstd", nullptr, nerr, pms) : nil;
+        id<MTLComputePipelineState> p_rms_comb = tc.test_ergo_rmsnorm ? make_pipeline(device, lib, "fp4_rmsnorm_apply_combine", nullptr, nerr, pms) : nil;
+        if (!p_nax_gu || !p_nax_dn || !p_ref_gu || !p_ref_dn || !p_comb) {
+          std::cerr << "verify-nax-prefill pipeline build failed for " << tc.name << ": " << nerr << "\n";
+          return 1;
+        }
+
+        const size_t max_slots = size_t(M_bench) * TK;
+        id<MTLBuffer> buf_tiles = [device newBufferWithLength:std::max<size_t>((max_slots + E) * sizeof(TileSpecHost), 256) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_slots = [device newBufferWithLength:max_slots * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_down_ref = [device newBufferWithLength:max_slots * H * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_down_nax = [device newBufferWithLength:max_slots * H * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_act_chunk = [device newBufferWithLength:max_slots * I * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_y_chunk = [device newBufferWithLength:size_t(M_bench) * H * 2 options:MTLResourceStorageModeShared];
+
+        auto run_nax_dispatch = [&](uint32_t M, id<MTLBuffer> ids_buf, id<MTLBuffer> x_buf, size_t x_off,
+                                    id<MTLBuffer> act_buf, id<MTLBuffer> down_buf, id<MTLBuffer> y_buf,
+                                    size_t y_off, size_t wts_off, bool use_mma, bool use_scalar) -> double {
+          std::vector<TileSpecHost> tiles;
+          std::vector<uint32_t> sslots;
+          const uint32_t* ids_ptr = reinterpret_cast<const uint32_t*>([ids_buf contents]);
+          const uint32_t tile_cap = use_scalar ? 8u : (use_mma ? 16u : 64u);
+          build_tiles(ids_ptr, M, TK, E, tile_cap, tiles, sslots);
+          if (tiles.empty()) return 0.0;
+          std::memcpy([buf_tiles contents], tiles.data(), tiles.size() * sizeof(TileSpecHost));
+          std::memcpy([buf_slots contents], sslots.data(), sslots.size() * 4);
+          GroupedArgs ga = make_grouped_args(sp, 0u, E, M);
+          ga.n_tiles = static_cast<uint32_t>(tiles.size());
+
+          @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!tc.contig) fp4_ptrs_use_resources(enc, ws);
+            if (use_scalar) {
+              if (tc.contig) {
+                FusedArgs fa = make_fused_args(tc.quant, sp, 0u, E, M);
+                [enc setComputePipelineState:p_ref_gu];
+                [enc setBuffer:x_buf offset:x_off atIndex:0];
+                [enc setBuffer:ws.wg offset:0 atIndex:1];
+                [enc setBuffer:ws.sg offset:0 atIndex:2];
+                [enc setBuffer:ws.wu offset:0 atIndex:3];
+                [enc setBuffer:ws.su offset:0 atIndex:4];
+                [enc setBuffer:ids_buf offset:0 atIndex:5];
+                [enc setBuffer:act_buf offset:0 atIndex:6];
+                [enc setBytes:&fa length:sizeof(fa) atIndex:7];
+                [enc setThreadgroupMemoryLength:16u atIndex:0];
+                uint32_t rptg = def_gu.sg_per_tg * def_gu.rps;
+                [enc dispatchThreadgroups:MTLSizeMake((I + rptg - 1u) / rptg, M * TK, 1)
+                    threadsPerThreadgroup:MTLSizeMake(def_gu.sg_per_tg * 32u, 1, 1)];
+                [enc setComputePipelineState:p_ref_dn];
+                [enc setBuffer:act_buf offset:0 atIndex:0];
+                [enc setBuffer:ws.wd offset:0 atIndex:1];
+                [enc setBuffer:ws.sd offset:0 atIndex:2];
+                [enc setBuffer:ids_buf offset:0 atIndex:3];
+                [enc setBuffer:ws.wts offset:wts_off atIndex:4];
+                [enc setBuffer:y_buf offset:y_off atIndex:5];
+                [enc setBytes:&fa length:sizeof(fa) atIndex:6];
+                size_t tg_dc = std::max<size_t>(16u, ((size_t(TK) * (def_dc.rps + 1u) * 4u) + 15u) & ~size_t(15u));
+                [enc setThreadgroupMemoryLength:tg_dc atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((H + def_dc.rps - 1u) / def_dc.rps, M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(def_dc.sg_per_tg * 32u, 1, 1)];
+              } else {
+                const uint32_t dn_cols = (tc.quant == QuantKind::Mxfp8) ? 4u : 8u;
+                [enc setComputePipelineState:p_ref_gu];
+                [enc setBuffer:x_buf offset:x_off atIndex:0];
+                [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
+                [enc setBuffer:buf_tiles offset:0 atIndex:2];
+                [enc setBuffer:buf_slots offset:0 atIndex:3];
+                [enc setBuffer:act_buf offset:0 atIndex:4];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, ga.n_tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:p_ref_dn];
+                [enc setBuffer:act_buf offset:0 atIndex:0];
+                [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
+                [enc setBuffer:buf_tiles offset:0 atIndex:2];
+                [enc setBuffer:buf_slots offset:0 atIndex:3];
+                [enc setBuffer:down_buf offset:0 atIndex:4];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((H + dn_cols - 1u) / dn_cols, ga.n_tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+              }
+            } else if (use_mma && p_mma_gu && p_mma_dn) {
+              [enc setComputePipelineState:p_mma_gu];
+              [enc setBuffer:x_buf offset:x_off atIndex:0];
+              [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
+              [enc setBuffer:buf_tiles offset:0 atIndex:2];
+              [enc setBuffer:buf_slots offset:0 atIndex:3];
+              [enc setBuffer:act_buf offset:0 atIndex:4];
+              [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+              [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, ga.n_tiles, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+              [enc setComputePipelineState:p_mma_dn];
+              [enc setBuffer:act_buf offset:0 atIndex:0];
+              [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
+              [enc setBuffer:buf_tiles offset:0 atIndex:2];
+              [enc setBuffer:buf_slots offset:0 atIndex:3];
+              [enc setBuffer:down_buf offset:0 atIndex:4];
+              [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+              [enc dispatchThreadgroups:MTLSizeMake((H + 31u) / 32u, ga.n_tiles, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+              // NAX path (BM=64, BN_GU=64, BN_DN=128, TG=256)
+              [enc setComputePipelineState:p_nax_gu];
+              if (tc.contig) {
+                [enc setBuffer:x_buf offset:x_off atIndex:0];
+                [enc setBuffer:ws.wg offset:0 atIndex:1];
+                [enc setBuffer:ws.sg offset:0 atIndex:2];
+                [enc setBuffer:ws.wu offset:0 atIndex:3];
+                [enc setBuffer:ws.su offset:0 atIndex:4];
+                [enc setBuffer:buf_tiles offset:0 atIndex:5];
+                [enc setBuffer:buf_slots offset:0 atIndex:6];
+                [enc setBuffer:act_buf offset:0 atIndex:7];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:8];
+              } else {
+                [enc setBuffer:x_buf offset:x_off atIndex:0];
+                [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
+                [enc setBuffer:buf_tiles offset:0 atIndex:2];
+                [enc setBuffer:buf_slots offset:0 atIndex:3];
+                [enc setBuffer:act_buf offset:0 atIndex:4];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+              }
+              [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, ga.n_tiles, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+              [enc setComputePipelineState:p_nax_dn];
+              if (tc.contig) {
+                [enc setBuffer:act_buf offset:0 atIndex:0];
+                [enc setBuffer:ws.wd offset:0 atIndex:1];
+                [enc setBuffer:ws.sd offset:0 atIndex:2];
+                [enc setBuffer:buf_tiles offset:0 atIndex:3];
+                [enc setBuffer:buf_slots offset:0 atIndex:4];
+                [enc setBuffer:down_buf offset:0 atIndex:5];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:6];
+              } else {
+                [enc setBuffer:act_buf offset:0 atIndex:0];
+                [enc setBuffer:ws.fp4_ptrs offset:0 atIndex:1];
+                [enc setBuffer:buf_tiles offset:0 atIndex:2];
+                [enc setBuffer:buf_slots offset:0 atIndex:3];
+                [enc setBuffer:down_buf offset:0 atIndex:4];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+              }
+              [enc dispatchThreadgroups:MTLSizeMake((H + 127u) / 128u, ga.n_tiles, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (!(use_scalar && tc.contig)) {
+              FusedArgs fa_comb = make_fused_args(tc.quant, sp, 0u, E, M);
+              fa_comb.scale_d = sp.routed_scale;
+              [enc setComputePipelineState:p_comb];
+              [enc setBuffer:down_buf offset:0 atIndex:0];
+              [enc setBuffer:ids_buf offset:0 atIndex:1];
+              [enc setBuffer:ws.wts offset:wts_off atIndex:2];
+              [enc setBuffer:y_buf offset:y_off atIndex:3];
+              [enc setBytes:&fa_comb length:sizeof(fa_comb) atIndex:4];
+              [enc dispatchThreadgroups:MTLSizeMake((H + 255u) / 256u, M, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return -1.0;
+            return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+          }
+        };
+
+        // 1. Parity: NAX vs exact scalar reference at M = 128
+        id<MTLBuffer> ids_full = ws.ids_by_batch.at(M_full)[0];
+        double ref_t = run_nax_dispatch(M_full, ids_full, ws.x, 0, ws.act_ref, buf_down_ref, ws.y_ref, 0, 0, false, true);
+        double nax_t = run_nax_dispatch(M_full, ids_full, ws.x, 0, ws.act_cand, buf_down_nax, ws.y_cand, 0, 0, false, false);
+        ParityResult pr_act = compare_16bit(
+            reinterpret_cast<const uint16_t*>([ws.act_ref contents]),
+            reinterpret_cast<const uint16_t*>([ws.act_cand contents]),
+            uint64_t(M_full) * TK * I, false);
+        ParityResult pr_y = compare_16bit(
+            reinterpret_cast<const uint16_t*>([ws.y_ref contents]),
+            reinterpret_cast<const uint16_t*>([ws.y_cand contents]),
+            uint64_t(M_full) * H, false);
+        // Compute relative L2 error on ACT and cosine similarity + relative L2 error on Y
+        double act_diff_sq = 0.0, act_ref_sq = 0.0;
+        const uint16_t* ar = reinterpret_cast<const uint16_t*>([ws.act_ref contents]);
+        const uint16_t* ag = reinterpret_cast<const uint16_t*>([ws.act_cand contents]);
+        for (size_t i = 0; i < size_t(M_full) * TK * I; ++i) {
+          double a = bf16_to_float(ar[i]);
+          double b = bf16_to_float(ag[i]);
+          act_diff_sq += (a - b) * (a - b);
+          act_ref_sq += a * a;
+        }
+        double act_rel_l2 = (act_ref_sq > 1e-6) ? std::sqrt(act_diff_sq / act_ref_sq) : 1.0;
+
+        double dot_yy = 0.0, n_ref = 0.0, n_got = 0.0, diff_sq = 0.0;
+        const uint16_t* yr = reinterpret_cast<const uint16_t*>([ws.y_ref contents]);
+        const uint16_t* yg = reinterpret_cast<const uint16_t*>([ws.y_cand contents]);
+        for (size_t i = 0; i < size_t(M_full) * H; ++i) {
+          double a = bf16_to_float(yr[i]);
+          double b = bf16_to_float(yg[i]);
+          double d = a - b;
+          dot_yy += a * b;
+          n_ref += a * a;
+          n_got += b * b;
+          diff_sq += d * d;
+        }
+        double cos_sim = (n_ref > 1e-6 && n_got > 1e-6) ? (dot_yy / (std::sqrt(n_ref) * std::sqrt(n_got))) : 0.0;
+        double rel_l2 = (n_ref > 1e-6) ? std::sqrt(diff_sq / n_ref) : 1.0;
+
+        // 2. 0-ULP Chunk Invariance: M=128 single pass vs two M=64 chunks (must be 0 mismatches, 0 ULP!)
+        const uint32_t M_half = M_full / 2u;
+        id<MTLBuffer> ids_c0 = [device newBufferWithLength:size_t(M_half) * TK * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ids_c1 = [device newBufferWithLength:size_t(M_half) * TK * 4 options:MTLResourceStorageModeShared];
+        const uint32_t* ids_full_p = reinterpret_cast<const uint32_t*>([ids_full contents]);
+        std::memcpy([ids_c0 contents], ids_full_p, size_t(M_half) * TK * 4);
+        std::memcpy([ids_c1 contents], ids_full_p + size_t(M_half) * TK, size_t(M_half) * TK * 4);
+        id<MTLBuffer> buf_down_chunk = [device newBufferWithLength:max_slots * H * 2 options:MTLResourceStorageModeShared];
+        (void)run_nax_dispatch(M_half, ids_c0, ws.x, 0, buf_act_chunk, buf_down_chunk, buf_y_chunk, 0, 0, false, false);
+        (void)run_nax_dispatch(M_half, ids_c1, ws.x, size_t(M_half) * H * 2, buf_act_chunk, buf_down_chunk, buf_y_chunk,
+                               size_t(M_half) * H * 2, size_t(M_half) * TK * 4, false, false);
+        ParityResult pr_chunk = compare_16bit(
+            reinterpret_cast<const uint16_t*>([ws.y_cand contents]),
+            reinterpret_cast<const uint16_t*>([buf_y_chunk contents]),
+            uint64_t(M_full) * H, false);
+
+        // 3. Optional Ergo RMSNorm + combine parity check against host FP32 reference
+        bool rms_ok = true;
+        uint32_t rms_max_ulp = 0u;
+        if (tc.test_ergo_rmsnorm && p_rms_rstd && p_rms_comb) {
+          id<MTLBuffer> buf_rstd = [device newBufferWithLength:size_t(M_full) * TK * 4 options:MTLResourceStorageModeShared];
+          id<MTLBuffer> buf_nw = [device newBufferWithLength:size_t(E) * H * 4 options:MTLResourceStorageModeShared];
+          id<MTLBuffer> buf_y_rms = [device newBufferWithLength:size_t(M_full) * H * 2 options:MTLResourceStorageModeShared];
+          float* nwp = reinterpret_cast<float*>([buf_nw contents]);
+          for (size_t i = 0; i < size_t(E) * H; ++i) nwp[i] = 0.85f + 0.3f * static_cast<float>(i % 13u) / 13.0f;
+          const float eps = 1e-6f;
+          FusedArgs fa_rms = make_fused_args(tc.quant, sp, 0u, E, M_full);
+          @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_rms_rstd];
+            [enc setBuffer:buf_down_nax offset:0 atIndex:0];
+            [enc setBuffer:ids_full offset:0 atIndex:1];
+            [enc setBuffer:buf_rstd offset:0 atIndex:2];
+            [enc setBytes:&fa_rms length:sizeof(fa_rms) atIndex:3];
+            [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, M_full * TK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:p_rms_comb];
+            [enc setBuffer:buf_down_nax offset:0 atIndex:0];
+            [enc setBuffer:buf_nw offset:0 atIndex:1];
+            [enc setBuffer:buf_rstd offset:0 atIndex:2];
+            [enc setBuffer:ids_full offset:0 atIndex:3];
+            [enc setBuffer:ws.wts offset:0 atIndex:4];
+            [enc setBuffer:buf_y_rms offset:0 atIndex:5];
+            [enc setBytes:&fa_rms length:sizeof(fa_rms) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((H + 255u) / 256u, M_full, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+          }
+          // Host reference
+          std::vector<uint16_t> host_y(size_t(M_full) * H);
+          const uint16_t* dp = reinterpret_cast<const uint16_t*>([buf_down_nax contents]);
+          const float* wp = reinterpret_cast<const float*>([ws.wts contents]);
+          for (uint32_t r = 0; r < M_full; ++r) {
+            std::vector<float> rstds(TK, 0.0f);
+            for (uint32_t k = 0; k < TK; ++k) {
+              uint32_t slot = r * TK + k;
+              double ss = 0.0;
+              for (uint32_t h = 0; h < H; ++h) {
+                double v = bf16_to_float(dp[size_t(slot) * H + h]);
+                ss += v * v;
+              }
+              rstds[k] = 1.0f / std::sqrt(static_cast<float>(ss / double(H)) + eps);
+            }
+            for (uint32_t h = 0; h < H; ++h) {
+              float acc = 0.0f;
+              for (uint32_t k = 0; k < TK; ++k) {
+                uint32_t slot = r * TK + k;
+                uint32_t e = ids_full_p[slot];
+                float v = bf16_to_float(float_to_bf16_rne(bf16_to_float(dp[size_t(slot) * H + h]) * rstds[k] * nwp[size_t(e) * H + h]));
+                acc = std::fma(wp[slot], v, acc);
+              }
+              host_y[size_t(r) * H + h] = float_to_bf16_rne(acc * fa_rms.scale_d);
+            }
+          }
+          ParityResult pr_rms = compare_16bit(host_y.data(), reinterpret_cast<const uint16_t*>([buf_y_rms contents]),
+                                              uint64_t(M_full) * H, false);
+          double r_diff = 0.0, r_norm = 0.0;
+          const uint16_t* yrms = reinterpret_cast<const uint16_t*>([buf_y_rms contents]);
+          for (size_t i = 0; i < size_t(M_full) * H; ++i) {
+            double a = bf16_to_float(host_y[i]);
+            double b = bf16_to_float(yrms[i]);
+            r_diff += (a - b) * (a - b);
+            r_norm += a * a;
+          }
+          double rms_rel_l2 = (r_norm > 1e-6) ? std::sqrt(r_diff / r_norm) : 1.0;
+          rms_max_ulp = pr_rms.max_ulp;
+          rms_ok = (pr_rms.max_ulp <= 4u && rms_rel_l2 <= 0.001);
+        }
+
+        // 4. Speedup benchmark at M_bench = 256 (median of 7 runs after 3 warmups)
+        id<MTLBuffer> ids_b = ws.ids_by_batch.at(M_bench)[0];
+        auto median_us = [&](bool use_mma, bool use_scalar) -> double {
+          std::vector<double> ts;
+          for (int w = 0; w < 3; ++w)
+            (void)run_nax_dispatch(M_bench, ids_b, ws.x, 0, ws.act_cand, buf_down_nax, ws.y_cand, 0, 0, use_mma, use_scalar);
+          for (int it = 0; it < 7; ++it)
+            ts.push_back(run_nax_dispatch(M_bench, ids_b, ws.x, 0, ws.act_cand, buf_down_nax, ws.y_cand, 0, 0, use_mma, use_scalar));
+          std::sort(ts.begin(), ts.end());
+          return ts[ts.size() / 2];
+        };
+        double us_nax = median_us(false, false);
+        double us_scalar = median_us(false, true);
+        double us_mma = (!tc.contig && p_mma_gu && p_mma_dn) ? median_us(true, false) : 0.0;
+        double sp_scalar = (us_nax > 0.0) ? (us_scalar / us_nax) : 0.0;
+        double sp_mma = (us_nax > 0.0 && us_mma > 0.0) ? (us_mma / us_nax) : 0.0;
+
+        bool case_ok = (ref_t > 0.0 && nax_t > 0.0 && cos_sim >= 0.9999 &&
+                        act_rel_l2 <= 0.005 && rel_l2 <= 0.005 && pr_chunk.ok && rms_ok);
+        if (!case_ok) all_ok = false;
+
+        if (ci > 0) js << ",\n";
+        js << "    {"
+           << "\"name\": \"" << tc.name << "\""
+           << ", \"quant\": \"" << qname << "\""
+           << ", \"ok\": " << (case_ok ? "true" : "false")
+           << ", \"act_rel_l2\": " << act_rel_l2
+           << ", \"y_cosine\": " << cos_sim
+           << ", \"y_rel_l2\": " << rel_l2
+           << ", \"y_max_abs_diff\": " << pr_y.max_abs_diff
+           << ", \"chunk_invariance_mismatches\": " << pr_chunk.mismatches
+           << ", \"chunk_invariance_ok\": " << (pr_chunk.ok ? "true" : "false")
+           << ", \"ergo_rmsnorm_ok\": " << (rms_ok ? "true" : "false")
+           << ", \"ergo_rmsnorm_max_ulp\": " << rms_max_ulp
+           << ", \"m256_nax_us\": " << us_nax
+           << ", \"m256_mma_us\": " << us_mma
+           << ", \"m256_scalar_us\": " << us_scalar
+           << ", \"speedup_vs_mma\": " << sp_mma
+           << ", \"speedup_vs_scalar\": " << sp_scalar
+           << "}";
+      }
+      js << "\n  ],\n";
+      js << "  \"ok\": " << (all_ok ? "true" : "false") << "\n";
+      js << "}";
+      if (!write_output(out_path, js.str())) return 1;
+      return all_ok ? 0 : 1;
+    }
+
     std::string err;
     double base_compile_ms = 0.0;
     id<MTLLibrary> base_lib = compile_metal_library(device, baseline_path, err, base_compile_ms);
@@ -3658,7 +4845,7 @@ int main(int argc, char** argv) {
 
       const Tier1Config def_gu = default_cfg_for_shape(quant, sp, "gate_up_glu");
       const Tier1Config def_dc = default_cfg_for_shape(quant, sp, "down_combine");
-      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4) && sp.use_ptrs);
+      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
       const int c4_gu = eff_ptrs ? (sp.no_gate ? 0 : 1) : -1;
       const int c5_gu = (eff_ptrs || quant == QuantKind::Mxfp4 || quant == QuantKind::Nvfp4) ? static_cast<int>(sp.act_mode) : -1;
       const float c6_gu = (quant == QuantKind::Mxfp4 || (!eff_ptrs && quant == QuantKind::Nvfp4)) ? sp.act_limit : -1.0f;
@@ -3786,7 +4973,7 @@ int main(int argc, char** argv) {
 
       const Tier1Config def_gu = default_cfg_for_shape(quant, sp, "gate_up_glu");
       const Tier1Config def_dc = default_cfg_for_shape(quant, sp, "down_combine");
-      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4) && sp.use_ptrs);
+      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
       const int c4_gu = eff_ptrs ? (sp.no_gate ? 0 : 1) : -1;
       const int c5_gu = (eff_ptrs || quant == QuantKind::Mxfp4 || quant == QuantKind::Nvfp4) ? static_cast<int>(sp.act_mode) : -1;
       const float c6_gu = (quant == QuantKind::Mxfp4 || (!eff_ptrs && quant == QuantKind::Nvfp4)) ? sp.act_limit : -1.0f;
@@ -4627,7 +5814,7 @@ int main(int argc, char** argv) {
         sp = ws.shape;
         id<MTLComputePipelineState> eff_bgu = base_gu_pipe;
         id<MTLComputePipelineState> eff_bdc = base_dc_pipe;
-        const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4) && sp.use_ptrs);
+        const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
         if (eff_ptrs) {
           double bms = 0.0;
           eff_bgu = make_pipeline(device, base_lib, baseline_ptrs_fn_name(quant, "gate_up_glu"), nullptr, err, bms, -1, static_cast<int>(sp.act_mode));
@@ -4727,7 +5914,7 @@ int main(int argc, char** argv) {
 
       const Tier1Config def_gu = default_cfg_for_shape(quant, sp, "gate_up_glu");
       const Tier1Config def_dc = default_cfg_for_shape(quant, sp, "down_combine");
-      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4) && sp.use_ptrs);
+      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
       const int c4_gu = eff_ptrs ? (sp.no_gate ? 0 : 1) : -1;
       const int c5_gu = (eff_ptrs || quant == QuantKind::Mxfp4 || quant == QuantKind::Nvfp4) ? static_cast<int>(sp.act_mode) : -1;
       const float c6_gu = (quant == QuantKind::Mxfp4 || (!eff_ptrs && quant == QuantKind::Nvfp4)) ? sp.act_limit : -1.0f;

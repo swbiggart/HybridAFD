@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import sys
@@ -22,10 +23,14 @@ from cli.catalog import (
     Catalog,
     REPO_ROOT,
     backbone_cutoff_for_local_moe_count,
+    format_layer_mask_ranges,
     model_backbone_layers,
+    model_layer_costs,
     model_layer_stats,
     model_local_layer_bounds,
     model_moe_layer_indices,
+    model_supports_layer_mask,
+    select_local_layers,
 )
 from cli.errors import HybridAFDError
 try:
@@ -88,6 +93,18 @@ from fabrictune.solver import (  # noqa: E402
 
 PHYSICS_GOALS: tuple[str, ...] = ("c1", "prefill", "batch", "context", "balanced")
 BYO_EVAL_GOALS: tuple[str, ...] = ("intelligence", "balanced_iq", "pareto")
+EP2_SUPPORTED_MODELS = frozenset({"deepseek-v41-flash", "inkling2-small-nvfp4", "ergo-1.1t-mxfp4"})
+ALLOWED_LINK_TOPOLOGIES = (
+    "single_10gbe",
+    "dual_10gbe_striped",
+    "single_25gbe",
+    "dual_25gbe_striped",
+    "single_100gbe",
+    "dual_100gbe_striped",
+    "single_40g_usb4",
+    "dual_40g_usb4",
+)
+DUAL_LINK_TOPOLOGIES = frozenset({"dual_10gbe_striped", "dual_25gbe_striped", "dual_100gbe_striped", "dual_40g_usb4"})
 
 
 @dataclass(frozen=True)
@@ -119,7 +136,12 @@ def _preset_default_skus(preset: ProvenPreset) -> tuple[str | None, str | None, 
     """Resolve committed FabricTune hardware receipt SKUs and link class for a ProvenPreset."""
     gpu_sku = preset.gpu_sku
     if not gpu_sku:
-        gpu_sku = "nvidia_dgx_spark_gb10" if preset.gpu_arch == "sm_121" else "nvidia_rtx_pro_6000_maxq"
+        if preset.gpu_arch == "sm_121":
+            gpu_sku = "nvidia_dgx_spark_gb10"
+        else:
+            desc_l_gpu = f"{preset.description} {preset.measured_label} {preset.receipt}".lower()
+            is_sim = bool(re.search(r"\bsim(?:ulated)?[-\s]*(?:1x|2x|rtx|5090)\b|\bsim5090\b", desc_l_gpu))
+            gpu_sku = "nvidia_rtx_5090" if (not is_sim and 28.0 <= preset.vram_per_gpu_gib <= 36.0) else "nvidia_rtx_pro_6000_maxq"
 
     mac_sku = preset.mac_sku
     if not mac_sku:
@@ -165,11 +187,12 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         context_tokens=139264,
         slots=16,
         mac_count=2,
-        link_topology="single_10gbe",
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
         engram_offload="nvme",
-        measured_tok_s=142.1,
-        measured_label="measured C=1 pooled (10 GbE + 4x TB5 RDMA EP=2, K=22, Adaptive DSpark-7, Async-NVMe Engram)",
-        receipt="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json",
+        measured_tok_s=147.7,
+        measured_label="measured C=1 pooled (25G+ TB5 NIC + 4x TB5 RDMA EP=2, K=22, Adaptive DSpark-7, Async-NVMe Engram)",
+        receipt="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
     ),
     "1x-rtx6000-256g-dsv41": ProvenPreset(
         name="1x-rtx6000-256g-dsv41",
@@ -182,9 +205,11 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=10,
         context_tokens=131072,
         slots=16,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
         engram_offload="nvme",
-        measured_tok_s=97.7,
-        measured_label="measured C=1 pooled (1x RTX PRO 6000 TP=1 K=10, 10 GbE, 215 GiB cap, Adaptive DSpark-7, Async-NVMe Engram)",
+        measured_tok_s=100.4,
+        measured_label="measured C=1 pooled (1x RTX PRO 6000 TP=1 K=10, 25G+ TB5 NIC, 215 GiB cap, Adaptive DSpark-7, Async-NVMe Engram)",
         receipt="benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
     ),
     "1x-rtx5090-512g-dsv41": ProvenPreset(
@@ -198,26 +223,81 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=0,
         context_tokens=65536,
         slots=16,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
         engram_offload="nvme",
-        measured_tok_s=81.7,
-        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 10 GbE, Adaptive DSpark-7, Async-NVMe Engram)",
+        measured_tok_s=85.1,
+        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 25G+ TB5 NIC, Adaptive DSpark-7, Async-NVMe Engram)",
         receipt="benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
     ),
-    "2x-spark-128g-m5max-dsv41": ProvenPreset(
-        name="2x-spark-128g-m5max-dsv41",
-        description="2x DGX Spark GB10 (256 GiB, 400G RoCEv2) + Real 128 GB M5 Max (2.5 GbE, K=25) — DeepSeek-V4.1-Flash",
-        model="deepseek-v41-flash",
+    "1x-rtx6000-256g-minimax-m3": ProvenPreset(
+        name="1x-rtx6000-256g-minimax-m3",
+        description="1x RTX PRO 6000 (96 GiB) + 512 GB M5 Ultra (sim-256 GB cap) — MiniMax-M3 (NVFP4)",
+        model="minimax-m3-nvfp4",
+        gpus=1,
+        vram_per_gpu_gib=96.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=256.0,
+        local_layers=17,
+        context_tokens=33280,
+        slots=2,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=49.3,
+        measured_label="measured C=1 pooled (100 GbE, 6L MiniMax-M3-DSpark, exact BF16; 512 GB M5 Ultra sim-256 GB cap)",
+        receipt="benchmarks/receipts/minimax_m3_nvfp4_1x6000_maxq_256g.json",
+    ),
+    "2x-rtx6000-96g-minimax-m3": ProvenPreset(
+        name="2x-rtx6000-96g-minimax-m3",
+        description="2x RTX PRO 6000 (192 GiB, TP=2, K=40) + sim-96 GB M5 Ultra (100 GbE) — MiniMax-M3 (NVFP4 + 6L DSpark)",
+        model="minimax-m3-nvfp4",
         gpus=2,
-        vram_per_gpu_gib=128.0,
-        gpu_arch="sm_121",
-        mac_ram_gib=128.0,
-        local_layers=25,
-        context_tokens=53248,
+        vram_per_gpu_gib=96.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=96.0,
+        local_layers=40,
+        context_tokens=32768,
+        slots=2,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=75.7,
+        measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=40 + sim-96 GB M5 Ultra, 6L MiniMax-M3-DSpark, 100 GbE)",
+        receipt="benchmarks/receipts/minimax_m3_nvfp4_2x6000_m5ultra96.json",
+    ),
+    "1x-rtx5090-96g-nemotron": ProvenPreset(
+        name="1x-rtx5090-96g-nemotron",
+        description="SIM 1x RTX 5090 (31.8 GiB cap) + sim-96 GB M5 Ultra (78 GiB cap, 25G+ TB5 NIC) — Nemotron-3-Super-120B (NVFP4, Native MTP)",
+        model="nemotron-3-super-120b-nvfp4",
+        gpus=1,
+        vram_per_gpu_gib=32.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=96.0,
+        local_layers=21,
+        context_tokens=45056,
+        slots=4,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=110.2,
+        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + sim-96 GB M5 Ultra (78 GiB cap, K=21, Native MTP, 25G+ TB5 NIC, C=1 pooled)",
+        receipt="benchmarks/receipts/nemotron3_super_nvfp4_sim5090_m5ultra96.json",
+    ),
+    "2x-rtx5090-96g-nemotron": ProvenPreset(
+        name="2x-rtx5090-96g-nemotron",
+        description="SIM 2x RTX 5090 (31.8 GiB/GPU cap) + sim-96 GB M5 Ultra (78 GiB cap, 25G+ TB5 NIC) — Nemotron-3-Super-120B (NVFP4, asym-TP2, Native MTP)",
+        model="nemotron-3-super-120b-nvfp4",
+        gpus=2,
+        vram_per_gpu_gib=32.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=96.0,
+        local_layers=33,
+        rank1_local_layers=61,
+        context_tokens=45056,
         slots=8,
-        engram_offload="nvme",
-        measured_tok_s=37.1,
-        measured_label="measured C=1 pooled (2x DGX Spark + Real 128 GB M5 Max, 2.5 GbE, Adaptive DSpark-7)",
-        receipt="benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json",
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=137.3,
+        measured_label="simulated 31.8 GiB/GPU VRAM cap on 2x RTX PRO 6000 + sim-96 GB M5 Ultra (asym-TP2 K0=33/K1=61, Native MTP, 25G+ TB5 NIC, C=1 pooled)",
+        receipt="benchmarks/receipts/nemotron3_super_nvfp4_sim2x5090_m5ultra96.json",
     ),
     "1x-rtx5090-48g-qwen4-fp8": ProvenPreset(
         name="1x-rtx5090-48g-qwen4-fp8",
@@ -230,7 +310,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=21,
         context_tokens=36864,
         slots=4,
-        measured_tok_s=97.1,
+        measured_tok_s=105.7,
         measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + Real 48 GB M4 Pro (2.5 GbE, 14.5 GiB wired, K=21, MTP-1, Async-NVMe PLE, C=1 pooled)",
         receipt="benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
         gpu_sku="nvidia_rtx_pro_6000_maxq",
@@ -248,39 +328,58 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=21,
         context_tokens=36864,
         slots=4,
-        measured_tok_s=95.7,
+        measured_tok_s=104.5,
         measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + Real 128 GB M5 Max (2.5 GbE, 14.5 GiB wired, K=21, MTP-1, Async-NVMe PLE, C=1 pooled)",
         receipt="benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json",
     ),
-    "1x-rtx5090-512g-qwen4-bf16": ProvenPreset(
-        name="1x-rtx5090-512g-qwen4-bf16",
-        description="SIM 1x RTX 5090 (31.8 GiB cap) + sim-96 GB M5 Ultra (78G cap, 10 GbE, K=10) — Qwen4-35B-A3B (Official Lossless BF16, MTP-1, Async-NVMe PLE)",
-        model="qwen4-35b-bf16",
-        gpus=1,
-        vram_per_gpu_gib=32.0,
-        gpu_arch="sm_120",
-        mac_ram_gib=96.0,
-        local_layers=10,
-        context_tokens=36864,
-        slots=4,
-        measured_tok_s=103.6,
-        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + sim-96 GB M5 Ultra (78G cap, 45.2 GiB wired, 10 GbE, K=10, MTP-1, Async-NVMe PLE, C=1 pooled)",
-        receipt="benchmarks/receipts/qwen4_35b_bf16_sim5090_m5ultra_10gbe.json",
-    ),
     "1x-rtx6000-512g-qwen4-bf16-2x1m": ProvenPreset(
         name="1x-rtx6000-512g-qwen4-bf16-2x1m",
-        description="1x RTX PRO 6000 (96 GiB) + sim-96 GB M5 Ultra (78G cap, 10 GbE) — Qwen4-35B-A3B (Official Lossless BF16, 2x 1M Native Context, MTP-1)",
+        description="1x RTX PRO 6000 (96 GiB) + sim-96 GB M5 Ultra (78G cap, 25G+ TB5 NIC) — Qwen4-35B-A3B (Official Lossless BF16, 4x 480K Native Context, MTP-1)",
         model="qwen4-35b-bf16",
         gpus=1,
         vram_per_gpu_gib=96.0,
         gpu_arch="sm_120",
         mac_ram_gib=96.0,
         local_layers=20,
+        context_tokens=491520,
+        slots=4,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=124.3,
+        measured_label="measured C=1 pooled (1x RTX PRO 6000 + sim-96 GB M5 Ultra, 78G cap, 30.2 GiB wired, 25G+ TB5 NIC, K=20, 4x 480K ctx, MTP-1)",
+        receipt="benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json",
+    ),
+    "2x-rtx6000-512g-ergo-k16": ProvenPreset(
+        name="2x-rtx6000-512g-ergo-k16",
+        description="2x RTX PRO 6000 (192 GiB, TP=2, K=16) + 1x 512 GB M5 Ultra (100 GbE, 131K paged KV) — Amazon Ergo 1.1T (MXFP4 + Ergo-dspark)",
+        model="ergo-1.1t-mxfp4",
+        gpus=2,
+        vram_per_gpu_gib=96.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=512.0,
+        local_layers=16,
+        context_tokens=131072,
+        slots=8,
+        measured_tok_s=32.4,
+        measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=16 + 1x 512 GB M5 Ultra, 100 GbE, Ergo-dspark)",
+        receipt="benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json",
+    ),
+    "2x-rtx6000-2x512g-ergo-k9-1m": ProvenPreset(
+        name="2x-rtx6000-2x512g-ergo-k9-1m",
+        description="2x RTX PRO 6000 (192 GiB, TP=2, K=9) + 2x 512 GB M5 Ultra (4x TB5 RDMA EP=2, 100 GbE, 1M paged KV) — Amazon Ergo 1.1T (MXFP4 + Ergo-dspark)",
+        model="ergo-1.1t-mxfp4",
+        gpus=2,
+        vram_per_gpu_gib=96.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=512.0,
+        local_layers=9,
         context_tokens=1048576,
-        slots=2,
-        measured_tok_s=118.5,
-        measured_label="measured C=1 pooled (1x RTX PRO 6000 + sim-96 GB M5 Ultra, 78G cap, 30.2 GiB wired, 10 GbE, K=20, 2x 1M ctx, MTP-1)",
-        receipt="benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_1m.json",
+        slots=8,
+        mac_count=2,
+        link_topology="single_10gbe",
+        measured_tok_s=39.2,
+        measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=9 + 2x 512 GB M5 Ultra 4x TB5 RDMA EP=2, 100 GbE, 1M paged KV, Ergo-dspark)",
+        receipt="benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json",
     ),
 }
 
@@ -299,7 +398,7 @@ def mac_wired_cap_gib(mac_ram_gib: float) -> float:
         return 78.0
     if mac_ram_gib >= 60.0:
         return 48.0
-    return max(16.0, round(mac_ram_gib * 0.78, 1))
+    return max(8.0, round(mac_ram_gib * 0.78, 1))
 
 
 def _match_exact_preset(
@@ -330,13 +429,19 @@ def _match_exact_preset(
             or p.engram_offload == "auto"
             or p.engram_offload == engram_offload
         )
+        single_links = ("single_10gbe", "single_25gbe", "single_100gbe")
+        topo_ok = (p.link_topology == link_topology) or (
+            preset is None
+            and link_topology == "single_10gbe"
+            and p.link_topology in single_links
+        )
         return (
             p.model == slug
             and p.gpus == gpus
             and abs((p.gpus * p.vram_per_gpu_gib) - total_vram_gib) < 0.5
             and p.gpu_arch == gpu_arch
             and p.mac_count == mac_count
-            and p.link_topology == link_topology
+            and topo_ok
             and engram_ok
             and p.local_layers == local_layers
             and p_k1 == rank1_local_layers
@@ -412,7 +517,8 @@ def compute_split(
     engram_gib = float(model.get("engram_gib", 0.0))
     kv_per_131k = float(model.get("kv_gib_per_131k_slot", 1.5))
     kv_replicated_mult = float(gpus) if str(model.get("kv_cache") or "").lower().startswith("mla") else 1.0
-    kv_gib = round(kv_per_131k * kv_replicated_mult * (ctx / 131072.0) * n_slots, 2)
+    kv_slots_mult = 1.0 if str(model.get("kv_cache") or "").lower() == "paged" else float(n_slots)
+    kv_gib = round(kv_per_131k * kv_replicated_mult * (ctx / 131072.0) * kv_slots_mult, 2)
 
     # Reserve principled per-GPU CUDA safety margin + per-slot activation scratch
     # (unified with AfdTopologyAdapter.rank_safety_margin_gib and SOLVER_PRIORS, capped at 4 GiB/GPU).
@@ -423,14 +529,21 @@ def compute_split(
     vram_headroom = min(4.0 * gpus, round(gpus * (per_gpu_margin + slot_scratch), 2))
     usable_vram = round(max(0.0, total_vram_gib - vram_headroom), 2)
     wired_cap = mac_wired_cap_gib(mac_ram_gib)
-    mac_count_unsupported = (mac_count > 1 and model["slug"] != "deepseek-v41-flash")
-    dual_topo_unsupported = (link_topology == "dual_10gbe_striped" and (mac_count < 2 or model["slug"] != "deepseek-v41-flash"))
+    mac_count_unsupported = (mac_count > 1 and model["slug"] not in EP2_SUPPORTED_MODELS)
+    dual_topo_unsupported = (link_topology in DUAL_LINK_TOPOLOGIES and (mac_count < 2 or model["slug"] not in EP2_SUPPORTED_MODELS))
+    supported_arches = [str(a) for a in (model.get("cuda_targets") or [])]
+    arch_unsupported = bool(supported_arches) and gpu_arch not in supported_arches
     eff_mac_count = max(1, min(2, int(mac_count)))
     mac_per_layer = float(model.get("mac_per_layer_gib", per_layer))
     per_layer_per_mac = mac_per_layer / float(eff_mac_count)
 
     # Max local MoE layers that fit in usable GPU VRAM
     vram_avail_for_layers = usable_vram - base_coord - drafter_gib - kv_gib
+    if vram_avail_for_layers < 0 and isinstance(drafter, dict) and not bool(drafter.get("bundled", True)):
+        # Optional external drafter exceeds VRAM floor on small GPUs (e.g. 32 GiB); plan undrafted cleanly.
+        drafter_gib = 0.0
+        drafter = None
+        vram_avail_for_layers = usable_vram - base_coord - kv_gib
     if vram_avail_for_layers < 0:
         max_local_moe_vram = -1
     else:
@@ -467,6 +580,8 @@ def compute_split(
     else:
         if max_k_backbone >= min_k_backbone >= 0 and max_local_moe_vram >= min_local_moe_mac and max_local_moe_vram >= 0:
             default_k = int(model.get("default_local_layers", min_k_backbone))
+            if model["slug"] == "ergo-1.1t-mxfp4" and total_vram_gib >= 240.0:
+                default_k = 19
             default_stats = model_layer_stats(model, default_k)
             if (
                 min_k_backbone <= default_k <= max_k_backbone
@@ -495,10 +610,43 @@ def compute_split(
     local_moe = stats["local_moe_layers"]
     remote_moe = stats["remote_moe_layers"]
 
-    gpu_weights_gib = round(base_coord + drafter_gib + local_moe * per_layer, 2)
-    gpu_total_gib = round(gpu_weights_gib + kv_gib, 2)
-    mac_weights_gib = round(remote_moe * per_layer_per_mac, 2)
-    mac_total_gib = round(mac_weights_gib + mac_scratch_eff, 2)
+    supports_mask = model_supports_layer_mask(model)
+    local_layer_mask_str: str | None = None
+    if supports_mask:
+        costs = model_layer_costs(model)
+        total_routed_gib = sum(costs)
+        # Re-select K using exact non-uniform per-layer costs (e.g. MXFP8 + looped core)
+        if requested_k is None:
+            feasible_ks: list[int] = []
+            for cand_k in range(min_model_k, max_model_k + 1):
+                c_idx = select_local_layers(model, cand_k)
+                c_loc_gib = sum(costs[i] for i in c_idx)
+                c_rem_gib = total_routed_gib - c_loc_gib
+                c_gpu = round(base_coord + drafter_gib + c_loc_gib + kv_gib, 2)
+                c_mac = round((c_rem_gib / float(eff_mac_count)) + mac_scratch_eff, 2)
+                if c_gpu <= usable_vram + 0.05 and c_mac <= wired_cap + 0.05 and (backbone_layers - cand_k) >= 1:
+                    feasible_ks.append(cand_k)
+            if feasible_ks:
+                default_k = int(model.get("default_local_layers", feasible_ks[0]))
+                k0 = min(feasible_ks, key=lambda x: abs(x - default_k))
+                k1 = k0
+                min_k_backbone = feasible_ks[0]
+                max_k_backbone = feasible_ks[-1]
+        sel_indices = select_local_layers(model, k0)
+        local_moe = len(sel_indices)
+        remote_moe = backbone_layers - local_moe
+        local_layer_mask_str = format_layer_mask_ranges(sel_indices) if sel_indices else None
+        local_gib = sum(costs[i] for i in sel_indices)
+        remote_gib = total_routed_gib - local_gib
+        gpu_weights_gib = round(base_coord + drafter_gib + local_gib, 2)
+        gpu_total_gib = round(gpu_weights_gib + kv_gib, 2)
+        mac_weights_gib = round(remote_gib / float(eff_mac_count), 2)
+        mac_total_gib = round(mac_weights_gib + mac_scratch_eff, 2)
+    else:
+        gpu_weights_gib = round(base_coord + drafter_gib + local_moe * per_layer, 2)
+        gpu_total_gib = round(gpu_weights_gib + kv_gib, 2)
+        mac_weights_gib = round(remote_moe * per_layer_per_mac, 2)
+        mac_total_gib = round(mac_weights_gib + mac_scratch_eff, 2)
 
     # Engram host-RAM truth: auto pins L1+L14 (188.8 GiB) in RAM on >= 220 GiB hosts,
     # or streams BOTH L1+L14 via 24-thread async-NVMe pread (<= 8 GiB RSS) on low-RAM hosts.
@@ -527,7 +675,8 @@ def compute_split(
         engram_note = ""
 
     fits = (
-        not rank1_unsupported_model
+        not arch_unsupported
+        and not rank1_unsupported_model
         and not rank1_needs_2gpu
         and not rank1_order_invalid
         and not mac_count_unsupported
@@ -595,19 +744,22 @@ def compute_split(
     drafter_dir = f"/srv/models/{slug}-drafter"
     drafter_flag = f" --drafter {drafter_dir}" if has_ext_drafter else ""
     engram_flag = f" --engram-offload {engram_offload}" if (engram_gib > 0.0 and engram_offload != "auto") else ""
-    serve_weights_dir = f"{gpu_dir}-prepared" if slug == "deepseek-v41-flash" else gpu_dir
+    serve_weights_dir = f"{gpu_dir}-prepared" if slug in ("deepseek-v41-flash", "ergo-1.1t-mxfp4") else gpu_dir
+    mac_worker_r0_dir = f"{mac_dir}-r0" if slug == "ergo-1.1t-mxfp4" else mac_dir
+    mac_worker_r1_dir = f"{mac_dir}-r1" if slug == "ergo-1.1t-mxfp4" else mac_dir
+    mac_worker_single_dir = f"{mac_dir}-prepared" if slug == "ergo-1.1t-mxfp4" else mac_dir
 
     if eff_mac_count == 2:
-        if link_topology == "dual_10gbe_striped":
+        if link_topology in DUAL_LINK_TOPOLOGIES:
             mac_worker_r0 = (
-                f"./hybridafd worker --model {slug} --weights {mac_dir} --local-layers {k0}{gpus_flag} "
-                f"--port {default_port} --ep-world 2 --ep-rank 0 --link-topology dual_10gbe_striped"
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r0_dir} --local-layers {k0}{gpus_flag} "
+                f"--port {default_port} --ep-world 2 --ep-rank 0 --link-topology {link_topology}"
             )
             mac_worker_r1 = (
-                f"./hybridafd worker --model {slug} --weights {mac_dir} --local-layers {k0}{gpus_flag} "
-                f"--port {default_port} --ep-world 2 --ep-rank 1 --link-topology dual_10gbe_striped"
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r1_dir} --local-layers {k0}{gpus_flag} "
+                f"--port {default_port} --ep-world 2 --ep-rank 1 --link-topology {link_topology}"
             )
-            serve_topo_flags = f" --link-topology dual_10gbe_striped --worker-peer1 <RANK1_MAC_IP>:{default_port}"
+            serve_topo_flags = f" --link-topology {link_topology} --worker-peer1 <RANK1_MAC_IP>:{default_port}"
         else:
             ep_tr_flag = (
                 " --ep-transport tcp"
@@ -615,11 +767,11 @@ def compute_split(
                 else ""
             )
             mac_worker_r0 = (
-                f"./hybridafd worker --model {slug} --weights {mac_dir} --local-layers {k0}{gpus_flag} "
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r0_dir} --local-layers {k0}{gpus_flag} "
                 f"--port {default_port} --ep-world 2 --ep-rank 0{ep_tr_flag} --rdma-peer <RANK1_MAC_IP>"
             )
             mac_worker_r1 = (
-                f"./hybridafd worker --model {slug} --weights {mac_dir} --local-layers {k0}{gpus_flag} "
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r1_dir} --local-layers {k0}{gpus_flag} "
                 f"--port {default_port} --ep-world 2 --ep-rank 1{ep_tr_flag}"
             )
             serve_topo_flags = ""
@@ -635,12 +787,22 @@ def compute_split(
             ),
         }
     else:
+        layer_spec_flag = (
+            f"--local-layer-mask {local_layer_mask_str}"
+            if local_layer_mask_str
+            else f"--local-layers {k0}{rank1_flag}"
+        )
+        dl_layer_flag = (
+            f"--local-layer-mask {local_layer_mask_str}"
+            if local_layer_mask_str
+            else f"--local-layers {remote_start}"
+        )
         commands = {
-            "mac_download": f"./hybridafd download --model {slug} --role mac --local-layers {remote_start} --dir {mac_dir}",
-            "mac_worker": f"./hybridafd worker --model {slug} --weights {mac_dir} --local-layers {k0}{rank1_flag}{gpus_flag} --port {default_port}",
-            "gpu_download": f"./hybridafd download --model {slug} --role gpu --local-layers {remote_start} --dir {gpu_dir}",
+            "mac_download": f"./hybridafd download --model {slug} --role mac {dl_layer_flag} --dir {mac_dir}",
+            "mac_worker": f"./hybridafd worker --model {slug} --weights {mac_worker_single_dir} {layer_spec_flag}{gpus_flag} --port {default_port}",
+            "gpu_download": f"./hybridafd download --model {slug} --role gpu {dl_layer_flag} --dir {gpu_dir}",
             "gpu_serve": (
-                f"./hybridafd serve --model {slug} --weights {serve_weights_dir} --local-layers {k0}{rank1_flag}{gpus_flag}"
+                f"./hybridafd serve --model {slug} --weights {serve_weights_dir} {layer_spec_flag}{gpus_flag}"
                 f"{drafter_flag}{engram_flag} --worker <MAC_LAN_IP>:{default_port}"
             ),
         }
@@ -648,12 +810,33 @@ def compute_split(
         commands["gpu_prepare"] = (
             f"python3 slicer/prepare_dsv41_gpu.py --src {gpu_dir} --dst {serve_weights_dir} --local-layers {k0} --pack-engram"
         )
+    elif slug == "ergo-1.1t-mxfp4":
+        commands["gpu_prepare"] = (
+            f"python3 slicer/prepare_ergo.py --src {gpu_dir} --out {serve_weights_dir} --role gpu "
+            f"--start-layer {remote_start} --dspark-dir {drafter_dir}"
+        )
+        if eff_mac_count == 2:
+            commands["mac_prepare_rank0"] = (
+                f"python3 slicer/prepare_ergo.py --src {mac_dir} --out {mac_dir}-r0 --role mac "
+                f"--start-layer {remote_start} --ep-world 2 --ep-rank 0"
+            )
+            commands["mac_prepare_rank1"] = (
+                f"python3 slicer/prepare_ergo.py --src {mac_dir} --out {mac_dir}-r1 --role mac "
+                f"--start-layer {remote_start} --ep-world 2 --ep-rank 1"
+            )
+        else:
+            commands["mac_prepare"] = (
+                f"python3 slicer/prepare_ergo.py --src {mac_dir} --out {mac_dir}-prepared --role mac "
+                f"--start-layer {remote_start} --ep-world 1 --ep-rank 0"
+            )
     if has_ext_drafter:
         commands["drafter_download"] = f"hf download {drafter['repo']} --local-dir {drafter_dir}"
 
     reason = None
     if not fits:
-        if mac_count_unsupported:
+        if arch_unsupported:
+            reason = f"{model['slug']} supports CUDA target(s) {supported_arches}, but GPU arch is '{gpu_arch}'."
+        elif mac_count_unsupported:
             reason = f"--mac-count 2 (EP=2) is currently supported for deepseek-v41-flash (got {model['slug']})."
         elif dual_topo_unsupported:
             reason = "--link-topology dual_10gbe_striped requires --mac-count 2 and --model deepseek-v41-flash."
@@ -701,6 +884,7 @@ def compute_split(
             "backbone_layers": backbone_layers,
             "total_layers": total_moe,
             "local_layers": k0,
+            "local_layer_mask": local_layer_mask_str,
             "rank1_local_layers": k1 if k1 > k0 else None,
             "remote_start_layer": remote_start,
             "local_moe_layers": local_moe,
@@ -722,9 +906,9 @@ def compute_split(
     }
 
 
-def _active_presets(cat: Catalog) -> dict[str, ProvenPreset]:
+def _active_presets(cat: Catalog, *, include_lab: bool = False) -> dict[str, ProvenPreset]:
     """Return presets whose model slug is active in catalog.json and whose receipt file exists."""
-    models_by_slug = {str(m["slug"]): m for m in cat.public_models(include_lab=False)}
+    models_by_slug = {str(m["slug"]): m for m in cat.public_models(include_lab=include_lab)}
     active: dict[str, ProvenPreset] = {}
     for name, p in PROVEN_PRESETS.items():
         m = models_by_slug.get(p.model)
@@ -1256,13 +1440,31 @@ def _plan_model_with_solver(
                 solve_kwargs["incumbent_candidate"] = incumbent_cand
                 if eq_tol is not None:
                     solve_kwargs["equivalence_tol"] = eq_tol
-            plan = solve_placement(
-                cluster,
-                fabric,
-                graph,
-                adapter,
-                **solve_kwargs,
-            )
+            try:
+                plan = solve_placement(
+                    cluster,
+                    fabric,
+                    graph,
+                    adapter,
+                    **solve_kwargs,
+                )
+            except NoFeasibleCandidateError:
+                dr_meta = model.get("drafter")
+                if (
+                    isinstance(dr_meta, dict)
+                    and not bool(dr_meta.get("bundled", True))
+                    and constraints.get("drafter_enabled") is not False
+                ):
+                    solve_kwargs["constraints"] = {**constraints, "drafter_enabled": False}
+                    plan = solve_placement(
+                        cluster,
+                        fabric,
+                        graph,
+                        adapter,
+                        **solve_kwargs,
+                    )
+                else:
+                    raise
             ac = plan.get("adapter_config") or {}
             opt_k = int(ac["local_layers"])
             opt_r1_val = int(ac.get("rank1_local_layers") or opt_k)
@@ -1662,9 +1864,25 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         if gpus not in (1, 2):
             raise HybridAFDError("ERR_INVALID_ARGS", f"--gpus must be 1 or 2 (got {gpus}).")
         total_vram = float(vram_arg) * gpus if bool(getattr(args, "vram_per_gpu", False)) else float(vram_arg)
-        gpu_arch = str(getattr(args, "gpu_arch", "sm_120") or "sm_120")
-        if gpu_sku and ("gb10" in gpu_sku.lower() or "spark" in gpu_sku.lower()):
-            gpu_arch = "sm_121"
+        raw_gpu_arch = getattr(args, "gpu_arch", None)
+        explicit_gpu_arch = str(raw_gpu_arch).strip().lower() if raw_gpu_arch else None
+        sku_arch: str | None = None
+        if gpu_sku:
+            rec_for_arch = load_hardware_receipt(gpu_sku)
+            if rec_for_arch is not None and rec_for_arch.get("arch"):
+                sku_arch = str(rec_for_arch["arch"]).strip().lower()
+            elif "gb10" in gpu_sku.lower() or "spark" in gpu_sku.lower():
+                sku_arch = "sm_121"
+        if explicit_gpu_arch and sku_arch:
+            norm_exp = "sm_90a" if explicit_gpu_arch == "sm_90" else explicit_gpu_arch
+            norm_sku = "sm_90a" if sku_arch == "sm_90" else sku_arch
+            if norm_exp != norm_sku:
+                raise HybridAFDError(
+                    "ERR_INVALID_ARGS",
+                    f"--gpu-arch {explicit_gpu_arch!r} conflicts with --gpu-sku {gpu_sku!r} (receipt arch {sku_arch!r}).",
+                    fix=f"Omit --gpu-arch or pass `--gpu-arch {sku_arch}`.",
+                )
+        gpu_arch = explicit_gpu_arch or sku_arch or "sm_120"
         mac_ram = float(mac_arg)
         model_arg = getattr(args, "model", None) or "auto"
 
@@ -1686,8 +1904,8 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         raise HybridAFDError("ERR_INVALID_ARGS", f"--mac-count must be 1 or 2 (got {mac_count}).")
     raw_link_topo = getattr(args, "link_topology", None)
     link_topology = str(raw_link_topo if raw_link_topo is not None else (preset.link_topology if preset else "single_10gbe"))
-    if link_topology not in ("single_10gbe", "dual_10gbe_striped"):
-        raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology must be single_10gbe or dual_10gbe_striped (got {link_topology!r}).")
+    if link_topology not in ALLOWED_LINK_TOPOLOGIES:
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology must be one of {', '.join(ALLOWED_LINK_TOPOLOGIES)} (got {link_topology!r}).")
     raw_engram = getattr(args, "engram_offload", None)
     engram_offload = str(raw_engram if raw_engram is not None else (preset.engram_offload if preset else "auto"))
     if engram_offload not in ("auto", "rtx_ram", "nvme", "l14_nvme"):
@@ -1926,7 +2144,7 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         requested_k=requested_k,
         requested_rank1_k=requested_rank1_k,
         preset=preset,
-        active_presets=active_presets,
+        active_presets=_active_presets(cat, include_lab=True) if model.get("lab_only") else active_presets,
         goal=goal,
         host_ram_gib=host_ram_gib,
         gpu_sku=gpu_sku,
@@ -1945,6 +2163,8 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
             or "requires 2 local Blackwell GPUs" in reason
         ):
             code = "ERR_INVALID_ARGS"
+        elif "supports CUDA target(s)" in reason:
+            code = "ERR_UNSUPPORTED_MODEL"
         elif "Mac wired" in reason:
             code = "ERR_MAC_MEMORY_CAP"
         else:

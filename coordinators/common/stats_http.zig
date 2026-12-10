@@ -157,6 +157,106 @@ pub fn parseQueryInt(query: []const u8, key: []const u8) c_int {
     return -1;
 }
 
+pub const AfdRoute = enum {
+    stats,
+    reset_stats,
+    config,
+    not_found,
+};
+
+pub fn routeAfdPath(path: []const u8) AfdRoute {
+    if (std.mem.eql(u8, path, "/afd_stats") or std.mem.eql(u8, path, "/health")) return .stats;
+    if (std.mem.eql(u8, path, "/afd_reset_stats")) return .reset_stats;
+    if (std.mem.eql(u8, path, "/afd_config")) return .config;
+    return .not_found;
+}
+
+pub const CAbiStatsMeta = struct {
+    model_type: []const u8,
+    link_topology: []const u8,
+    fp8_env_on: bool = false,
+    dspark_block: u32 = 0,
+    dspark_policy: []const u8 = "adaptive",
+    dspark_proposals: u64 = 0,
+    dspark_sum_k: u64 = 0,
+    dspark_last_k: u32 = 0,
+    dspark_rounds: u64 = 0,
+    dspark_sum_acc: u64 = 0,
+};
+
+/// Format C-ABI engine health counters + adaptive drafter telemetry into `body_buf`.
+/// Accepts any `*const AfdHealthInfo` struct matching `cuda/afd_engine_api.h`.
+pub fn formatCAbiStatsJson(body_buf: []u8, hi: anytype, meta: CAbiStatsMeta) []const u8 {
+    const wdiv: f64 = if (hi.window_calls > 0) @floatFromInt(hi.window_calls) else 1.0;
+    const avg_rtt: f64 = @as(f64, @floatFromInt(hi.us_wire_rtt)) / wdiv;
+    const avg_gpu: f64 = @as(f64, @floatFromInt(hi.us_mac_gpu)) / wdiv;
+    const fp8_on = meta.fp8_env_on or (hi.fp8_wire_calls > 0);
+    const p1 = std.fmt.bufPrint(
+        body_buf,
+        "{{" ++
+            "\"ok\":{d},\"stats_schema\":2,\"model_type\":\"{s}\",\"local_layers\":{d},\"max_slots\":{d},\"max_context\":{d}," ++
+            "\"transport\":{d},\"pingpong\":{d},\"intra_pingpong\":{d},\"active_snapshots\":{d}," ++
+            "\"gpu_alloc_bytes\":[{d},{d}],\"gpu_vram_used_bytes\":[{d},{d}]," ++
+            "\"gpu_vram_peak_bytes\":[{d},{d}],\"gpu_vram_total_bytes\":[{d},{d}]," ++
+            "\"host_rss_bytes\":{d},\"host_hwm_bytes\":{d},\"engram_bytes\":{d},\"snapshot_bytes\":{d}," ++
+            "\"mac_worker_pid\":{d},\"mac_start_layer\":{d},\"mac_simulate_256gb\":{d},",
+        .{
+            hi.ok,                      meta.model_type,           hi.local_layers,           hi.max_slots,
+            hi.max_context,             hi.transport,              hi.pingpong,               hi.intra_pingpong,
+            hi.active_snapshots,        hi.gpu_alloc_bytes[0],     hi.gpu_alloc_bytes[1],     hi.gpu_vram_used_bytes[0],
+            hi.gpu_vram_used_bytes[1],  hi.gpu_vram_peak_bytes[0], hi.gpu_vram_peak_bytes[1], hi.gpu_vram_total_bytes[0],
+            hi.gpu_vram_total_bytes[1], hi.host_rss_bytes,         hi.host_hwm_bytes,         hi.engram_bytes,
+            hi.snapshot_bytes,          hi.mac_worker_pid,         hi.mac_start_layer,        hi.mac_simulate_256gb,
+        },
+    ) catch return "{\"ok\":0}\n";
+    const dp_avg_k: f64 = if (meta.dspark_proposals > 0)
+        @as(f64, @floatFromInt(meta.dspark_sum_k)) / @as(f64, @floatFromInt(meta.dspark_proposals))
+    else
+        @floatFromInt(meta.dspark_last_k);
+    const dp_avg_acc: f64 = if (meta.dspark_rounds > 0)
+        @as(f64, @floatFromInt(meta.dspark_sum_acc)) / @as(f64, @floatFromInt(meta.dspark_rounds))
+    else
+        0.0;
+    const p2 = std.fmt.bufPrint(
+        body_buf[p1.len..],
+        "\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_metal_limit_bytes\":{d}," ++
+            "\"mac_phys_cur_bytes\":{d},\"mac_phys_peak_bytes\":{d}," ++
+            "\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d}," ++
+            "\"window_calls\":{d},\"window_rows\":{d},\"pingpong_calls\":{d}," ++
+            "\"prefill_calls\":{d},\"dspark_calls\":{d}," ++
+            "\"us_engram\":{d},\"us_l0_to_k\":{d},\"us_upper_total\":{d},\"us_rtx_upper_only\":{d}," ++
+            "\"us_mac_gpu\":{d},\"us_mac_wall\":{d},\"us_wire_rtt\":{d},\"us_lm_head\":{d},\"us_dspark\":{d}," ++
+            "\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1}," ++
+            "\"us_prefill_lower\":{d},\"us_prefill_upper_rtx\":{d},\"us_prefill_mac_rpc\":{d}," ++
+            "\"wire_bytes_tx\":{d},\"wire_bytes_rx\":{d}," ++
+            "\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},\"us_overlap_saved\":{d},\"overlap_hidden_ratio\":{d:.4},",
+        .{
+            hi.mac_metal_active_bytes,  hi.mac_metal_peak_bytes, hi.mac_metal_limit_bytes,
+            hi.mac_phys_cur_bytes,      hi.mac_phys_peak_bytes,  hi.mac_reserve_overflows,
+            hi.mac_max_mid_pass_growth, hi.window_calls,         hi.window_rows,
+            hi.pingpong_calls,          hi.prefill_calls,        hi.dspark_calls,
+            hi.us_engram,               hi.us_l0_to_k,           hi.us_upper_total,
+            hi.us_rtx_upper_only,       hi.us_mac_gpu,           hi.us_mac_wall,
+            hi.us_wire_rtt,             hi.us_lm_head,           hi.us_dspark,
+            avg_rtt,                    avg_gpu,                 hi.us_prefill_lower,
+            hi.us_prefill_upper_rtx,    hi.us_prefill_mac_rpc,   hi.wire_bytes_tx,
+            hi.wire_bytes_rx,           fp8_on,                  hi.fp8_wire_calls,
+            hi.us_overlap_saved,        hi.overlap_hidden_ratio,
+        },
+    ) catch return "{\"ok\":0}\n";
+    const p3 = std.fmt.bufPrint(
+        body_buf[p1.len + p2.len ..],
+        "\"link_topology\":\"{s}\",\"dspark_block\":{d},\"dspark_policy\":\"{s}\"," ++
+            "\"dspark_avg_target_k\":{d:.2},\"dspark_last_target_k\":{d},\"dspark_avg_accepted\":{d:.2}" ++
+            "}}\n",
+        .{
+            meta.link_topology, meta.dspark_block,  meta.dspark_policy,
+            dp_avg_k,           meta.dspark_last_k, dp_avg_acc,
+        },
+    ) catch return "{\"ok\":0}\n";
+    return body_buf[0 .. p1.len + p2.len + p3.len];
+}
+
 /// Write a complete HTTP/1.1 JSON response to `fd`, retrying short writes and EINTR.
 /// `extra_headers` is either empty or ends with `\r\n` (e.g. `"Allow: POST\r\n"`).
 pub fn writeJsonResponse(fd: c_int, status_line: []const u8, extra_headers: []const u8, body: []const u8) void {
@@ -278,6 +378,7 @@ pub const GlobalStatsDefaults = struct {
 pub const GlobalStats = struct {
     active: std.atomic.Value(bool) = .init(false),
     local_mask: std.atomic.Value(u64) = .init(0),
+    local_mask_hi: std.atomic.Value(u64) = .init(0),
     local_layers: std.atomic.Value(u32) = .init(0),
     remote_layers: std.atomic.Value(u32) = .init(0),
     start_layer: std.atomic.Value(u32) = .init(0),
@@ -359,6 +460,11 @@ pub const GlobalStats = struct {
         @memcpy(self.host_buf[0..copy_len], host[0..copy_len]);
         self.host_len.store(copy_len, .release);
         self.port.store(port, .monotonic);
+    }
+
+    pub fn setLocalLayerMask(self: *GlobalStats, mask: u128) void {
+        self.local_mask.store(@truncate(mask), .release);
+        self.local_mask_hi.store(@truncate(mask >> 64), .release);
     }
 
     pub fn sampleGpuVramPeak(self: *GlobalStats) u64 {
@@ -668,10 +774,16 @@ pub fn formatStatsJson(
     const host = s.host_buf[0..hlen];
     const div: f64 = if (dec_calls > 0) @floatFromInt(dec_calls) else 1.0;
 
-    var split_buf: [64]u8 = undefined;
-    const split_prefix: []const u8 = if (spec.include_local_mask)
-        (std.fmt.bufPrint(&split_buf, "\"local_mask\":\"0x{x}\",", .{s.local_mask.load(.monotonic)}) catch "")
-    else if (spec.include_start_layer)
+    var split_buf: [128]u8 = undefined;
+    const split_prefix: []const u8 = if (spec.include_local_mask) blk: {
+        const lo = s.local_mask.load(.acquire);
+        const hi = s.local_mask_hi.load(.acquire);
+        break :blk std.fmt.bufPrint(
+            &split_buf,
+            "\"local_mask\":\"0x{x}\",\"local_layer_mask_lo\":\"0x{x}\",\"local_layer_mask_hi\":\"0x{x}\",",
+            .{ lo, lo, hi },
+        ) catch "";
+    } else if (spec.include_start_layer)
         (std.fmt.bufPrint(&split_buf, "\"start_layer\":{d},", .{s.start_layer.load(.monotonic)}) catch "")
     else
         "";
@@ -909,4 +1021,80 @@ test "GlobalStats.initWithDefaults preserves never-initialized /afd_stats fields
     try std.testing.expectEqual(@as(i64, 29951), parsed.value.object.get("remote_port").?.integer);
     try std.testing.expectEqual(true, parsed.value.object.get("prefill_compress_enabled").?.bool);
     try std.testing.expect(parsed.value.object.get("worker_info") == null);
+}
+
+test "routeAfdPath and formatCAbiStatsJson handle all sidecar routes and valid JSON" {
+    try std.testing.expectEqual(AfdRoute.stats, routeAfdPath("/afd_stats"));
+    try std.testing.expectEqual(AfdRoute.stats, routeAfdPath("/health"));
+    try std.testing.expectEqual(AfdRoute.reset_stats, routeAfdPath("/afd_reset_stats"));
+    try std.testing.expectEqual(AfdRoute.config, routeAfdPath("/afd_config"));
+    try std.testing.expectEqual(AfdRoute.not_found, routeAfdPath("/unknown"));
+
+    const MockHealth = struct {
+        ok: u32 = 1,
+        local_layers: u32 = 9,
+        max_slots: u32 = 8,
+        max_context: u32 = 1048576,
+        transport: u32 = 0,
+        pingpong: u32 = 1,
+        intra_pingpong: u32 = 1,
+        active_snapshots: u32 = 2,
+        gpu_alloc_bytes: [2]u64 = .{ 1000, 2000 },
+        gpu_vram_used_bytes: [2]u64 = .{ 3000, 4000 },
+        gpu_vram_peak_bytes: [2]u64 = .{ 5000, 6000 },
+        gpu_vram_total_bytes: [2]u64 = .{ 7000, 8000 },
+        host_rss_bytes: u64 = 9000,
+        host_hwm_bytes: u64 = 10000,
+        engram_bytes: u64 = 0,
+        snapshot_bytes: u64 = 11000,
+        mac_worker_pid: u32 = 42,
+        mac_start_layer: u32 = 9,
+        mac_simulate_256gb: u32 = 0,
+        mac_metal_active_bytes: u64 = 12000,
+        mac_metal_peak_bytes: u64 = 13000,
+        mac_metal_limit_bytes: u64 = 14000,
+        mac_phys_cur_bytes: u64 = 15000,
+        mac_phys_peak_bytes: u64 = 16000,
+        mac_reserve_overflows: u64 = 0,
+        mac_max_mid_pass_growth: u64 = 0,
+        window_calls: u64 = 10,
+        window_rows: u64 = 40,
+        pingpong_calls: u64 = 5,
+        prefill_calls: u64 = 2,
+        dspark_calls: u64 = 8,
+        us_engram: u64 = 0,
+        us_l0_to_k: u64 = 100,
+        us_upper_total: u64 = 200,
+        us_rtx_upper_only: u64 = 50,
+        us_mac_gpu: u64 = 300,
+        us_mac_wall: u64 = 350,
+        us_wire_rtt: u64 = 400,
+        us_lm_head: u64 = 60,
+        us_dspark: u64 = 70,
+        us_prefill_lower: u64 = 80,
+        us_prefill_upper_rtx: u64 = 90,
+        us_prefill_mac_rpc: u64 = 110,
+        wire_bytes_tx: u64 = 1234,
+        wire_bytes_rx: u64 = 5678,
+        fp8_wire_calls: u64 = 0,
+        us_overlap_saved: u64 = 120,
+        overlap_hidden_ratio: f64 = 0.5,
+    };
+    const hi: MockHealth = .{};
+    var buf: [4096]u8 = undefined;
+    const out = formatCAbiStatsJson(&buf, &hi, .{
+        .model_type = "synthetic",
+        .link_topology = "single_10gbe",
+        .dspark_block = 8,
+        .dspark_proposals = 4,
+        .dspark_sum_k = 24,
+        .dspark_last_k = 6,
+        .dspark_rounds = 4,
+        .dspark_sum_acc = 16,
+    });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("stats_schema").?.integer);
+    try std.testing.expectEqualStrings("synthetic", parsed.value.object.get("model_type").?.string);
+    try std.testing.expectEqual(@as(i64, 8), parsed.value.object.get("dspark_block").?.integer);
 }

@@ -242,6 +242,7 @@ public:
     uint32_t mtu = 1500;
     bool prefill_compress = true;
     bool fp8_wire_prefill = false; // Strictly opt-in (BF16 raw wire default; FP8 wire is lossy)
+    bool wts_prescaled = true;     // Default true (DS41/MiniMax/Nemotron/Inkling2 pre-scale router weights); Ergo sets false so Mac applies sqrt(8).
     bool dual_striped = false;     // Dual 10GbE striped direct RTX <-> Rank 0 & Rank 1 EP=2
     std::string peer1_host;
     uint16_t peer1_port = AFD_DEFAULT_PORT;
@@ -1029,8 +1030,9 @@ public:
         const size_t wts_b = (size_t)n_rows * topk * sizeof(float);
         const size_t x_b   = afd_wire_bf16_bytes(n_rows, hidden_dim);
 
-        // Coordinator router pre-multiplies weights by routed_scaling_factor before RPC dispatch.
-        uint16_t flags = AFD_FLAG_WTS_PRESCALED;
+        // Coordinator router pre-multiplies weights by routed_scaling_factor before RPC dispatch
+        // unless disabled via wts_prescaled=false (e.g. Ergo delegates sqrt(8) to Mac worker).
+        uint16_t flags = wts_prescaled ? AFD_FLAG_WTS_PRESCALED : 0u;
         if (is_prefill) flags |= AFD_FLAG_PREFILL;
         if (dual_striped) flags |= AFD_FLAG_DUAL_STRIPED;
 

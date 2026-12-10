@@ -63,7 +63,9 @@ pub fn defaultBucket(quant_slug: []const u8, is_down: bool) TuningBucket {
         else
             .{ .batch = 1, .sg_per_tg = 2, .rps = 2, .k_unroll = 1, .stage_x = 0 };
     }
-    if (std.mem.eql(u8, quant_slug, "fp8") or std.mem.eql(u8, quant_slug, "fp8b128")) {
+    if (std.mem.eql(u8, quant_slug, "fp8") or std.mem.eql(u8, quant_slug, "fp8b128") or
+        std.mem.eql(u8, quant_slug, "mxfp8") or std.mem.eql(u8, quant_slug, "mxfp8_g32"))
+    {
         return if (is_down)
             .{ .batch = 1, .sg_per_tg = 4, .rps = 4, .k_unroll = 1, .stage_x = 0 }
         else
@@ -459,6 +461,8 @@ pub const TuningConfig = struct {
             std.mem.eql(u8, quant_slug, "affine8") or
             std.mem.eql(u8, quant_slug, "fp8") or
             std.mem.eql(u8, quant_slug, "fp8b128") or
+            std.mem.eql(u8, quant_slug, "mxfp8") or
+            std.mem.eql(u8, quant_slug, "mxfp8_g32") or
             std.mem.eql(u8, quant_slug, "bf16");
         if (is_family1 and bkt.stage_x != 0 and (is_down or bkt.sg_per_tg == 1)) return false;
         return true;
@@ -787,6 +791,7 @@ pub const TuningConfig = struct {
         if (std.mem.eql(u8, quant_slug, "fp8b128") or std.mem.eql(u8, quant_slug, "fp8_b128")) return "fp8";
         if (std.mem.eql(u8, quant_slug, "mxfp4_g32")) return "mxfp4";
         if (std.mem.eql(u8, quant_slug, "nvfp4_g16")) return "nvfp4";
+        if (std.mem.eql(u8, quant_slug, "mxfp8_g32")) return "mxfp8";
         return quant_slug;
     }
 

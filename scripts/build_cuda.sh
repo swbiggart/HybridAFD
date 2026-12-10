@@ -145,6 +145,60 @@ build_lib() {
   echo "[build_cuda] Built: ${BIN_DIR}/p2p_probe"
 }
 
+build_ergo_lib() {
+  local src_cu="${REPO_ROOT}/cuda/ergo_afd_engine.cu"
+  if [[ ! -f "${src_cu}" ]]; then
+    echo "ERROR: ${src_cu} not found; cannot build libergo_hybrid_afd.so." >&2
+    exit 1
+  fi
+  echo "[build_cuda] Building libergo_hybrid_afd.so (${HOST_ARCH}, ${CUDA_SM_ARCH}, cpu=${CPU_MODEL:-native})..."
+  local nccl_flags=()
+  local nccl_libs=()
+  local has_nccl=0
+  for h in /usr/include/nccl.h /usr/local/cuda/include/nccl.h /usr/local/cuda/targets/sbsa-linux/include/nccl.h /usr/local/cuda/targets/x86_64-linux/include/nccl.h; do
+    if [[ -f "${h}" ]]; then
+      has_nccl=1
+      break
+    fi
+  done
+  if [[ "${has_nccl}" == "1" ]]; then
+    nccl_libs=(-lnccl)
+  else
+    echo "[build_cuda] libnccl-dev header not found; compiling libergo_hybrid_afd.so with -DHYBRIDAFD_NO_NCCL"
+    nccl_flags=(-DHYBRIDAFD_NO_NCCL)
+  fi
+  local cuda_lib_flags=()
+  for d in /usr/local/cuda/lib64 /usr/local/cuda/targets/sbsa-linux/lib /usr/local/cuda/targets/x86_64-linux/lib; do
+    if [[ -d "${d}" ]]; then
+      cuda_lib_flags+=(-L"${d}")
+    fi
+  done
+  (
+    cd "${REPO_ROOT}"
+    nvcc -O3 -std=c++17 -gencode="arch=${CUDA_COMPUTE_ARCH},code=${CUDA_SM_ARCH}" \
+      -Xcompiler "-fPIC,-ffile-prefix-map=${REPO_ROOT}=.${NVCC_CPU_OPT}" -shared \
+      "${nccl_flags[@]}" \
+      -Iproto -Icuda \
+      cuda/ergo_afd_engine.cu \
+      -o "${LIB_DIR}/libergo_hybrid_afd.so" \
+      "${cuda_lib_flags[@]}" -lcudart -lcublas "${nccl_libs[@]}" -lpthread
+  )
+  strip --strip-unneeded "${LIB_DIR}/libergo_hybrid_afd.so"
+  echo "[build_cuda] Built: ${LIB_DIR}/libergo_hybrid_afd.so"
+}
+
+build_ergo() {
+  echo "[build_cuda] Building hybridafd-ergo-server (${HOST_ARCH}, ReleaseFast, cpu=${CPU_MODEL:-native})..."
+  (
+    cd "${REPO_ROOT}"
+    zig build --cache-dir "${REPO_ROOT}/.build/zig-cache" -Dmode=ergo_server \
+      ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=fast -Dafd-lib-dir="${LIB_DIR}" ergo-server
+  )
+  cp "${REPO_ROOT}/zig-out/bin/hybridafd-ergo-server" "${BIN_DIR}/hybridafd-ergo-server"
+  strip -s "${BIN_DIR}/hybridafd-ergo-server"
+  echo "[build_cuda] Built: ${BIN_DIR}/hybridafd-ergo-server"
+}
+
 bootstrap_tree() {
   bash "${REPO_ROOT}/scripts/bootstrap.sh" --out "${BUILD_TREE}"
 }
@@ -186,14 +240,22 @@ case "${TARGET}" in
   lib)
     build_lib
     ;;
+  ergo-lib)
+    build_ergo_lib
+    ;;
   dsv41)
     build_lib
     bootstrap_tree
     build_dsv41
     ;;
+  ergo)
+    build_ergo_lib
+    bootstrap_tree
+    build_ergo
+    ;;
   native)
     if ! has_extra_coordinators; then
-      echo "ERROR: multi-family native coordinator target is not included in this release (expected --target all|dsv41|lib)." >&2
+      echo "ERROR: multi-family native coordinator target is not included in this release (expected --target all|dsv41|ergo|lib|ergo-lib)." >&2
       exit 2
     fi
     bootstrap_tree
@@ -203,12 +265,16 @@ case "${TARGET}" in
     build_lib
     bootstrap_tree
     build_dsv41
+    if [[ -f "${REPO_ROOT}/cuda/ergo_afd_engine.cu" ]]; then
+      build_ergo_lib
+      build_ergo
+    fi
     if has_extra_coordinators; then
       build_native
     fi
     ;;
   *)
-    echo "ERROR: unknown --target '${TARGET}' (expected all|dsv41|native|lib)" >&2
+    echo "ERROR: unknown --target '${TARGET}' (expected all|dsv41|ergo|native|lib|ergo-lib)" >&2
     exit 2
     ;;
 esac

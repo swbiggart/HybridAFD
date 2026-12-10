@@ -21,6 +21,7 @@ pub const Codec = enum(u32) {
     affine8 = 3,
     fp8b128 = 4, // Block-128 FP8 (2D 128x128 scale blocks)
     bf16 = 5, // Native unquantized BF16
+    mxfp8 = 6, // MXFP8 (FP8 E4M3FN + UE8M0 block-32 scale)
 
     pub fn slug(self: Codec) []const u8 {
         return switch (self) {
@@ -30,6 +31,7 @@ pub const Codec = enum(u32) {
             .affine8 => "affine8",
             .fp8b128 => "fp8b128",
             .bf16 => "bf16",
+            .mxfp8 => "mxfp8",
         };
     }
 };
@@ -147,6 +149,16 @@ pub fn traitsFor(codec: Codec) CodecTraits {
             .stage_x_bytes = 512,
             .down_max_topk = null,
         },
+        .mxfp8 => .{
+            .bytes_per_weight_x2 = 2,
+            .lane_width = 16,
+            .group_size = 32,
+            .k_step = 512,
+            .scale_addressing = .row_group,
+            .scale_dtype = .ue8m0,
+            .stage_x_bytes = 1024,
+            .down_max_topk = null,
+        },
     };
 }
 
@@ -154,7 +166,7 @@ pub fn traitsFor(codec: Codec) CodecTraits {
 pub fn supportsCombo(codec: Codec, variant: KernelVariant, op: OpKind, act_mode: ActMode) bool {
     if (op == .down_combine) {
         return switch (codec) {
-            .mxfp4, .nvfp4, .fp8b128, .bf16 => variant == .fused or variant == .ptrs_dec,
+            .mxfp4, .nvfp4, .fp8b128, .bf16, .mxfp8 => variant == .fused or variant == .ptrs_dec,
             .affine4, .affine8 => variant == .fused,
         };
     }
@@ -168,6 +180,11 @@ pub fn supportsCombo(codec: Codec, variant: KernelVariant, op: OpKind, act_mode:
             .fused => act_mode == .swiglu,
             .ptrs_dec => true,
             .narrow => act_mode == .relu2,
+        },
+        .mxfp8 => switch (variant) {
+            .fused => act_mode == .swiglu,
+            .ptrs_dec => true,
+            .narrow => false,
         },
         .affine4, .affine8 => switch (variant) {
             .fused => act_mode == .swiglu,
@@ -297,7 +314,7 @@ pub fn functionConstantsFor(
             }
         },
         .affine4, .affine8 => {},
-        .fp8b128, .bf16 => {
+        .fp8b128, .bf16, .mxfp8 => {
             if (variant == .ptrs_dec) {
                 out.fc5_act_mode = @backingInt(act_mode);
             }
@@ -415,8 +432,8 @@ pub const GroupedArgs = extern struct {
     scale_d: f32,
     act_limit: f32,
     act_alpha: f32 = 1.702,
-    pad0: u32 = 0,
-    pad1: u32 = 0,
+    gate_softcap: f32 = 0.0,
+    up_softcap: f32 = 0.0,
     pad2: u32 = 0,
 };
 
@@ -513,7 +530,7 @@ pub fn groupedTileBudget(num_experts: usize, pairs: usize, bm: usize) usize {
 pub fn checkExpertPtrAlignment(codec: Codec, weight_off: usize, scale_off: usize) bool {
     if ((weight_off & 7) != 0) return false;
     const scale_mask: usize = switch (codec) {
-        .mxfp4, .bf16 => 0,
+        .mxfp4, .bf16, .mxfp8 => 0,
         .nvfp4, .affine4, .affine8 => 1,
         .fp8b128 => 3,
     };
@@ -708,6 +725,23 @@ test "RecipeLayout.validate accepts production K-tail shapes and rejects hazards
     try bf16_ok.validate();
     try std.testing.expectEqual(ScaleDtype.none, traitsFor(.bf16).scale_dtype);
     try std.testing.expectEqual(@as(u32, 256), traitsFor(.bf16).k_step);
+
+    const mxfp8_ok: RecipeLayout = .{
+        .codec = .mxfp8,
+        .variant = .ptrs_dec,
+        .op = .gate_up_glu,
+        .act_mode = .softcapped_swiglu,
+        .hidden = 4608,
+        .inter = 2304,
+        .topk = 8,
+        .sg_per_tg = 4,
+        .rps = 2,
+    };
+    try mxfp8_ok.validate();
+    try std.testing.expectEqual(ScaleAddressing.row_group, traitsFor(.mxfp8).scale_addressing);
+    try std.testing.expectEqual(ScaleDtype.ue8m0, traitsFor(.mxfp8).scale_dtype);
+    try std.testing.expectEqual(@as(u32, 512), traitsFor(.mxfp8).k_step);
+    try std.testing.expect(checkExpertPtrAlignment(.mxfp8, 8, 1));
 }
 
 test "functionConstantsFor separates MXFP4 FC6 act_limit from NVFP4 FC6 gate_softcap" {
