@@ -37,22 +37,36 @@ _EXTRA_TABLE_RX = re.compile(r"(?:embedding_table|per_layer_embed|ple_|lookup_ta
 MAX_INTROSPECT_LAYERS = 4096
 
 
-def read_safetensors_header(path: str | Path) -> dict[str, Any]:
-    """Read ONLY the JSON metadata header from a `.safetensors` file (zero weight reads)."""
+def read_safetensors_header_with_offset(
+    path: str | Path,
+    max_header_bytes: int = 256 * 1024 * 1024,
+) -> tuple[dict[str, Any], int, int]:
+    """Read ONLY the JSON metadata header from a `.safetensors` file plus `(data_base, file_size)`."""
     p = Path(path)
+    file_size = p.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"{p.name}: truncated safetensors file (<8 bytes)")
     with p.open("rb") as fh:
         raw_len = fh.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"{p.name}: truncated safetensors header length")
         (hdr_len,) = struct.unpack("<Q", raw_len)
-        if hdr_len == 0 or hdr_len > 256 * 1024 * 1024:
+        if hdr_len == 0 or hdr_len > max_header_bytes:
             raise ValueError(f"{p.name}: unreasonable safetensors header length {hdr_len}")
+        if 8 + hdr_len > file_size:
+            raise ValueError(f"{p.name}: safetensors header length {hdr_len} exceeds file size {file_size}")
         hdr_bytes = fh.read(hdr_len)
         if len(hdr_bytes) != hdr_len:
             raise ValueError(f"{p.name}: truncated safetensors JSON header")
     meta = json.loads(hdr_bytes.decode("utf-8"))
     if not isinstance(meta, dict):
         raise ValueError(f"{p.name}: safetensors header must be a JSON object")
+    return meta, 8 + hdr_len, file_size
+
+
+def read_safetensors_header(path: str | Path) -> dict[str, Any]:
+    """Read ONLY the JSON metadata header from a `.safetensors` file (zero weight reads)."""
+    meta, _, _ = read_safetensors_header_with_offset(path)
     return meta
 
 

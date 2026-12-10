@@ -62,21 +62,45 @@ class TestSchemasAndReceipts(unittest.TestCase):
         "nvidia_dgx_spark_gb10",
         "nvidia_rtx_pro_6000_maxq",
     ]
+    EXPECTED_CLOUD_SKUS = [
+        "nvidia_a100_sxm4",
+        "nvidia_h100_pcie",
+        "nvidia_h200_sxm",
+        "nvidia_l40s",
+        "nvidia_rtx_3090",
+        "nvidia_rtx_4080_super",
+        "nvidia_rtx_4090",
+        "nvidia_rtx_5080",
+        "nvidia_rtx_5090",
+        "nvidia_rtx_6000_ada",
+        "nvidia_rtx_a6000",
+        "nvidia_rtx_pro_6000",
+    ]
+    EXPECTED_ALL_SKUS = sorted(EXPECTED_LAB_SKUS + EXPECTED_CLOUD_SKUS)
 
     def test_all_six_schemas_registered(self) -> None:
         self.assertEqual(len(ALL_SCHEMAS), 6)
         for val in ALL_SCHEMAS.values():
             self.assertRegex(val, r"^fabrictune\.[a-z0-9_]+\.v1$")
 
-    def test_all_five_lab_silicon_receipts_valid_and_within_contract(self) -> None:
+    def test_all_bundled_silicon_receipts_valid_and_within_contract(self) -> None:
         ids = list_hardware_receipt_ids()
-        self.assertEqual(ids, self.EXPECTED_LAB_SKUS)
+        # Pre-v0.3.0 public exports ship only the 5 lab-native receipts; lab & v0.3.0+ ship all 17.
+        expected_skus = self.EXPECTED_LAB_SKUS if len(ids) == len(self.EXPECTED_LAB_SKUS) else self.EXPECTED_ALL_SKUS
+        self.assertEqual(ids, expected_skus)
         receipts = load_all_hardware_receipts()
-        self.assertEqual(sorted(receipts.keys()), self.EXPECTED_LAB_SKUS)
+        self.assertEqual(sorted(receipts.keys()), expected_skus)
+        lab_set = set(self.EXPECTED_LAB_SKUS)
         for sku_id, rec in receipts.items():
             self.assertEqual(validate_hardware_receipt(rec), [], f"{sku_id} failed validation")
             self.assertEqual(rec["schema"], HARDWARE_RECEIPT_SCHEMA)
-            self.assertEqual(rec["provenance"]["source"], "lab_native")
+            if sku_id in lab_set:
+                self.assertEqual(rec["provenance"]["source"], "lab_native")
+            else:
+                self.assertTrue(
+                    str(rec["provenance"]["source"]).startswith("cloud_burst:vastai:"),
+                    f"{sku_id} unexpected provenance source: {rec['provenance']['source']!r}",
+                )
             self.assertGreaterEqual(rec["ceilings"]["dram_probe_window_ms"], 5.0)
             self.assertTrue(rec["verification"]["parity_0ulp_ok"])
             ggo = rec["ceilings"].get("grouped_gemm_occupancy") or {}
@@ -93,6 +117,16 @@ class TestSchemasAndReceipts(unittest.TestCase):
             elif rec["arch"] in ("sm_120", "sm_121"):
                 self.assertGreater(rec["ceilings"]["fp4_tflops"], rec["ceilings"]["fp8_tflops"])
                 self.assertGreater(rec["ceilings"]["fp8_tflops"], rec["ceilings"]["fp16_tflops"])
+            elif rec["arch"] in ("sm_89", "sm_90", "sm_90a"):
+                self.assertIsNone(rec["ceilings"]["fp4_tflops"])
+                self.assertGreater(rec["ceilings"]["fp8_tflops"], rec["ceilings"]["fp16_tflops"])
+                if rec["arch"] in ("sm_90", "sm_90a"):
+                    tbp = rec["ceilings"]["tflops_by_path"]
+                    self.assertIsNone(tbp["ptx_tc"]["fp8"])
+                    self.assertAlmostEqual(rec["ceilings"]["fp8_tflops"], tbp["cublaslt_dense"]["fp8"], places=3)
+            elif rec["arch"] in ("sm_80", "sm_86"):
+                self.assertIsNone(rec["ceilings"]["fp8_tflops"])
+                self.assertIsNone(rec["ceilings"]["fp4_tflops"])
 
     def test_hardware_receipt_fail_closed_validation(self) -> None:
         rec = load_hardware_receipt("apple_m5_ultra_80c")
@@ -180,6 +214,28 @@ class TestSchemasAndReceipts(unittest.TestCase):
             canonical_sku_id("nvidia", "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", 188),
             "nvidia_rtx_pro_6000_maxq",
         )
+        self.assertEqual(
+            canonical_sku_id("nvidia", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 188),
+            "nvidia_rtx_pro_6000",
+        )
+        self.assertEqual(
+            canonical_sku_id("nvidia", "NVIDIA RTX PRO 6000 Blackwell Server Edition", 188),
+            "nvidia_rtx_pro_6000_server",
+        )
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GH200 480GB", 132), "nvidia_gh200")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA A100-SXM4-80GB", 108), "nvidia_a100_80gb_sxm4")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GeForce RTX 5090", 170), "nvidia_rtx_5090")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GeForce RTX 5080", 84), "nvidia_rtx_5080")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GeForce RTX 4090", 128), "nvidia_rtx_4090")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GeForce RTX 4080 SUPER", 80), "nvidia_rtx_4080_super")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GeForce RTX 3090", 82), "nvidia_rtx_3090")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA RTX 6000 Ada Generation", 142), "nvidia_rtx_6000_ada")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA RTX A6000", 84), "nvidia_rtx_a6000")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA L40S", 142), "nvidia_l40s")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA A100-SXM4-40GB", 108), "nvidia_a100_sxm4")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA H100 PCIe", 114), "nvidia_h100_pcie")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA H100 80GB HBM3", 132), "nvidia_h100_sxm")
+        self.assertEqual(canonical_sku_id("nvidia", "NVIDIA H200", 132), "nvidia_h200_sxm")
         self.assertEqual(canonical_sku_id("nvidia", "NVIDIA GB10", 48), "nvidia_dgx_spark_gb10")
 
         # Large >128 KiB ioreg output

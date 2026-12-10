@@ -21,6 +21,7 @@ where = ["src"]
 fabrictune = [
     "data/hw/*.json",
     "data/links.json",
+    "data/host_calibration.json",
     "probers/*.mm",
     "probers/*.cu",
     "probers/*.c",

@@ -356,7 +356,7 @@ __global__ void st_tc_int8_kernel(int32_t* out, uint32_t k_iters) {
 }
 
 __global__ void st_tc_fp8_kernel(float* out, uint32_t k_iters) {
-#if __CUDA_ARCH__ >= 890
+#if (__CUDA_ARCH__ == 890) || (__CUDA_ARCH__ >= 1200)
   uint32_t a0 = 0x38383838u, a1 = 0x38383838u, a2 = 0x38383838u, a3 = 0x38383838u;
   uint32_t b0 = 0x38383838u, b1 = 0x38383838u;
   float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -802,10 +802,11 @@ int main(int argc, char** argv) {
     tc_outputs_ok = tc_outputs_ok && verify_device_i32_nonzero(d_iout, 16384);
   }
 
-  // FP8 (m16n8k32) on sm_89+
+  // FP8 (m16n8k32 PTX mma.sync) is native on sm_89 and sm_120+; Hopper sm_90 uses wgmma (measured via cuBLASLt).
   bool has_fp8 = (sm_num >= 89);
+  bool has_ptx_fp8 = (sm_num == 89 || sm_num >= 120);
   double fp8_tflops = 0.0;
-  if (has_fp8) {
+  if (has_ptx_fp8) {
     ST_CUDA_CHECK(cudaMemset(d_out, 0, 65536));
     fp8_tflops = bench_tc_tflops(
         [&]() { st_tc_fp8_kernel<<<tc_blocks, 256>>>(d_out, tc_iters); }, ops_k32, 3, 9);
@@ -1118,7 +1119,9 @@ int main(int argc, char** argv) {
   std::cout << "    \"fp16_tflops\": " << fp16_tflops << ",\n";
   if (has_bf16) std::cout << "    \"bf16_tflops\": " << bf16_tflops << ",\n";
   else std::cout << "    \"bf16_tflops\": null,\n";
-  if (has_fp8) std::cout << "    \"fp8_tflops\": " << fp8_tflops << ",\n";
+  const double top_fp8_tflops = has_ptx_fp8 ? fp8_tflops : cublaslt_fp8_tflops;
+  const bool has_top_fp8 = (top_fp8_tflops > 0.0);
+  if (has_top_fp8) std::cout << "    \"fp8_tflops\": " << top_fp8_tflops << ",\n";
   else std::cout << "    \"fp8_tflops\": null,\n";
   if (has_fp4) std::cout << "    \"fp4_tflops\": " << fp4_tflops << ",\n";
   else std::cout << "    \"fp4_tflops\": null,\n";
@@ -1130,7 +1133,7 @@ int main(int argc, char** argv) {
   std::cout << "        \"fp16\": " << fp16_tflops << ",\n";
   if (has_bf16) std::cout << "        \"bf16\": " << bf16_tflops << ",\n";
   else std::cout << "        \"bf16\": null,\n";
-  if (has_fp8) std::cout << "        \"fp8\": " << fp8_tflops << ",\n";
+  if (has_ptx_fp8) std::cout << "        \"fp8\": " << fp8_tflops << ",\n";
   else std::cout << "        \"fp8\": null,\n";
   if (has_fp4) std::cout << "        \"fp4\": " << fp4_tflops << ",\n";
   else std::cout << "        \"fp4\": null,\n";
