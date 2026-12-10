@@ -1643,6 +1643,160 @@ def validate_receipt_data(
                 f"simulated_cap_gib: rig.simulated={rig_sim!r} declared without cap_gib on rig or topology.nodes[]"
             )
 
+    # 4b. Cross-check embedded live /afd_stats against hard memory, placement & reserve-overflow guards
+    embedded_stats_candidates: list[tuple[str, dict[str, Any]]] = []
+    for spath, sobj in (
+        ("metrics.afd_stats", mt.get("afd_stats")),
+        ("metrics.afd_stats_c1", mt.get("afd_stats_c1")),
+        ("metrics.breakdown.afd_stats", (mt.get("breakdown") or {}).get("afd_stats") if isinstance(mt.get("breakdown"), dict) else None),
+        ("afd_stats", data.get("afd_stats")),
+    ):
+        if isinstance(sobj, dict) and sobj:
+            embedded_stats_candidates.append((spath, sobj))
+
+    declared_local_layers_set: set[int] = set()
+    for cand_k in (
+        cfg.get("local_layers"),
+        (topo.get("placement") or {}).get("local_layers") if isinstance(topo.get("placement"), dict) else None,
+        (topo.get("placement") or {}).get("local_moe_layers") if isinstance(topo.get("placement"), dict) else None,
+        cfg.get("local_moe_layers"),
+    ):
+        fk = _f(cand_k)
+        if fk is not None and fk >= 0.0:
+            declared_local_layers_set.add(int(fk))
+    # Also accept the exact layer count implied by local_layer_mask (e.g. Inkling-2 mask="0-16" -> 17)
+    raw_mask = cfg.get("local_layer_mask") or (
+        (topo.get("placement") or {}).get("local_layer_mask") if isinstance(topo.get("placement"), dict) else None
+    )
+    if isinstance(raw_mask, str) and raw_mask.strip():
+        mask_idxs: set[int] = set()
+        mask_ok = True
+        for part in raw_mask.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                ab = part.split("-", 1)
+                if ab[0].strip().isdigit() and ab[1].strip().isdigit():
+                    a_i, b_i = int(ab[0].strip()), int(ab[1].strip())
+                    if a_i <= b_i:
+                        mask_idxs.update(range(a_i, b_i + 1))
+                        continue
+                mask_ok = False
+            elif part.isdigit():
+                mask_idxs.add(int(part))
+            else:
+                mask_ok = False
+        if mask_ok and mask_idxs:
+            declared_local_layers_set.add(len(mask_idxs))
+    # For hybrid non-MoE+MoE backbones (e.g. Nemotron Mamba-2+GQA+40 LatentMoE), afd_stats.local_layers
+    # counts local MoE layers (moe_layers - remote_layers) while config.local_layers is the backbone K index.
+    pl_layers = (topo.get("placement") or {}).get("layers") if isinstance(topo.get("placement"), dict) else None
+    declared_remote_layers: int | None = None
+    if isinstance(pl_layers, list) and pl_layers:
+        def _is_remote_layer(entry: Any) -> bool:
+            if not isinstance(entry, dict):
+                return False
+            if "local_complete" in entry:
+                return not bool(entry.get("local_complete"))
+            exp = entry.get("experts")
+            attn = entry.get("attention_node")
+            if isinstance(exp, dict) and exp and attn is not None:
+                return any(str(k) != str(attn) for k in exp.keys())
+            return False
+
+        declared_remote_layers = sum(1 for x in pl_layers if _is_remote_layer(x))
+        tm = topo.get("model") if isinstance(topo.get("model"), dict) else {}
+        tm_feats = tm.get("features") if isinstance(tm.get("features"), dict) else {}
+        moe_layers_f = _f(tm.get("moe_layers")) or _f(tm_feats.get("moe_layers"))
+        if moe_layers_f is not None and int(moe_layers_f) >= declared_remote_layers:
+            declared_local_layers_set.add(int(moe_layers_f) - declared_remote_layers)
+
+    cuda_sim_per_rank_caps: list[tuple[str, float]] = []
+    for tn in nodes:
+        if not isinstance(tn, dict) or str(tn.get("kind") or "").lower() != "cuda":
+            continue
+        sim = tn.get("simulated")
+        if not isinstance(sim, dict):
+            continue
+        cap = _f(sim.get("per_gpu_cap_gib"))
+        if cap is None:
+            tot_cap = _f(sim.get("cap_gib"))
+            gpus_f = _f(tn.get("gpus"))
+            n_g = int(gpus_f) if (gpus_f is not None and gpus_f >= 1) else 1
+            if tot_cap is not None and tot_cap > 0.0:
+                cap = tot_cap / float(n_g)
+        if cap is not None and cap > 0.0:
+            cuda_sim_per_rank_caps.append((str(tn.get("id") or "cuda"), cap))
+    if not cuda_sim_per_rank_caps and isinstance(rig_sim, dict) and rig_sim.get("cap_gib") is not None:
+        sim_desc = f"{rig_sim.get('target') or ''} {rig_sim.get('host_device') or ''} {rig_sim.get('kind') or ''}".lower()
+        is_metal_sim = any(
+            tok in sim_desc for tok in ("mac", "studio", "apple", "metal", "m1", "m2", "m3", "m4", "m5", "ultra")
+        ) and not any(tok in sim_desc for tok in ("rtx", "gb10", "spark", "cuda", "blackwell", "5090", "6000"))
+        if not is_metal_sim:
+            coord_nodes = [n for n in nodes if isinstance(n, dict) and str(n.get("kind") or "").lower() == "cuda"]
+            gpus_f = _f(coord_nodes[0].get("gpus")) if coord_nodes else None
+            n_g = int(gpus_f) if (gpus_f is not None and gpus_f >= 1) else 1
+            cap = _f(rig_sim.get("per_gpu_cap_gib"))
+            if cap is None:
+                tot_cap = _f(rig_sim.get("cap_gib"))
+                if tot_cap is not None and tot_cap > 0.0:
+                    cap = tot_cap / float(n_g)
+            if cap is not None and cap > 0.0:
+                cuda_sim_per_rank_caps.append(("rig.simulated", cap))
+
+    for spath, sobj in embedded_stats_candidates:
+        mh = sobj.get("mac_health") if isinstance(sobj.get("mac_health"), dict) else {}
+        if "mac_reserve_overflows" in sobj or "reserve_overflows" in mh:
+            live_ovf_raw = sobj["mac_reserve_overflows"] if "mac_reserve_overflows" in sobj else mh.get("reserve_overflows")
+            live_ovf = _f(live_ovf_raw)
+            if live_ovf is None or live_ovf != 0.0:
+                hard_fails.append(
+                    f"embedded_afd_stats: {spath}.mac_reserve_overflows must be finite 0 (got {live_ovf_raw!r})"
+                )
+        if "mac_max_mid_pass_growth" in sobj or "max_mid_pass_growth" in mh:
+            live_gr_raw = sobj["mac_max_mid_pass_growth"] if "mac_max_mid_pass_growth" in sobj else mh.get("max_mid_pass_growth")
+            live_gr = _f(live_gr_raw)
+            if live_gr is None or live_gr != 0.0:
+                hard_fails.append(
+                    f"embedded_afd_stats: {spath}.mac_max_mid_pass_growth must be finite 0 (got {live_gr_raw!r})"
+                )
+        if declared_local_layers_set and "local_layers" in sobj:
+            live_k = _f(sobj.get("local_layers"))
+            if live_k is None or int(live_k) not in declared_local_layers_set:
+                hard_fails.append(
+                    f"embedded_afd_stats: {spath}.local_layers={sobj.get('local_layers')!r} not in declared local_layers={sorted(declared_local_layers_set)}"
+                )
+        if declared_remote_layers is not None and "remote_layers" in sobj:
+            live_r = _f(sobj.get("remote_layers"))
+            if live_r is None or int(live_r) != declared_remote_layers:
+                hard_fails.append(
+                    f"embedded_afd_stats: {spath}.remote_layers={sobj.get('remote_layers')!r} != declared remote_layers={declared_remote_layers}"
+                )
+        if "gpu_vram_peak_bytes" in sobj:
+            raw_vb = sobj.get("gpu_vram_peak_bytes")
+            if raw_vb is None or isinstance(raw_vb, (bool, str)):
+                hard_fails.append(
+                    f"embedded_afd_stats: {spath}.gpu_vram_peak_bytes must be numeric/list (got {raw_vb!r})"
+                )
+            else:
+                vb_list = raw_vb if isinstance(raw_vb, list) else [raw_vb]
+                peak_gibs = []
+                for vb in vb_list:
+                    if isinstance(vb, (bool, str)) or _f(vb) is None or float(_f(vb)) < 0.0:
+                        hard_fails.append(
+                            f"embedded_afd_stats: {spath}.gpu_vram_peak_bytes contains invalid entry {vb!r}"
+                        )
+                    elif float(_f(vb)) > 0.0:
+                        peak_gibs.append(float(_f(vb)) / float(1024 ** 3))
+                if cuda_sim_per_rank_caps and peak_gibs:
+                    max_live_gib = max(peak_gibs)
+                    for cap_lbl, per_cap in cuda_sim_per_rank_caps:
+                        if max_live_gib > per_cap + 1e-3:
+                            hard_fails.append(
+                                f"embedded_afd_stats: {spath}.gpu_vram_peak_bytes={max_live_gib:.2f} GiB > {cap_lbl} cap={per_cap:.2f} GiB"
+                            )
+
     # 5. Exact parity integrity (non-waivable; deny-by-default recursive scan across c1/parity/context/long_context/opt_in_drafter)
     par = mt.get("parity") if isinstance(mt.get("parity"), dict) else {}
     pstatus = str(par.get("status") or "").strip().lower()

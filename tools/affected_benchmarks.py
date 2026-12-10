@@ -29,6 +29,8 @@ QUANT_ALIASES: dict[str, str] = {
     "mxfp4_g32": "mxfp4",
     "nvfp4": "nvfp4",
     "nvfp4_g16": "nvfp4",
+    "mxfp8": "mxfp8",
+    "mxfp8_g32": "mxfp8",
     "fp8": "fp8",
     "fp8-b128": "fp8",
     "fp8b128": "fp8",
@@ -109,6 +111,7 @@ def normalize_quant(name: str) -> str:
         return QUANT_ALIASES[key]
     for prefix, canonical in (
         ("nvfp4", "nvfp4"),
+        ("mxfp8", "mxfp8"),
         ("mxfp4", "mxfp4"),
         ("affine8", "affine8"),
         ("mlx-q8", "affine8"),

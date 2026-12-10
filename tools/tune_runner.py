@@ -50,7 +50,7 @@ DRIVER_BIN = REPO_ROOT / ".build" / "bin" / "hybridafd-tune-metal"
 TUNING_DIR = REPO_ROOT / "tuning"
 
 SCHEMA_VERSION = TUNING_SCHEMA
-QUANT_FAMILIES: tuple[str, ...] = ("affine4", "affine8", "mxfp4", "nvfp4", "fp8", "bf16")
+QUANT_FAMILIES: tuple[str, ...] = ("affine4", "affine8", "mxfp4", "nvfp4", "mxfp8", "fp8", "bf16")
 DEFAULT_SHAPES = ("moe_d4096_i1024_g64", "moe_d3072_i1536_g64")
 DEFAULT_BATCHES = (1, 2, 4, 8, 16)
 DEFAULT_INTERLEAVED_ROUNDS = 15
@@ -71,16 +71,22 @@ QUANT_DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "mxfp4": {
         "tag": "mxfp4_g32",
-        "shapes": ("dsv41",),
+        "shapes": ("dsv41", "ergo"),
         "verify_shapes": ("dsv41", "mxfp4_ptrs_swiglu", "mxfp4_ptrs_clamped", "mxfp4_ptrs_oai", "mxfp4_ptrs_relu2"),
         "baseline": REPO_ROOT / "metal" / "kernels" / "baselines" / "mxfp4_baseline.metal",
         "tier1": REPO_ROOT / "metal" / "kernels" / "mxfp4_moe.metal",
     },
     "nvfp4": {
         "tag": "nvfp4_g16",
-        "shapes": ("minimax_m3", "nemotron3_super", "moe_d2304_i1152_softcap"),
+        "shapes": ("minimax_m3", "nemotron3_super", "moe_d2304_i1152_softcap", "inkling2_small"),
         "baseline": REPO_ROOT / "metal" / "kernels" / "baselines" / "nvfp4_baseline.metal",
         "tier1": REPO_ROOT / "metal" / "kernels" / "nvfp4_moe.metal",
+    },
+    "mxfp8": {
+        "tag": "mxfp8_g32",
+        "shapes": ("inkling2_mxfp8", "inkling2_small_mxfp8"),
+        "baseline": REPO_ROOT / "metal" / "kernels" / "baselines" / "mxfp8_baseline.metal",
+        "tier1": REPO_ROOT / "metal" / "kernels" / "mxfp8_moe.metal",
     },
     "fp8": {
         "tag": "fp8_b128",
@@ -118,6 +124,8 @@ def resolve_quant_spec(quant: str) -> dict[str, Any]:
         "mxfp4_g32": "mxfp4",
         "nvfp4": "nvfp4",
         "nvfp4_g16": "nvfp4",
+        "mxfp8": "mxfp8",
+        "mxfp8_g32": "mxfp8",
         "fp8": "fp8",
         "fp8b128": "fp8",
         "fp8_b128": "fp8",
