@@ -17,6 +17,7 @@ const common_version = @import("common/version.zig");
 const common_auth = @import("common/auth.zig");
 const common_zstd = @import("common/zstd_bounded.zig");
 const common_stats = @import("common/stats.zig");
+const common_hop = @import("common/hop_opt.zig");
 const common_keep_hot = @import("common/keep_hot.zig");
 const pso_spec = @import("common/pso_spec.zig");
 const hf_direct = @import("common/hf_direct_loader.zig");
@@ -80,10 +81,13 @@ const CODEC_MXFP4_MSL: []const u8 = @embedFile("kernels/codecs/mxfp4.metal");
 const CODEC_NVFP4_MSL: []const u8 = @embedFile("kernels/codecs/nvfp4.metal");
 const CODEC_FP8_MSL: []const u8 = @embedFile("kernels/codecs/fp8.metal");
 const CODEC_BF16_MSL: []const u8 = @embedFile("kernels/codecs/bf16.metal");
+const CODEC_MXFP8_MSL: []const u8 = @embedFile("kernels/codecs/mxfp8.metal");
 const MXFP4_TUNED_MSL: []const u8 = @embedFile("kernels/mxfp4_moe.metal");
 const NVFP4_TUNED_MSL: []const u8 = @embedFile("kernels/nvfp4_moe.metal");
+const NVFP4_EP_F32_MSL: []const u8 = @embedFile("kernels/nvfp4_ep_f32.metal");
 const FP8_TUNED_MSL: []const u8 = @embedFile("kernels/fp8_moe.metal");
 const BF16_TUNED_MSL: []const u8 = @embedFile("kernels/bf16_moe.metal");
+const MXFP8_TUNED_MSL: []const u8 = @embedFile("kernels/mxfp8_moe.metal");
 const NAX_FRAG_MSL: []const u8 = @embedFile("kernels/common/nax_frag.metal");
 const QWEN4_PREFILL_GEMM_MSL: []const u8 = @embedFile("kernels/qwen4_prefill_gemm.metal");
 
@@ -95,6 +99,7 @@ fn expandFp4Includes(a: Allocator, src: []const u8) ![]u8 {
         .{ .name = "codecs/nvfp4.metal", .content = CODEC_NVFP4_MSL },
         .{ .name = "codecs/fp8.metal", .content = CODEC_FP8_MSL },
         .{ .name = "codecs/bf16.metal", .content = CODEC_BF16_MSL },
+        .{ .name = "codecs/mxfp8.metal", .content = CODEC_MXFP8_MSL },
     };
     return pso_spec.expandMslIncludes(a, src, &entries);
 }
@@ -139,11 +144,11 @@ const Fp4Mode = enum(u32) {
 
     fn preferredShape(self: Fp4Mode, dims: RuntimeModelDims) []const u8 {
         return switch (self) {
-            .mxfp4 => "dsv41",
+            .mxfp4 => if (dims.no_gate and dims.expert_output_rms_norm) "ergo" else "dsv41",
             .nvfp4 => if (dims.no_gate and dims.hidden <= 2048)
                 "nemotron3_super"
             else if (dims.act_mode == 4)
-                "moe_d2304_i1152_softcap"
+                (if (dims.hidden >= 4096) "inkling2_small" else "moe_d2304_i1152_softcap")
             else
                 "minimax_m3",
             .fp8b128, .bf16 => "qwen4_35b",
@@ -291,6 +296,8 @@ const RoutedLayer = struct {
     table: mtl.Buffer,
     ptrs: ?mtl.Buffer = null,
     contig: ?ContiguousMxfp4 = null,
+    expert_norm: ?ex.Ref = null,
+    is_mxfp8: bool = false,
     back: [weights.max_backing]mtl.Buffer = undefined,
     nback: u8 = 0,
 
@@ -463,6 +470,433 @@ const RoutedLayer = struct {
         out.arena = arena;
         out.table = table;
         out.ptrs = ptrs_buf;
+        out.addBacking(arena);
+        out.addBacking(ptrs_buf);
+        return out;
+    }
+
+    fn readF32Slice(a: Allocator, io: std.Io, pack: *const Pack, map: ?*mapped.Map, info: host.pack.Info, count: usize) ![]f32 {
+        const need_bytes = count * @sizeOf(f32);
+        if (info.nbytes != need_bytes) return error.InvalidScaleTensor;
+        const out = try a.alloc(f32, count);
+        errdefer a.free(out);
+        const dst_bytes = std.mem.sliceAsBytes(out);
+        if (map) |m| {
+            if (try m.place(info, 1)) |pl| {
+                @memcpy(dst_bytes, pl.buf.contents()[pl.off .. pl.off + need_bytes]);
+                return out;
+            }
+        }
+        var path_buf: [1024]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pack.dir, pack.files.items[info.file] });
+        const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer f.close(io);
+        const got = try f.readPositionalAll(io, dst_bytes, info.start);
+        if (got != dst_bytes.len) return error.UnexpectedEof;
+        return out;
+    }
+
+    fn hasInkling2StackedExperts(pack: *const Pack, layer: u32) bool {
+        var name_buf: [128]u8 = undefined;
+        const k = std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp.experts.w13_weight", .{layer}) catch return false;
+        return pack.names.get(k) != null;
+    }
+
+    /// Inkling-2 stacked-expert loader supporting BOTH NVFP4 (L0..39/L0..19) AND MXFP8 (L40..47/L20..23)
+    /// as well as EP=1 and EP=2 per-rank expert sharding.
+    fn readPositionalChunked(f: std.Io.File, io_ctx: std.Io, dst: []u8, base_off: u64) !void {
+        // Darwin pread(2) returns EINVAL for single reads >= 2 GiB; stream in 256 MiB chunks.
+        const max_chunk: usize = 256 * 1024 * 1024;
+        var done: usize = 0;
+        while (done < dst.len) {
+            const step = @min(max_chunk, dst.len - done);
+            const got = try f.readPositionalAll(io_ctx, dst[done .. done + step], base_off + done);
+            if (got != step) return error.UnexpectedEof;
+            done += step;
+        }
+    }
+
+    fn loadInkling2Stacked(
+        a: Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        pack: *const Pack,
+        layer: u32,
+        map: ?*mapped.Map,
+        dims: RuntimeModelDims,
+        ep: EpPartition,
+    ) !RoutedLayer {
+        var nb: [128]u8 = undefined;
+        const w13_w = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w13_weight", .{layer})) orelse return error.MissingExpertTensor;
+        const w13_s = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w13_weight_scale", .{layer})) orelse return error.MissingExpertTensor;
+        const w2_w = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w2_weight", .{layer})) orelse return error.MissingExpertTensor;
+        const w2_s = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w2_weight_scale", .{layer})) orelse return error.MissingExpertTensor;
+
+        const E: usize = dims.experts;
+        const H: usize = dims.hidden;
+        const I: usize = dims.inter;
+        const e_local: usize = ep.count();
+        const e_offset: usize = ep.first;
+
+        const w13_amax_opt = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w13_weight_amax", .{layer}));
+        const is_mxfp8 = (w13_w.nbytes == E * 2 * I * H) or (w13_amax_opt == null);
+
+        const w13_row_bytes: usize = if (is_mxfp8) H else (H / 2);
+        const s13_row_bytes: usize = if (is_mxfp8) (H / 32) else (H / 16);
+        const half_w13_bytes: usize = I * w13_row_bytes;
+        const w13_e_bytes: usize = 2 * half_w13_bytes;
+        const half_s13_bytes: usize = I * s13_row_bytes;
+        const s13_e_bytes: usize = 2 * half_s13_bytes;
+        const w2_e_bytes: usize = if (is_mxfp8) (H * I) else (H * (I / 2));
+        const s2_e_bytes: usize = if (is_mxfp8) (H * (I / 32)) else (H * (I / 16));
+
+        if (w13_w.nbytes != E * w13_e_bytes or w13_s.nbytes != E * s13_e_bytes or
+            w2_w.nbytes != E * w2_e_bytes or w2_s.nbytes != E * s2_e_bytes)
+        {
+            std.log.err("afd_moe_worker: Inkling-2 layer {d} ({s}) byte-size mismatch (w13={d}/{d}, s13={d}/{d}, w2={d}/{d}, s2={d}/{d})", .{
+                layer,
+                if (is_mxfp8) "mxfp8" else "nvfp4",
+                w13_w.nbytes,
+                E * w13_e_bytes,
+                w13_s.nbytes,
+                E * s13_e_bytes,
+                w2_w.nbytes,
+                E * w2_e_bytes,
+                w2_s.nbytes,
+                E * s2_e_bytes,
+            });
+            return error.InvalidExpertShape;
+        }
+
+        var w13_denom: f32 = 1.0;
+        var w2_denom: f32 = 1.0;
+        var w13_amax: ?[]f32 = null;
+        var w2_amax: ?[]f32 = null;
+        defer if (w13_amax) |b| a.free(b);
+        defer if (w2_amax) |b| a.free(b);
+
+        if (!is_mxfp8) {
+            const w13_amax_info = w13_amax_opt.?;
+            const w13_den_info = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w13_weight_outer_scale_denominator", .{layer})) orelse return error.MissingExpertTensor;
+            const w2_amax_info = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w2_weight_amax", .{layer})) orelse return error.MissingExpertTensor;
+            const w2_den_info = pack.names.get(try std.fmt.bufPrint(&nb, "model.llm.layers.{d}.mlp.experts.w2_weight_outer_scale_denominator", .{layer})) orelse return error.MissingExpertTensor;
+
+            const w13_den_slice = try readF32Slice(a, io, pack, map, w13_den_info, 1);
+            defer a.free(w13_den_slice);
+            const w2_den_slice = try readF32Slice(a, io, pack, map, w2_den_info, 1);
+            defer a.free(w2_den_slice);
+            w13_denom = w13_den_slice[0];
+            w2_denom = w2_den_slice[0];
+            if (!std.math.isFinite(w13_denom) or w13_denom <= 0.0 or !std.math.isFinite(w2_denom) or w2_denom <= 0.0) {
+                return error.InvalidOuterScaleDenominator;
+            }
+            w13_amax = try readF32Slice(a, io, pack, map, w13_amax_info, E);
+            w2_amax = try readF32Slice(a, io, pack, map, w2_amax_info, E);
+        }
+
+        var out: RoutedLayer = .{
+            .layer = layer,
+            .arena = undefined,
+            .table = undefined,
+            .is_mxfp8 = is_mxfp8,
+        };
+        const CopyItem = struct { info: host.pack.Info, off: usize, src_off: usize, len: usize };
+        var copies: std.ArrayList(CopyItem) = .empty;
+        defer copies.deinit(a);
+        var arena_bytes: usize = 0;
+
+        // Deinterleave w13_weight / w13_weight_scale (even rows = gate, odd rows = up) for local experts into arena.
+        const w13_local_bytes = e_local * w13_e_bytes;
+        const s13_local_bytes = e_local * s13_e_bytes;
+        const w13_arena_off = align256(arena_bytes);
+        arena_bytes = w13_arena_off + w13_local_bytes;
+        const s13_arena_off = align256(arena_bytes);
+        arena_bytes = s13_arena_off + s13_local_bytes;
+
+        const PlaceSlot = struct { buf: ?mtl.Buffer, off: usize };
+        const w2_infos = [2]host.pack.Info{ w2_w, w2_s };
+        const w2_strides = [2]usize{ w2_e_bytes, s2_e_bytes };
+        var w2_places: [2]PlaceSlot = undefined;
+        for (w2_infos, 0..) |info, si| {
+            const al: u32 = if (si == 0) 8 else 2;
+            if (map) |m| {
+                if (ep.world == 1) {
+                    if (try m.place(info, al)) |pl| {
+                        w2_places[si] = .{ .buf = pl.buf, .off = pl.off };
+                        out.addBacking(pl.buf);
+                        continue;
+                    }
+                }
+            }
+            const aligned = align256(arena_bytes);
+            const slice_bytes = e_local * w2_strides[si];
+            try copies.append(a, .{
+                .info = info,
+                .off = aligned,
+                .src_off = info.start + e_offset * w2_strides[si],
+                .len = slice_bytes,
+            });
+            w2_places[si] = .{ .buf = null, .off = aligned };
+            arena_bytes = aligned + slice_bytes;
+        }
+
+        const arena = try device.buffer(@max(arena_bytes, 256), mtl.ResourceOptions.shared);
+        errdefer arena.deinit();
+
+        const deinterleaveRows = struct {
+            fn run(dst: []u8, src: []const u8, num_e: usize, inter: usize, row_bytes: usize) void {
+                const half_e = inter * row_bytes;
+                const full_e = 2 * half_e;
+                for (0..num_e) |ei| {
+                    const s_base = ei * full_e;
+                    const g_base = ei * full_e;
+                    const u_base = g_base + half_e;
+                    for (0..inter) |r| {
+                        const src_even = s_base + (2 * r) * row_bytes;
+                        const src_odd = s_base + (2 * r + 1) * row_bytes;
+                        @memcpy(dst[g_base + r * row_bytes ..][0..row_bytes], src[src_even..][0..row_bytes]);
+                        @memcpy(dst[u_base + r * row_bytes ..][0..row_bytes], src[src_odd..][0..row_bytes]);
+                    }
+                }
+            }
+        }.run;
+
+        const loadDeinterleaved = struct {
+            fn load(
+                alloc: Allocator,
+                io_ctx: std.Io,
+                pk: *const Pack,
+                mp: ?*mapped.Map,
+                info: host.pack.Info,
+                dst: []u8,
+                e_off: usize,
+                num_e: usize,
+                e_stride: usize,
+                inter: usize,
+                row_bytes: usize,
+            ) !void {
+                if (mp) |m| {
+                    if (try m.place(info, 1)) |pl| {
+                        const src_bytes = pl.buf.contents()[pl.off + e_off * e_stride ..][0 .. num_e * e_stride];
+                        deinterleaveRows(dst, src_bytes, num_e, inter, row_bytes);
+                        return;
+                    }
+                }
+                const expert_buf = try alloc.alloc(u8, e_stride);
+                defer alloc.free(expert_buf);
+                var pbuf: [1024]u8 = undefined;
+                const p = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ pk.dir, pk.files.items[info.file] });
+                const f = try std.Io.Dir.cwd().openFile(io_ctx, p, .{});
+                defer f.close(io_ctx);
+                const half_e = inter * row_bytes;
+                for (0..num_e) |ei| {
+                    try readPositionalChunked(f, io_ctx, expert_buf, info.start + (e_off + ei) * e_stride);
+                    const g_base = ei * e_stride;
+                    const u_base = g_base + half_e;
+                    for (0..inter) |r| {
+                        const src_even = (2 * r) * row_bytes;
+                        const src_odd = (2 * r + 1) * row_bytes;
+                        @memcpy(dst[g_base + r * row_bytes ..][0..row_bytes], expert_buf[src_even..][0..row_bytes]);
+                        @memcpy(dst[u_base + r * row_bytes ..][0..row_bytes], expert_buf[src_odd..][0..row_bytes]);
+                    }
+                }
+            }
+        }.load;
+
+        try loadDeinterleaved(a, io, pack, map, w13_w, arena.contents()[w13_arena_off .. w13_arena_off + w13_local_bytes], e_offset, e_local, w13_e_bytes, I, w13_row_bytes);
+        try loadDeinterleaved(a, io, pack, map, w13_s, arena.contents()[s13_arena_off .. s13_arena_off + s13_local_bytes], e_offset, e_local, s13_e_bytes, I, s13_row_bytes);
+
+        if (copies.items.len > 0) {
+            var path_buf: [1024]u8 = undefined;
+            for (copies.items) |it| {
+                const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pack.dir, pack.files.items[it.info.file] });
+                const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+                defer f.close(io);
+                try readPositionalChunked(f, io, arena.contents()[it.off .. it.off + it.len], it.src_off);
+            }
+        }
+        const table = try device.buffer(256, mtl.ResourceOptions.shared);
+        errdefer table.deinit();
+        const ptrs_buf = try device.buffer(e_local * @sizeOf(Fp4ExpertPtrs), mtl.ResourceOptions.shared);
+        errdefer ptrs_buf.deinit();
+
+        const w13_w_base = arena.gpuAddress() + w13_arena_off;
+        const w13_s_base = arena.gpuAddress() + s13_arena_off;
+        const w2_w_base = (w2_places[0].buf orelse arena).gpuAddress() + w2_places[0].off;
+        const w2_s_base = (w2_places[1].buf orelse arena).gpuAddress() + w2_places[1].off;
+
+        const roundBf16 = struct {
+            fn f(x: f32) f32 {
+                var u: u32 = @bitCast(x);
+                const lsb: u32 = (u >> 16) & 1;
+                u +%= 0x7FFF +% lsb;
+                return @bitCast(u & 0xFFFF0000);
+            }
+        }.f;
+
+        const dst_ptrs = ptrs_buf.slice(Fp4ExpertPtrs, e_local);
+        for (0..e_local) |le| {
+            const ge = e_offset + le;
+            var s2_13: f32 = 1.0;
+            var s2_2: f32 = 1.0;
+            if (!is_mxfp8) {
+                const a13 = w13_amax.?[ge];
+                const a2 = w2_amax.?[ge];
+                if (!std.math.isFinite(a13) or a13 < 0.0 or !std.math.isFinite(a2) or a2 < 0.0) {
+                    return error.InvalidExpertAmax;
+                }
+                s2_13 = roundBf16(a13) / roundBf16(w13_denom);
+                s2_2 = roundBf16(a2) / roundBf16(w2_denom);
+            }
+            const wg_addr = w13_w_base + le * w13_e_bytes;
+            const sg_addr = w13_s_base + le * s13_e_bytes;
+            dst_ptrs[le] = .{
+                .wg = wg_addr,
+                .sg = sg_addr,
+                .wu = wg_addr + half_w13_bytes,
+                .su = sg_addr + half_s13_bytes,
+                .wd = w2_w_base + le * w2_e_bytes,
+                .sd = w2_s_base + le * s2_e_bytes,
+                .s2_g = s2_13,
+                .s2_u = s2_13,
+                .s2_d = s2_2,
+            };
+        }
+
+        out.arena = arena;
+        out.table = table;
+        out.ptrs = ptrs_buf;
+        out.addBacking(arena);
+        out.addBacking(ptrs_buf);
+        return out;
+    }
+
+    fn hasStackedErgoLayer(pack: *const Pack, layer: u32) bool {
+        var buf: [128]u8 = undefined;
+        const k = std.fmt.bufPrint(&buf, "layers.{d}.feed_forward.up_proj", .{layer}) catch return false;
+        return pack.names.get(k) != null;
+    }
+
+    fn loadStackedErgoFp4(
+        a: Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        pack: *const Pack,
+        layer: u32,
+        map: ?*mapped.Map,
+        dims: RuntimeModelDims,
+        ep: EpPartition,
+    ) !RoutedLayer {
+        var nb: [5][128]u8 = undefined;
+        const k_wu = try std.fmt.bufPrint(&nb[0], "layers.{d}.feed_forward.up_proj", .{layer});
+        const k_su = try std.fmt.bufPrint(&nb[1], "layers.{d}.feed_forward.up_proj_scale", .{layer});
+        const k_wd = try std.fmt.bufPrint(&nb[2], "layers.{d}.feed_forward.down_proj", .{layer});
+        const k_sd = try std.fmt.bufPrint(&nb[3], "layers.{d}.feed_forward.down_proj_scale", .{layer});
+        const k_en = try std.fmt.bufPrint(&nb[4], "layers.{d}.feed_forward.expert_output_norm.scale", .{layer});
+
+        const infos = [5]host.pack.Info{
+            pack.names.get(k_wu) orelse return error.MissingExpertTensor,
+            pack.names.get(k_su) orelse return error.MissingExpertTensor,
+            pack.names.get(k_wd) orelse return error.MissingExpertTensor,
+            pack.names.get(k_sd) orelse return error.MissingExpertTensor,
+            pack.names.get(k_en) orelse return error.MissingExpertTensor,
+        };
+
+        if (dims.hidden % 32 != 0 or dims.inter % 32 != 0) return error.InvalidModelDims;
+        const e_local: usize = ep.count();
+        const e_shard: usize = infos[0].shape[0];
+        if (e_shard != dims.experts and e_shard != e_local) return error.InvalidExpertShardCount;
+        const e_offset: usize = if (e_shard == e_local) 0 else ep.first;
+
+        const wu_stride: usize = @as(usize, dims.inter) * (dims.hidden / 2);
+        const su_stride: usize = @as(usize, dims.inter) * (dims.hidden / 32);
+        const wd_stride: usize = @as(usize, dims.hidden) * (dims.inter / 2);
+        const sd_stride: usize = @as(usize, dims.hidden) * (dims.inter / 32);
+        const en_stride: usize = @as(usize, dims.hidden) * 4;
+        const strides = [5]usize{ wu_stride, su_stride, wd_stride, sd_stride, en_stride };
+        if (infos[4].dtype != .f32) return error.UnexpectedExpertNormDtype;
+        for (infos, strides) |info, stride| {
+            if (info.nbytes != e_shard * stride) return error.InvalidExpertTensorSize;
+        }
+
+        var out: RoutedLayer = .{
+            .layer = layer,
+            .arena = undefined,
+            .table = undefined,
+        };
+        const CopyItem = struct { info: host.pack.Info, off: usize, src_off: usize, len: usize };
+        var copies: std.ArrayList(CopyItem) = .empty;
+        defer copies.deinit(a);
+        var arena_bytes: usize = 0;
+
+        const PlaceSlot = struct { buf: ?mtl.Buffer, off: usize };
+        var placed: [5]PlaceSlot = undefined;
+        for (infos, 0..) |info, si| {
+            const al: u32 = if (si == 0 or si == 2) 8 else if (si == 4) 16 else 2;
+            if (map) |m| {
+                if (e_shard == e_local) {
+                    if (try m.place(info, al)) |pl| {
+                        placed[si] = .{ .buf = pl.buf, .off = pl.off };
+                        out.addBacking(pl.buf);
+                        continue;
+                    }
+                }
+            }
+            const aligned = align256(arena_bytes);
+            const slice_bytes = e_local * strides[si];
+            try copies.append(a, .{
+                .info = info,
+                .off = aligned,
+                .src_off = info.start + e_offset * strides[si],
+                .len = slice_bytes,
+            });
+            placed[si] = .{ .buf = null, .off = aligned };
+            arena_bytes = aligned + slice_bytes;
+        }
+
+        const arena = try device.buffer(@max(arena_bytes, 256), mtl.ResourceOptions.shared);
+        errdefer arena.deinit();
+        if (copies.items.len > 0) {
+            var path_buf: [1024]u8 = undefined;
+            for (copies.items) |it| {
+                const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pack.dir, pack.files.items[it.info.file] });
+                const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+                defer f.close(io);
+                try readPositionalChunked(f, io, arena.contents()[it.off .. it.off + it.len], it.src_off);
+            }
+        }
+        const table = try device.buffer(256, mtl.ResourceOptions.shared);
+        errdefer table.deinit();
+        const ptrs_buf = try device.buffer(e_local * @sizeOf(Fp4ExpertPtrs), mtl.ResourceOptions.shared);
+        errdefer ptrs_buf.deinit();
+        const dst_ptrs = ptrs_buf.slice(Fp4ExpertPtrs, e_local);
+
+        const wu_base = (placed[0].buf orelse arena).gpuAddress() + placed[0].off;
+        const su_base = (placed[1].buf orelse arena).gpuAddress() + placed[1].off;
+        const wd_base = (placed[2].buf orelse arena).gpuAddress() + placed[2].off;
+        const sd_base = (placed[3].buf orelse arena).gpuAddress() + placed[3].off;
+
+        for (0..e_local) |le| {
+            dst_ptrs[le] = .{
+                .wg = 0,
+                .sg = 0,
+                .wu = wu_base + le * wu_stride,
+                .su = su_base + le * su_stride,
+                .wd = wd_base + le * wd_stride,
+                .sd = sd_base + le * sd_stride,
+                .s2_g = 1.0,
+                .s2_u = 1.0,
+                .s2_d = 1.0,
+            };
+        }
+
+        out.arena = arena;
+        out.table = table;
+        out.ptrs = ptrs_buf;
+        out.expert_norm = .{
+            .buf = placed[4].buf orelse arena,
+            .off = placed[4].off,
+        };
         out.addBacking(arena);
         out.addBacking(ptrs_buf);
         return out;
@@ -897,6 +1331,7 @@ const DecodeArena = struct {
     // Per-MB grouped-by-expert decode staging (~24 KiB per MB)
     grp_tiles: ex.Ref,
     grp_slots: ex.Ref,
+    slot_rstd: ex.Ref,
     total_bytes: usize,
 
     fn init(device: mtl.Device, dims: RuntimeModelDims, ep_world: u32) !DecodeArena {
@@ -949,6 +1384,8 @@ const DecodeArena = struct {
         off = align256(off + max_grp_tiles * @sizeOf(GroupedTile));
         const grp_slots_off = off;
         off = align256(off + npairs * 4);
+        const slot_rstd_off = off;
+        off = align256(off + npairs * 4);
 
         const buf = try device.buffer(off, mtl.ResourceOptions.shared);
         @memset(buf.contents()[0..off], 0);
@@ -977,6 +1414,7 @@ const DecodeArena = struct {
             .xdq = .{ .buf = buf, .off = xdq_off },
             .grp_tiles = .{ .buf = buf, .off = grp_tiles_off },
             .grp_slots = .{ .buf = buf, .off = grp_slots_off },
+            .slot_rstd = .{ .buf = buf, .off = slot_rstd_off },
             .total_bytes = off,
         };
     }
@@ -1002,6 +1440,7 @@ const PrefillArena = struct {
     // Grouped-by-expert Metal 4 prefill staging
     grp_tiles: ex.Ref,
     grp_slots: ex.Ref,
+    slot_rstd: ex.Ref,
     ts_ones: ex.Ref,
     ones: ex.Ref,
     slots: ex.Ref,
@@ -1057,6 +1496,8 @@ const PrefillArena = struct {
         off = align256(off + max_grp_tiles * @sizeOf(GroupedTile));
         const grp_slots_off = off;
         off = align256(off + npairs * 4);
+        const slot_rstd_off = off;
+        off = align256(off + npairs * 4);
         const ts_ones_off = off;
         off = align256(off + @as(usize, dims.experts) * 4);
         const ones_off = off;
@@ -1102,6 +1543,7 @@ const PrefillArena = struct {
             .fp8_out_data = .{ .{ .buf = buf, .off = fp8_od_off[0] }, .{ .buf = buf, .off = fp8_od_off[1] } },
             .grp_tiles = .{ .buf = buf, .off = grp_tiles_off },
             .grp_slots = .{ .buf = buf, .off = grp_slots_off },
+            .slot_rstd = .{ .buf = buf, .off = slot_rstd_off },
             .ts_ones = .{ .buf = buf, .off = ts_ones_off },
             .ones = .{ .buf = buf, .off = ones_off },
             .slots = .{ .buf = buf, .off = slots_off },
@@ -1218,6 +1660,56 @@ const CompTask = struct {
 // ============================================================================
 // Worker State
 // ============================================================================
+const Mxfp8Pipes = struct {
+    ptrs_dec_gu: SpecializedTable,
+    ptrs_dec_dc: SpecializedTable,
+    ptrs_grp_gu: mtl.Pipeline,
+    ptrs_grp_dn: mtl.Pipeline,
+    mma_pf_gu: mtl.Pipeline,
+    mma_pf_dn: mtl.Pipeline,
+    nax: bool = false,
+
+    fn deinit(self: *Mxfp8Pipes) void {
+        self.ptrs_dec_gu.deinit();
+        self.ptrs_dec_dc.deinit();
+        self.ptrs_grp_gu.deinit();
+        self.ptrs_grp_dn.deinit();
+        self.mma_pf_gu.deinit();
+        self.mma_pf_dn.deinit();
+    }
+};
+
+const PrearmPath = enum(u8) {
+    none = 0,
+    ptrs_direct = 1,
+    ptrs_grouped = 2,
+    tuned = 3,
+};
+
+const PrearmCtrl = extern struct {
+    gargs: GroupedArgs align(64) = std.mem.zeroes(GroupedArgs),
+    fargs: FusedArgs align(64) = std.mem.zeroes(FusedArgs),
+    ind_gu: [3]u32 align(16) = .{ 0, 0, 0 },
+    ind_dc: [3]u32 align(16) = .{ 0, 0, 0 },
+    ind_comb: [3]u32 align(16) = .{ 0, 0, 0 },
+};
+
+const ArmedDecode = struct {
+    active: bool = false,
+    path: PrearmPath = .none,
+    layer_id: u32 = 0,
+    mb: u32 = 0,
+    gu_pipe_id: usize = 0,
+    dc_pipe_id: usize = 0,
+    gu_tg_mem: usize = 0,
+    dc_tg_mem: usize = 0,
+    gu_tg_threads: u32 = 0,
+    dc_tg_threads: u32 = 0,
+    armed_at_ns: u64 = 0,
+    gate_tick: u64 = 0,
+    cmd: mtl.CommandBuffer = undefined,
+};
+
 const Worker = struct {
     a: Allocator,
     io: std.Io,
@@ -1233,14 +1725,24 @@ const Worker = struct {
     tuned_dc_pipes: SpecializedTable,
     ptrs_dec_gu_pipes: SpecializedTable,
     ptrs_dec_dc_pipes: SpecializedTable,
+    ptrs_dec_dc_f32_pipes: ?SpecializedTable = null,
+    ptrs_dec_ds_pipes: ?SpecializedTable = null,
     grp_gu_pipe: mtl.Pipeline,
     grp_dn_pipe: mtl.Pipeline,
     grp_comb_pipe: mtl.Pipeline,
+    grp_comb_f32_pipe: mtl.Pipeline,
+    rmsnorm_rstd_pipe: mtl.Pipeline,
+    rmsnorm_comb_pipe: mtl.Pipeline,
+    rmsnorm_comb_f32_pipe: mtl.Pipeline,
     ptrs_grp_gu_pipe: mtl.Pipeline,
     ptrs_grp_dn_pipe: mtl.Pipeline,
     mma_pf_gu_pipe: ?mtl.Pipeline = null,
     mma_pf_dn_pipe: ?mtl.Pipeline = null,
+    contig_nax_gu_pipe: ?mtl.Pipeline = null,
+    contig_nax_dn_pipe: ?mtl.Pipeline = null,
     q4_nax_pf: bool = false,
+    fp4_nax_pf: bool = false,
+    mxfp8_pipes: ?Mxfp8Pipes = null,
     fp8_deq_pipe: mtl.Pipeline,
     fp8_q_pipe: mtl.Pipeline,
     dims: RuntimeModelDims,
@@ -1287,6 +1789,18 @@ const Worker = struct {
     keephot_min_gap_us: u32 = 1100,
     keephot_groups: u32 = 512,
     keephot_window_ns: u64 = 2_000_000_000,
+    // H0/H2 host wait/recv & pre-armed SharedEvent indirect decode state (Class E bit-identical)
+    spin_wait_us: u32 = 600,
+    spin_recv_us: u32 = 1200,
+    spin_recv_window_ns: u64 = 50_000_000,
+    prearm_enabled: bool = false,
+    seen_multi_mb: std.atomic.Value(bool) = .init(false),
+    queue_armed: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
+    gate_ev: [2]mtl.SharedEvent = undefined,
+    gate_tick: [2]u64 = .{ 0, 0 },
+    prearm_ctrl_buf: [2]mtl.Buffer = undefined,
+    armed: [2]ArmedDecode = .{ .{}, .{} },
+    hop_stats: common_hop.HopTimingStats = .{},
 
     // Synchronization:
     // - `mb_mu[0..1]` serialize access to decode_arenas[0..1] (and per-MB queue when dual_queue=true!)
@@ -1369,7 +1883,7 @@ const Worker = struct {
         ep_rank: u32,
         direct_hf: bool,
         load_threads: u32,
-        local_layer_mask: ?u128,
+        local_layer_mask_spec: ?[]const u8,
     ) !*Worker {
         const w = try a.create(Worker);
         errdefer a.destroy(w);
@@ -1398,10 +1912,16 @@ const Worker = struct {
                 if (dims.topk == 0) dims.topk = c.topk;
             }
         }
-        if (start_layer >= dims.num_layers) return error.InvalidStartLayer;
+        const local_layer_mask: u128 = if (local_layer_mask_spec) |spec|
+            try parseLocalLayerMaskArg(spec, dims.num_layers)
+        else
+            0;
+        if (local_layer_mask == 0 and start_layer >= dims.num_layers) return error.InvalidStartLayer;
         const ep = try EpPartition.init(dims.experts, ep_world, ep_rank);
-        if (ep.world > 1 and (cfg_opt == null or fp4_mode != .mxfp4)) {
-            std.log.err("afd_moe_worker: --ep-world 2 currently requires DeepSeek-V4.1 MXFP4 checkpoint", .{});
+        if (ep.world > 1 and !((fp4_mode == .mxfp4 and (cfg_opt != null or dims.expert_output_rms_norm)) or
+            (fp4_mode == .nvfp4 and dims.is_inkling2)))
+        {
+            std.log.err("afd_moe_worker: --ep-world 2 requires an MXFP4 (DeepSeek-V4.1/Ergo) or Inkling-2 NVFP4 checkpoint", .{});
             return error.UnsupportedEpModel;
         }
 
@@ -1422,6 +1942,21 @@ const Worker = struct {
         errdefer keephot_pipe.deinit();
         const keephot_buf = try device.buffer(4096, mtl.ResourceOptions.shared);
         errdefer keephot_buf.deinit();
+
+        const gate_ev0 = try device.sharedEvent();
+        errdefer gate_ev0.deinit();
+        const gate_ev1 = try device.sharedEvent();
+        errdefer gate_ev1.deinit();
+        const prearm_ctrl0 = try device.buffer(@max(@sizeOf(PrearmCtrl), 256), mtl.ResourceOptions.shared);
+        errdefer prearm_ctrl0.deinit();
+        const prearm_ctrl1 = try device.buffer(@max(@sizeOf(PrearmCtrl), 256), mtl.ResourceOptions.shared);
+        errdefer prearm_ctrl1.deinit();
+        @memset(prearm_ctrl0.contents()[0..@max(@sizeOf(PrearmCtrl), 256)], 0);
+        @memset(prearm_ctrl1.contents()[0..@max(@sizeOf(PrearmCtrl), 256)], 0);
+        const spin_wait_us = envU32("HYBRIDAFD_SPIN_WAIT_US", 600);
+        const spin_recv_us = envU32("HYBRIDAFD_SPIN_RECV_US", 1200);
+        const spin_recv_win_ms = envU32("HYBRIDAFD_SPIN_RECV_WINDOW_MS", 50);
+        const prearm_enabled = (q0.m4 != null) and (!dual_queue or q1.m4 != null) and envBool("HYBRIDAFD_PREARM_DECODE", true);
 
         const ex_pipes = try ex.Pipelines.load(a, device);
         errdefer {
@@ -1445,8 +1980,8 @@ const Worker = struct {
         var pack = try Pack.open(a, io, ckpt_dir);
         defer pack.deinit();
 
-        const layer_sel = if (local_layer_mask) |lm|
-            try hf_direct.LayerSelection.fromLocalLayerMaskChecked(dims.num_layers, lm)
+        const layer_sel = if (local_layer_mask != 0)
+            try hf_direct.LayerSelection.fromLocalLayerMaskChecked(dims.num_layers, local_layer_mask)
         else
             hf_direct.LayerSelection.fromLocalLayers(dims.num_layers, start_layer);
 
@@ -1458,33 +1993,48 @@ const Worker = struct {
             }
         }
         const probe_layer = first_moe_layer orelse return error.NoRemoteMoeLayers;
+        const is_stacked_ergo = RoutedLayer.hasStackedErgoLayer(&pack, probe_layer);
+        const is_stacked_inkling2 = RoutedLayer.hasInkling2StackedExperts(&pack, probe_layer);
+        if (is_stacked_ergo and fp4_mode != .mxfp4) {
+            std.log.err("afd_moe_worker: detected Ergo stacked MXFP4 checkpoint but --fp4-mode={s} (expected mxfp4)", .{fp4_mode.slug()});
+            return error.QuantModeMismatch;
+        }
+        if (is_stacked_inkling2 and fp4_mode != .nvfp4) {
+            std.log.err("afd_moe_worker: detected Inkling-2 stacked NVFP4/MXFP8 checkpoint but --fp4-mode={s} (expected nvfp4)", .{fp4_mode.slug()});
+            return error.QuantModeMismatch;
+        }
         const ddims: hf_direct.Dims = .{
             .experts = dims.experts,
             .hidden = dims.hidden,
             .inter = dims.inter,
             .no_gate = dims.no_gate,
         };
-        const direct_layout = try hf_direct.detectLayout(&pack, probe_layer, dims.num_layers, fp4_mode.toDirectQuant(), ddims);
+        const direct_layout: hf_direct.Layout = if (is_stacked_ergo or is_stacked_inkling2)
+            .pre_sliced
+        else
+            try hf_direct.detectLayout(&pack, probe_layer, dims.num_layers, fp4_mode.toDirectQuant(), ddims);
         const eff_threads = std.math.clamp(load_threads, 1, hf_direct.MAX_LOAD_THREADS);
         // Engage unified F_NOCACHE direct HF loader (zero mmap) whenever:
-        //   - operator passes --direct-hf, OR
+        //   - operator passes --direct-hf (and not a dedicated stacked Ergo/Inkling-2 format), OR
         //   - official BF16/FP8 layout (never mmap full HF shards), OR
         //   - official fused gate_up_proj layout, OR
         //   - unmodified full official HF directory containing non-expert backbone tensors.
-        const use_direct_hf = direct_hf or
-            (direct_layout.isOfficial() and (fp4_mode == .bf16 or fp4_mode == .fp8b128 or direct_layout.isFused() or hf_direct.hasNonExpertTensors(&pack)));
+        const use_direct_hf = (!is_stacked_ergo and !is_stacked_inkling2) and (direct_hf or
+            (direct_layout.isOfficial() and (fp4_mode == .bf16 or fp4_mode == .fp8b128 or direct_layout.isFused() or hf_direct.hasNonExpertTensors(&pack))));
+
+        // NEVER mmap full official HF shards (which contain dense backbone, PLE, and local GPU layers),
+        // Inkling-2 stacked checkpoints (whose w13 is deinterleaved into per-layer arenas, avoiding double-wiring),
+        // or when --direct-hf or EP=2 sharding (except pre-sliced Ergo) is active.
+        const need_mmap = (!use_direct_hf and !is_stacked_inkling2) and (ep.world == 1 or is_stacked_ergo);
 
         std.log.info("afd_moe_worker: checkpoint loader={s} (layout={s}, quant={s}, mmap={}, threads={d})", .{
-            if (use_direct_hf) "hf_direct_nocache" else "mmap_sliced",
+            if (is_stacked_ergo) "ergo_stacked" else if (is_stacked_inkling2) "inkling2_stacked" else if (use_direct_hf) "hf_direct_nocache" else "mmap_sliced",
             @tagName(direct_layout),
             fp4_mode.slug(),
-            !use_direct_hf and (ep.world == 1),
+            need_mmap,
             eff_threads,
         });
 
-        // NEVER mmap full official HF shards (which contain dense backbone, PLE, and local GPU layers)
-        // or when --direct-hf or EP=2 sharding is active.
-        const need_mmap = (!use_direct_hf) and (ep.world == 1);
         var map: ?mapped.Map = if (need_mmap) try mapped.Map.open(a, device, &pack) else null;
         errdefer if (map) |*m| m.deinit();
 
@@ -1494,9 +2044,10 @@ const Worker = struct {
             for (layers) |*opt| if (opt.*) |*l| l.deinit();
             a.free(layers);
         }
-        var use_generic_fp4 = (cfg_opt == null) or (fp4_mode != .mxfp4);
+        var use_generic_fp4 = (cfg_opt == null) or (fp4_mode != .mxfp4) or is_stacked_ergo or is_stacked_inkling2;
         var remote_mask: u128 = 0;
         var loaded_count: u32 = 0;
+        var has_mxfp8_layers = false;
         var sharded_arena_bytes: u64 = 0;
         const map_ptr: ?*mapped.Map = if (map) |*m| m else null;
         var load_progress: hf_direct.LoadProgress = .{};
@@ -1517,24 +2068,31 @@ const Worker = struct {
         const load_t0_ns = nowNs();
         for (0..dims.num_layers) |li| {
             if (!layer_sel.includes(@intCast(li)) or !dims.isMoeLayer(li)) continue;
-            const layer_res = if (use_direct_hf) blk: {
+            const layer_res = if (RoutedLayer.hasStackedErgoLayer(&pack, @intCast(li))) blk: {
+                use_generic_fp4 = true;
+                break :blk try RoutedLayer.loadStackedErgoFp4(a, io, device, &pack, @intCast(li), map_ptr, dims, ep);
+            } else if (RoutedLayer.hasInkling2StackedExperts(&pack, @intCast(li))) blk: {
+                use_generic_fp4 = true;
+                break :blk try RoutedLayer.loadInkling2Stacked(a, io, device, &pack, @intCast(li), map_ptr, dims, ep);
+            } else if (use_direct_hf) blk: {
                 if (ep.world > 1 and fp4_mode != .mxfp4) return error.UnsupportedEpModel;
                 break :blk try RoutedLayer.loadDirectHf(a, device, &pack, direct_layout, @intCast(li), fp4_mode, dims, ep, eff_threads, &load_progress);
             } else if (fp4_mode == .fp8b128 or fp4_mode == .bf16) blk: {
                 if (ep.world > 1) return error.UnsupportedEpModel;
-                break :blk try RoutedLayer.loadContiguousStacked(a, io, device, &pack, @intCast(li), map_ptr.?, fp4_mode, dims);
+                break :blk try RoutedLayer.loadContiguousStacked(a, io, device, &pack, @intCast(li), map_ptr orelse return error.MissingMmap, fp4_mode, dims);
             } else if (!use_generic_fp4) blk: {
                 if (RoutedLayer.load(a, io, device, &pack, &cfg_opt.?, @intCast(li), map_ptr, fp4_mode, dims, ep)) |rl| {
                     break :blk rl;
                 } else |_| {
                     if (ep.world > 1) return error.UnsupportedEpModel;
                     use_generic_fp4 = true;
-                    break :blk try RoutedLayer.loadGenericFp4(a, io, device, &pack, @intCast(li), map_ptr.?, fp4_mode, dims);
+                    break :blk try RoutedLayer.loadGenericFp4(a, io, device, &pack, @intCast(li), map_ptr orelse return error.MissingMmap, fp4_mode, dims);
                 }
             } else blk: {
                 if (ep.world > 1) return error.UnsupportedEpModel;
-                break :blk try RoutedLayer.loadGenericFp4(a, io, device, &pack, @intCast(li), map_ptr.?, fp4_mode, dims);
+                break :blk try RoutedLayer.loadGenericFp4(a, io, device, &pack, @intCast(li), map_ptr orelse return error.MissingMmap, fp4_mode, dims);
             };
+            if (layer_res.is_mxfp8) has_mxfp8_layers = true;
             sharded_arena_bytes += layer_res.arena.length();
             layers[li] = layer_res;
             if (li < 128) remote_mask |= (@as(u128, 1) << @intCast(li));
@@ -1544,6 +2102,14 @@ const Worker = struct {
         const lp_snap = load_progress.snapshot();
         const load_elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - load_t0_ns)) / 1_000_000.0;
         if (loaded_count == 0) return error.NoRemoteMoeLayers;
+        if (dims.expert_output_rms_norm) {
+            for (layers) |opt| if (opt) |l| {
+                if (l.expert_norm == null) {
+                    std.log.err("afd_moe_worker: expert_output_rms_norm is enabled but layer {d} has no expert_output_norm.scale", .{l.layer});
+                    return error.MissingExpertNorm;
+                }
+            };
+        }
         std.log.info("afd_moe_worker: loaded {d} remote MoE layer(s) in {d:.1} ms ({d:.2} GiB arena)", .{
             loaded_count,
             load_elapsed_ms,
@@ -1561,14 +2127,30 @@ const Worker = struct {
         var prefill_arena = try PrefillArena.init(device, dims, ep.world);
         errdefer prefill_arena.deinit();
 
-        // Gather all buffers into one Metal residency set (<= 215 GiB under simulate_256gb)
+        // Gather all buffers into one Metal residency set (<= 215 GiB under simulate_256gb).
+        // For Ergo stacked per-layer shards, wire ONLY backing buffers of loaded layers so a
+        // shared shard directory does not wire skipped local layers.
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(a);
-        if (map) |*m| try m.buffers(a, &bufs);
-        for (layers) |opt| if (opt) |l| {
-            try bufs.appendSlice(a, &.{ l.arena, l.table });
-            if (l.ptrs) |pb| try bufs.append(a, pb);
-        };
+        if (dims.expert_output_rms_norm) {
+            for (layers) |opt| if (opt) |l| {
+                for (l.backing()) |bk| {
+                    var seen = false;
+                    for (bufs.items) |b| if (b.id == bk.id) {
+                        seen = true;
+                        break;
+                    };
+                    if (!seen) try bufs.append(a, bk);
+                }
+                try bufs.append(a, l.table);
+            };
+        } else {
+            if (map) |*m| try m.buffers(a, &bufs);
+            for (layers) |opt| if (opt) |l| {
+                try bufs.appendSlice(a, &.{ l.arena, l.table });
+                if (l.ptrs) |pb| try bufs.append(a, pb);
+            };
+        }
         try bufs.appendSlice(a, &.{ decode_arenas[0].buf, decode_arenas[1].buf, prefill_arena.buf, keephot_buf });
         const env_limit_gib = envU32("TF_AFD_METAL_LIMIT_GIB", 0);
         const res_limit_gib = envU32("TF_AFD_RESIDENCY_LIMIT_GIB", 0);
@@ -1632,8 +2214,10 @@ const Worker = struct {
         };
         const fp4_msl_base = try expandFp4Includes(a, raw_fp4_msl);
         defer a.free(fp4_msl_base);
-        const q4_nax_pf = (fp4_mode == .fp8b128 or fp4_mode == .bf16) and
-            device.tensorUnits() and device.hasMetal4() and !envBool("HYBRIDAFD_DISABLE_NAX", false);
+        const can_use_nax = device.tensorUnits() and device.hasMetal4() and !envBool("HYBRIDAFD_DISABLE_NAX", false);
+        const q4_nax_pf = (fp4_mode == .fp8b128 or fp4_mode == .bf16) and can_use_nax;
+        const fp4_nax_pf = (fp4_mode == .mxfp4 or fp4_mode == .nvfp4) and can_use_nax;
+        const need_nvfp4_ep_f32 = fp4_mode == .nvfp4 and ep.world > 1 and !dims.expert_output_rms_norm;
         const fp4_msl_extra: ?[]u8 = if (fp4_mode == .fp8b128 or fp4_mode == .bf16)
             try std.mem.concat(a, u8, &.{
                 fp4_msl_base,
@@ -1641,6 +2225,28 @@ const Worker = struct {
                 NAX_FRAG_MSL,
                 "\n",
                 QWEN4_PREFILL_GEMM_MSL,
+            })
+        else if (fp4_nax_pf and need_nvfp4_ep_f32)
+            try std.mem.concat(a, u8, &.{
+                "#define HYBRIDAFD_USE_NAX 1\n",
+                NAX_FRAG_MSL,
+                "\n",
+                fp4_msl_base,
+                "\n",
+                NVFP4_EP_F32_MSL,
+            })
+        else if (fp4_nax_pf)
+            try std.mem.concat(a, u8, &.{
+                "#define HYBRIDAFD_USE_NAX 1\n",
+                NAX_FRAG_MSL,
+                "\n",
+                fp4_msl_base,
+            })
+        else if (need_nvfp4_ep_f32)
+            try std.mem.concat(a, u8, &.{
+                fp4_msl_base,
+                "\n",
+                NVFP4_EP_F32_MSL,
             })
         else
             null;
@@ -1714,14 +2320,14 @@ const Worker = struct {
         };
         const has_mma_pf = true;
         const mma_pf_gu_fn: [:0]const u8 = switch (fp4_mode) {
-            .mxfp4 => "mxfp4_gate_up_glu_mma_prefill",
-            .nvfp4 => "nvfp4_gate_up_glu_mma_prefill",
+            .mxfp4 => if (fp4_nax_pf) "mxfp4_gate_up_glu_nax_prefill" else "mxfp4_gate_up_glu_mma_prefill",
+            .nvfp4 => if (fp4_nax_pf) "nvfp4_gate_up_glu_nax_prefill" else "nvfp4_gate_up_glu_mma_prefill",
             .fp8b128 => if (q4_nax_pf) "qwen4_fp8_gate_up_glu_nax_prefill" else "qwen4_fp8_gate_up_glu_mma_prefill",
             .bf16 => if (q4_nax_pf) "qwen4_bf16_gate_up_glu_nax_prefill" else "qwen4_bf16_gate_up_glu_mma_prefill",
         };
         const mma_pf_dn_fn: [:0]const u8 = switch (fp4_mode) {
-            .mxfp4 => "mxfp4_down_proj_mma_prefill",
-            .nvfp4 => "nvfp4_down_proj_mma_prefill",
+            .mxfp4 => if (fp4_nax_pf) "mxfp4_down_proj_nax_prefill" else "mxfp4_down_proj_mma_prefill",
+            .nvfp4 => if (fp4_nax_pf) "nvfp4_down_proj_nax_prefill" else "nvfp4_down_proj_mma_prefill",
             .fp8b128 => if (q4_nax_pf) "qwen4_fp8_down_proj_nax_prefill" else "qwen4_fp8_down_proj_mma_prefill",
             .bf16 => if (q4_nax_pf) "qwen4_bf16_down_proj_nax_prefill" else "qwen4_bf16_down_proj_mma_prefill",
         };
@@ -1735,12 +2341,30 @@ const Worker = struct {
         errdefer ptrs_dec_gu_pipes.deinit();
         var ptrs_dec_dc_pipes = try SpecializedTable.initWithConsts(device, mxfp4_lib, ptrs_dec_dc_fn, &tuning, true, null, null);
         errdefer ptrs_dec_dc_pipes.deinit();
+        var ptrs_dec_dc_f32_pipes: ?SpecializedTable = if (fp4_mode == .nvfp4 and ep.world > 1 and !dims.expert_output_rms_norm)
+            try SpecializedTable.initWithConsts(device, mxfp4_lib, "nvfp4_down_combine_ptrs_dec_f32", &tuning, true, null, null)
+        else
+            null;
+        errdefer if (ptrs_dec_dc_f32_pipes) |*t| t.deinit();
+        var ptrs_dec_ds_pipes: ?SpecializedTable = if (fp4_mode == .mxfp4 and dims.expert_output_rms_norm)
+            try SpecializedTable.initWithConsts(device, mxfp4_lib, "mxfp4_down_slots_ptrs_dec", &tuning, true, null, null)
+        else
+            null;
+        errdefer if (ptrs_dec_ds_pipes) |*t| t.deinit();
         const grp_gu_pipe = try mtl.Pipeline.init(device, mxfp4_lib, grp_gu_fn, false);
         errdefer grp_gu_pipe.deinit();
         const grp_dn_pipe = try mtl.Pipeline.init(device, mxfp4_lib, grp_dn_fn, false);
         errdefer grp_dn_pipe.deinit();
         const grp_comb_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "fp4_weighted_combine", false);
         errdefer grp_comb_pipe.deinit();
+        const grp_comb_f32_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "fp4_weighted_combine_f32", false);
+        errdefer grp_comb_f32_pipe.deinit();
+        const rmsnorm_rstd_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "fp4_rmsnorm_slot_rstd", false);
+        errdefer rmsnorm_rstd_pipe.deinit();
+        const rmsnorm_comb_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "fp4_rmsnorm_apply_combine", false);
+        errdefer rmsnorm_comb_pipe.deinit();
+        const rmsnorm_comb_f32_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "fp4_rmsnorm_apply_combine_f32", false);
+        errdefer rmsnorm_comb_f32_pipe.deinit();
         const ptrs_grp_gu_pipe = try mtl.Pipeline.init(device, mxfp4_lib, ptrs_grp_gu_fn, false);
         errdefer ptrs_grp_gu_pipe.deinit();
         const ptrs_grp_dn_pipe = try mtl.Pipeline.init(device, mxfp4_lib, ptrs_grp_dn_fn, false);
@@ -1749,6 +2373,69 @@ const Worker = struct {
         errdefer if (mma_pf_gu_pipe) |p| p.deinit();
         const mma_pf_dn_pipe: ?mtl.Pipeline = if (has_mma_pf) try mtl.Pipeline.init(device, mxfp4_lib, mma_pf_dn_fn, false) else null;
         errdefer if (mma_pf_dn_pipe) |p| p.deinit();
+        const contig_nax_gu_pipe: ?mtl.Pipeline = if (fp4_mode == .mxfp4 and fp4_nax_pf)
+            try mtl.Pipeline.init(device, mxfp4_lib, "mxfp4_contig_gate_up_glu_nax_prefill", false)
+        else
+            null;
+        errdefer if (contig_nax_gu_pipe) |p| p.deinit();
+        const contig_nax_dn_pipe: ?mtl.Pipeline = if (fp4_mode == .mxfp4 and fp4_nax_pf)
+            try mtl.Pipeline.init(device, mxfp4_lib, "mxfp4_contig_down_proj_nax_prefill", false)
+        else
+            null;
+        errdefer if (contig_nax_dn_pipe) |p| p.deinit();
+
+        var mxfp8_pipes: ?Mxfp8Pipes = null;
+        errdefer if (mxfp8_pipes) |*mp| mp.deinit();
+        if (has_mxfp8_layers) {
+            const mxfp8_base = try expandFp4Includes(a, MXFP8_TUNED_MSL);
+            defer a.free(mxfp8_base);
+            const mxfp8_src_extra: ?[]u8 = if (can_use_nax)
+                try std.mem.concat(a, u8, &.{ "#define HYBRIDAFD_USE_NAX 1\n", NAX_FRAG_MSL, "\n", mxfp8_base })
+            else
+                null;
+            defer if (mxfp8_src_extra) |buf| a.free(buf);
+            const mxfp8_lib = try mtl.Library.fromSource(device, mxfp8_src_extra orelse mxfp8_base, mtl.CompileOptions.mlx());
+            defer mxfp8_lib.deinit();
+            const mxfp8_tuning_override: ?[]const u8 = if (tuning_path) |tp|
+                (if (std.mem.indexOf(u8, tp, "mxfp8") != null) tp else null)
+            else
+                null;
+            const mxfp8_tuning = TuningConfig.loadEx(a, mxfp8_tuning_override, "mxfp8", pref_shape, shape_query);
+            try pso_spec.validateTuningBuckets(
+                .mxfp8,
+                .ptrs_dec,
+                .ptrs_dec,
+                act_spec,
+                !dims.no_gate,
+                dims.hidden,
+                dims.inter,
+                dims.topk,
+                mxfp8_tuning,
+            );
+            const m8_fcs = pso_spec.functionConstantsFor(.mxfp8, .ptrs_dec, .gate_up_glu, act_spec, !dims.no_gate, dims.act_limit, dims.swiglu_alpha);
+            var m8_dec_gu = try SpecializedTable.initWithConsts(device, mxfp8_lib, "mxfp8_gate_up_glu_ptrs_dec", &mxfp8_tuning, false, m8_fcs.fc4_has_gate, m8_fcs.fc5_act_mode);
+            errdefer m8_dec_gu.deinit();
+            var m8_dec_dc = try SpecializedTable.initWithConsts(device, mxfp8_lib, "mxfp8_down_combine_ptrs_dec", &mxfp8_tuning, true, null, null);
+            errdefer m8_dec_dc.deinit();
+            const m8_grp_gu = try mtl.Pipeline.init(device, mxfp8_lib, "mxfp8_gate_up_glu_ptrs_grouped", false);
+            errdefer m8_grp_gu.deinit();
+            const m8_grp_dn = try mtl.Pipeline.init(device, mxfp8_lib, "mxfp8_down_proj_ptrs_grouped", false);
+            errdefer m8_grp_dn.deinit();
+            const m8_pf_gu = try mtl.Pipeline.init(device, mxfp8_lib, if (can_use_nax) "mxfp8_gate_up_glu_nax_prefill" else "mxfp8_gate_up_glu_mma_prefill", false);
+            errdefer m8_pf_gu.deinit();
+            const m8_pf_dn = try mtl.Pipeline.init(device, mxfp8_lib, if (can_use_nax) "mxfp8_down_proj_nax_prefill" else "mxfp8_down_proj_mma_prefill", false);
+            errdefer m8_pf_dn.deinit();
+            mxfp8_pipes = .{
+                .ptrs_dec_gu = m8_dec_gu,
+                .ptrs_dec_dc = m8_dec_dc,
+                .ptrs_grp_gu = m8_grp_gu,
+                .ptrs_grp_dn = m8_grp_dn,
+                .mma_pf_gu = m8_pf_gu,
+                .mma_pf_dn = m8_pf_dn,
+                .nax = can_use_nax,
+            };
+            std.log.info("afd_moe_worker: compiled MXFP8 mixed-precision pipelines (nax={})", .{can_use_nax});
+        }
         const fp8_deq_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "afd_fp8_wire_dequant_rows", false);
         errdefer fp8_deq_pipe.deinit();
         const fp8_q_pipe = try mtl.Pipeline.init(device, mxfp4_lib, "afd_fp8_wire_quant_rows", false);
@@ -1797,6 +2484,13 @@ const Worker = struct {
         const pf_offsets = try a.alloc(u32, grp_cap);
         const pf_cursor = try a.alloc(u32, grp_cap);
 
+        var first_loaded_layer: u32 = dims.num_layers;
+        for (layers, 0..) |opt, li| {
+            if (opt != null) {
+                first_loaded_layer = @intCast(li);
+                break;
+            }
+        }
         w.* = .{
             .a = a,
             .io = io,
@@ -1812,20 +2506,30 @@ const Worker = struct {
             .tuned_dc_pipes = tuned_dc_pipes,
             .ptrs_dec_gu_pipes = ptrs_dec_gu_pipes,
             .ptrs_dec_dc_pipes = ptrs_dec_dc_pipes,
+            .ptrs_dec_dc_f32_pipes = ptrs_dec_dc_f32_pipes,
+            .ptrs_dec_ds_pipes = ptrs_dec_ds_pipes,
             .grp_gu_pipe = grp_gu_pipe,
             .grp_dn_pipe = grp_dn_pipe,
             .grp_comb_pipe = grp_comb_pipe,
+            .grp_comb_f32_pipe = grp_comb_f32_pipe,
+            .rmsnorm_rstd_pipe = rmsnorm_rstd_pipe,
+            .rmsnorm_comb_pipe = rmsnorm_comb_pipe,
+            .rmsnorm_comb_f32_pipe = rmsnorm_comb_f32_pipe,
             .ptrs_grp_gu_pipe = ptrs_grp_gu_pipe,
             .ptrs_grp_dn_pipe = ptrs_grp_dn_pipe,
             .mma_pf_gu_pipe = mma_pf_gu_pipe,
             .mma_pf_dn_pipe = mma_pf_dn_pipe,
+            .contig_nax_gu_pipe = contig_nax_gu_pipe,
+            .contig_nax_dn_pipe = contig_nax_dn_pipe,
             .q4_nax_pf = q4_nax_pf,
+            .fp4_nax_pf = fp4_nax_pf,
+            .mxfp8_pipes = mxfp8_pipes,
             .fp8_deq_pipe = fp8_deq_pipe,
             .fp8_q_pipe = fp8_q_pipe,
             .dims = dims,
             .map = map,
             .layers = layers,
-            .start_layer = start_layer,
+            .start_layer = if (local_layer_mask != 0 and first_loaded_layer < dims.num_layers) first_loaded_layer else start_layer,
             .num_layers = loaded_count,
             .remote_mask = remote_mask,
             .resident = resident,
@@ -1861,6 +2565,12 @@ const Worker = struct {
             .keephot_min_gap_us = kh_min_gap,
             .keephot_groups = kh_groups,
             .keephot_window_ns = @as(u64, kh_win_ms) * 1_000_000,
+            .spin_wait_us = spin_wait_us,
+            .spin_recv_us = spin_recv_us,
+            .spin_recv_window_ns = @as(u64, spin_recv_win_ms) * 1_000_000,
+            .prearm_enabled = prearm_enabled,
+            .gate_ev = .{ gate_ev0, gate_ev1 },
+            .prearm_ctrl_buf = .{ prearm_ctrl0, prearm_ctrl1 },
             .ep = ep,
             .load_elapsed_ms = load_elapsed_ms,
             .load_progress_ms = if (lp_snap.elapsed_ms > 0) lp_snap.elapsed_ms else @as(u64, @intFromFloat(@max(0.0, load_elapsed_ms))),
@@ -2009,8 +2719,8 @@ const Worker = struct {
                 }
             }
             if (w.grouped_prefill and w.ep.world == 1 and w.layers[fl] != null and (w.layers[fl].?.contig != null or w.layers[fl].?.ptrs != null)) {
-                _ = try w.execPrefillGrouped(fl, 0, n_warm, false, false);
-                _ = try w.execPrefillGrouped(fl, 0, n_warm, true, false);
+                _ = try w.execPrefillGrouped(fl, 0, n_warm, false, false, false);
+                _ = try w.execPrefillGrouped(fl, 0, n_warm, true, false, false);
             } else {
                 _ = try w.execPrefillXmma(fl, 0, n_warm, f32_out);
             }
@@ -2026,6 +2736,7 @@ const Worker = struct {
         w.total_rdma_us = 0;
         w.total_peer_gpu_us = 0;
         w.ep_rpc_calls = 0;
+        w.hop_stats.reset();
     }
 
     fn recordPass(w: *Worker, before_metal: u64, n_rows: u32, gpu_us: u32, wall_us: u32) !void {
@@ -2071,6 +2782,262 @@ const Worker = struct {
         return if (w.dual_queue) @intCast(mb & 1) else 0;
     }
 
+    inline fn prearmCtrl(w: *Worker, qi: usize) *PrearmCtrl {
+        return @ptrCast(@alignCast(w.prearm_ctrl_buf[qi].contents()));
+    }
+
+    inline fn setQueueArmed(w: *Worker, qi: usize, armed: bool) void {
+        w.queue_armed[qi].store(armed, .release);
+    }
+
+    pub fn hasArmed(w: *const Worker) bool {
+        return w.queue_armed[0].load(.acquire) or w.queue_armed[1].load(.acquire);
+    }
+
+    /// Disarm any pre-armed command buffer on `qi` (caller MUST hold `w.submit_mu[qi]`).
+    /// Writes `{0, 0, 0}` indirect dispatch grids so the GPU executes zero threadgroups (100% no-op).
+    fn disarmQueueLocked(w: *Worker, qi: usize, is_miss: bool) void {
+        if (!w.armed[qi].active) return;
+        const armed = w.armed[qi];
+        const ctrl = w.prearmCtrl(qi);
+        ctrl.ind_gu = .{ 0, 0, 0 };
+        ctrl.ind_dc = .{ 0, 0, 0 };
+        ctrl.ind_comb = .{ 0, 0, 0 };
+        w.gate_ev[qi].set(armed.gate_tick);
+        _ = common_hop.waitCmdSpinThenBlock(armed.cmd, w.spin_wait_us, null);
+        w.armed[qi].active = false;
+        w.setQueueArmed(qi, false);
+        if (is_miss) {
+            _ = w.hop_stats.prearm_misses.fetchAdd(1, .monotonic);
+        } else {
+            _ = w.hop_stats.prearm_disarms.fetchAdd(1, .monotonic);
+        }
+    }
+
+    /// Disarm only queues whose pre-armed command buffer has sat unconsumed for >= `max_age_ns`.
+    /// Prevents an idle sibling connection from disarming another connection's live decode pre-arm.
+    pub fn disarmStale(w: *Worker, max_age_ns: u64) void {
+        const n_q: usize = if (w.dual_queue) 2 else 1;
+        const now = nowNs();
+        for (0..n_q) |qi| {
+            if (!w.queue_armed[qi].load(.acquire)) continue;
+            w.submit_mu[qi].lockUncancelable(w.io);
+            if (w.armed[qi].active and (now -| w.armed[qi].armed_at_ns) >= max_age_ns) {
+                w.disarmQueueLocked(qi, false);
+            }
+            w.submit_mu[qi].unlock(w.io);
+        }
+    }
+
+    pub fn disarmAll(w: *Worker) void {
+        const n_q: usize = if (w.dual_queue) 2 else 1;
+        for (0..n_q) |qi| {
+            w.submit_mu[qi].lockUncancelable(w.io);
+            w.disarmQueueLocked(qi, false);
+            w.submit_mu[qi].unlock(w.io);
+        }
+    }
+
+    fn nextRemoteLayer(w: *const Worker, layer_id: u32) ?u32 {
+        if (w.layers.len == 0) return null;
+        var l: usize = (layer_id + 1) % w.layers.len;
+        var steps: usize = 0;
+        while (steps < w.layers.len) : (steps += 1) {
+            if (w.layers[l] != null) return @intCast(l);
+            l = (l + 1) % w.layers.len;
+        }
+        return null;
+    }
+
+    /// Off-critical-path pre-arming: called AFTER TCP response is sent for `(layer_id, mb, n_rows)`.
+    /// Pre-encodes & pre-commits the predicted next remote layer on `queues[qi]` waiting on `gate_ev[qi]`.
+    fn prearmDecodeAfterReply(w: *Worker, layer_id: u32, mb: u32, n_rows: u32) void {
+        if (!w.prearm_enabled) return;
+        if (w.ep.world > 1 or w.dims.expert_output_rms_norm) return;
+        if (!w.dual_queue and w.seen_multi_mb.load(.acquire)) return;
+        if (n_rows == 0 or n_rows > MAX_DECODE_ROWS) return;
+        const next_l = w.nextRemoteLayer(layer_id) orelse return;
+        const layer = &(w.layers[next_l] orelse return);
+        if (layer.is_mxfp8) return;
+        const qi = w.queueIdx(mb);
+        const ar = &w.decode_arenas[mb & 1];
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+
+        w.submit_mu[qi].lockUncancelable(w.io);
+        defer w.submit_mu[qi].unlock(w.io);
+        if (w.armed[qi].active) return;
+
+        // Harvest previous completed GPU timestamp before recycling Metal 4 slot
+        if (w.last_dec_cmd[qi]) |prev_cmd| {
+            if (measureGpuUsImmediate(prev_cmd)) |hw_prev| {
+                w.last_hw_gpu_us[gpuBucket(w.last_dec_rows[qi])].store(hw_prev, .release);
+            }
+            w.last_dec_cmd[qi] = null;
+        }
+
+        const ctrl_buf = w.prearm_ctrl_buf[qi];
+        const gargs_off: usize = @offsetOf(PrearmCtrl, "gargs");
+        const fargs_off: usize = @offsetOf(PrearmCtrl, "fargs");
+        const ind_gu_off: usize = @offsetOf(PrearmCtrl, "ind_gu");
+        const ind_dc_off: usize = @offsetOf(PrearmCtrl, "ind_dc");
+        const ind_comb_off: usize = @offsetOf(PrearmCtrl, "ind_comb");
+
+        if (layer.ptrs) |ptrs_buf| {
+            const use_grouped = n_rows >= w.ptrs_grp_min_rows;
+            const cmd = w.queues[qi].commandBuffer();
+            const tick = w.gate_tick[qi] + 1;
+            w.gate_tick[qi] = tick;
+            cmd.waitFor(w.gate_ev[qi], tick);
+            const e = cmd.compute(.serial);
+            ex.use(e, layer.backing());
+            if (use_grouped) {
+                e.setPipeline(w.ptrs_grp_gu_pipe);
+                e.setBuffer(ar.x.buf, ar.x.off, 0);
+                e.setBuffer(ptrs_buf, 0, 1);
+                e.setBuffer(ar.grp_tiles.buf, ar.grp_tiles.off, 2);
+                e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
+                e.setBuffer(ar.act.buf, ar.act.off, 4);
+                e.setBuffer(ctrl_buf, gargs_off, 5);
+                e.dispatchIndirect(ctrl_buf, ind_gu_off, mtl.Size.of(128, 1, 1));
+
+                e.setPipeline(w.ptrs_grp_dn_pipe);
+                e.setBuffer(ar.act.buf, ar.act.off, 0);
+                e.setBuffer(ptrs_buf, 0, 1);
+                e.setBuffer(ar.grp_tiles.buf, ar.grp_tiles.off, 2);
+                e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
+                e.setBuffer(ar.eout.buf, ar.eout.off, 4);
+                e.setBuffer(ctrl_buf, gargs_off, 5);
+                e.dispatchIndirect(ctrl_buf, ind_dc_off, mtl.Size.of(128, 1, 1));
+
+                e.setPipeline(w.grp_comb_pipe);
+                e.setBuffer(ar.eout.buf, ar.eout.off, 0);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 1);
+                e.setBuffer(ar.wts.buf, ar.wts.off, 2);
+                e.setBuffer(ar.y.buf, ar.y.off, 3);
+                e.setBuffer(ctrl_buf, fargs_off, 4);
+                e.dispatchIndirect(ctrl_buf, ind_comb_off, mtl.Size.of(256, 1, 1));
+
+                e.end();
+                cmd.commit();
+                w.armed[qi] = .{
+                    .active = true,
+                    .path = .ptrs_grouped,
+                    .layer_id = next_l,
+                    .mb = mb & 1,
+                    .armed_at_ns = nowNs(),
+                    .gate_tick = tick,
+                    .cmd = cmd,
+                };
+                w.setQueueArmed(qi, true);
+            } else {
+                const npairs: u32 = n_rows * w.dims.topk;
+                const gu = w.ptrs_dec_gu_pipes.select(n_rows);
+                const dc = w.ptrs_dec_dc_pipes.select(n_rows);
+                const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, npairs);
+                const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
+
+                e.setPipeline(gu.pipe);
+                e.setBuffer(ar.x.buf, ar.x.off, 0);
+                e.setBuffer(ptrs_buf, 0, 1);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 2);
+                e.setBuffer(ar.act.buf, ar.act.off, 3);
+                e.setBuffer(ctrl_buf, gargs_off, 4);
+                if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
+                e.dispatchIndirect(ctrl_buf, ind_gu_off, mtl.Size.of(gu_l.tg_threads, 1, 1));
+
+                e.setPipeline(dc.pipe);
+                e.setBuffer(ar.act.buf, ar.act.off, 0);
+                e.setBuffer(ptrs_buf, 0, 1);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 2);
+                e.setBuffer(ar.wts.buf, ar.wts.off, 3);
+                e.setBuffer(ar.y.buf, ar.y.off, 4);
+                e.setBuffer(ctrl_buf, gargs_off, 5);
+                if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
+                e.dispatchIndirect(ctrl_buf, ind_dc_off, mtl.Size.of(dc_l.tg_threads, 1, 1));
+
+                e.end();
+                cmd.commit();
+                w.armed[qi] = .{
+                    .active = true,
+                    .path = .ptrs_direct,
+                    .layer_id = next_l,
+                    .mb = mb & 1,
+                    .gu_pipe_id = @intFromPtr(gu.pipe.id),
+                    .dc_pipe_id = @intFromPtr(dc.pipe.id),
+                    .gu_tg_mem = gu_l.tg_mem_bytes,
+                    .dc_tg_mem = dc_l.tg_mem_bytes,
+                    .gu_tg_threads = gu_l.tg_threads,
+                    .dc_tg_threads = dc_l.tg_threads,
+                    .armed_at_ns = nowNs(),
+                    .gate_tick = tick,
+                    .cmd = cmd,
+                };
+                w.setQueueArmed(qi, true);
+            }
+            return;
+        }
+
+        if (w.tuned_decode and !(w.xmma_decode and n_rows >= w.nax_min_rows)) {
+            if (layer.contig) |contig| {
+                const gu = w.tuned_gu_pipes.select(n_rows);
+                const dc = w.tuned_dc_pipes.select(n_rows);
+                const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, n_rows * w.dims.topk);
+                const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
+
+                const cmd = w.queues[qi].commandBuffer();
+                const tick = w.gate_tick[qi] + 1;
+                w.gate_tick[qi] = tick;
+                cmd.waitFor(w.gate_ev[qi], tick);
+                const e = cmd.compute(.serial);
+                ex.use(e, layer.backing());
+
+                e.setPipeline(gu.pipe);
+                e.setBuffer(ar.x.buf, ar.x.off, 0);
+                e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                e.setBuffer(contig.su_buf, contig.su_off, 4);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 5);
+                e.setBuffer(ar.act.buf, ar.act.off, 6);
+                e.setBuffer(ctrl_buf, fargs_off, 7);
+                if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
+                e.dispatchIndirect(ctrl_buf, ind_gu_off, mtl.Size.of(gu_l.tg_threads, 1, 1));
+
+                e.setPipeline(dc.pipe);
+                e.setBuffer(ar.act.buf, ar.act.off, 0);
+                e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 3);
+                e.setBuffer(ar.wts.buf, ar.wts.off, 4);
+                e.setBuffer(ar.y.buf, ar.y.off, 5);
+                e.setBuffer(ctrl_buf, fargs_off, 6);
+                if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
+                e.dispatchIndirect(ctrl_buf, ind_dc_off, mtl.Size.of(dc_l.tg_threads, 1, 1));
+
+                e.end();
+                cmd.commit();
+                w.armed[qi] = .{
+                    .active = true,
+                    .path = .tuned,
+                    .layer_id = next_l,
+                    .mb = mb & 1,
+                    .gu_pipe_id = @intFromPtr(gu.pipe.id),
+                    .dc_pipe_id = @intFromPtr(dc.pipe.id),
+                    .gu_tg_mem = gu_l.tg_mem_bytes,
+                    .dc_tg_mem = dc_l.tg_mem_bytes,
+                    .gu_tg_threads = gu_l.tg_threads,
+                    .dc_tg_threads = dc_l.tg_threads,
+                    .armed_at_ns = nowNs(),
+                    .gate_tick = tick,
+                    .cmd = cmd,
+                };
+                w.setQueueArmed(qi, true);
+            }
+        }
+    }
+
     /// Commit direct decode Metal command buffer asynchronously (caller owns objc autorelease pool).
     fn commitDecodeDirect(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, f32_out: bool) !mtl.CommandBuffer {
         const layer = &(w.layers[layer_id] orelse return error.InvalidLayer);
@@ -2091,6 +3058,7 @@ const Worker = struct {
 
         w.submit_mu[qi].lockUncancelable(w.io);
         defer w.submit_mu[qi].unlock(w.io);
+        w.disarmQueueLocked(qi, false);
         const cmd = w.queues[qi].commandBuffer();
         const e = cmd.compute(.concurrent);
         ex.use(e, layer.backing());
@@ -2112,9 +3080,8 @@ const Worker = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cmd = try w.commitDecodeDirect(layer_id, mb, n_rows, f32_out);
-        const t0 = nowNs();
-        cmd.wait();
-        const elapsed_us: u32 = @intCast((nowNs() - t0) / 1000);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
                 std.log.err("afd_moe_worker: decode GPU failure on L{d}: {s}", .{ layer_id, std.mem.span(msg) });
@@ -2145,6 +3112,7 @@ const Worker = struct {
 
         w.submit_mu[qi].lockUncancelable(w.io);
         defer w.submit_mu[qi].unlock(w.io);
+        w.disarmQueueLocked(qi, false);
         const cmd = w.queues[qi].commandBuffer();
         const e = cmd.compute(.serial);
         ex.use(e, layer.backing());
@@ -2164,9 +3132,8 @@ const Worker = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cmd = try w.commitDecodeXmma(layer_id, mb, n_rows, f32_out);
-        const t0 = nowNs();
-        cmd.wait();
-        const elapsed_us: u32 = @intCast((nowNs() - t0) / 1000);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
                 std.log.err("afd_moe_worker: decode xmma GPU failure on L{d}: {s}", .{ layer_id, std.mem.span(msg) });
@@ -2200,53 +3167,77 @@ const Worker = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
 
+        const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, n_rows * w.dims.topk);
+        const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
+
         var cmd: mtl.CommandBuffer = undefined;
         {
             w.submit_mu[qi].lockUncancelable(w.io);
             defer w.submit_mu[qi].unlock(w.io);
-            cmd = w.queues[qi].commandBuffer();
-            const e = cmd.compute(.serial);
-            ex.use(e, layer.backing());
+            const a_hit = w.armed[qi].active and
+                w.armed[qi].path == .tuned and
+                w.armed[qi].layer_id == layer_id and
+                w.armed[qi].mb == (mb & 1) and
+                w.armed[qi].gu_pipe_id == @intFromPtr(gu.pipe.id) and
+                w.armed[qi].dc_pipe_id == @intFromPtr(dc.pipe.id) and
+                w.armed[qi].gu_tg_mem == gu_l.tg_mem_bytes and
+                w.armed[qi].dc_tg_mem == dc_l.tg_mem_bytes and
+                w.armed[qi].gu_tg_threads == gu_l.tg_threads and
+                w.armed[qi].dc_tg_threads == dc_l.tg_threads;
+            if (a_hit) {
+                const ctrl = w.prearmCtrl(qi);
+                ctrl.fargs = fargs;
+                ctrl.ind_gu = .{ gu_l.grid_x, gu_l.grid_y, 1 };
+                ctrl.ind_dc = .{ dc_l.grid_x, dc_l.grid_y, 1 };
+                const tick = w.armed[qi].gate_tick;
+                cmd = w.armed[qi].cmd;
+                w.armed[qi].active = false;
+                w.setQueueArmed(qi, false);
+                w.gate_ev[qi].set(tick);
+                _ = w.hop_stats.prearm_hits.fetchAdd(1, .monotonic);
+            } else {
+                w.disarmQueueLocked(qi, true);
+                cmd = w.queues[qi].commandBuffer();
+                const e = cmd.compute(.serial);
+                ex.use(e, layer.backing());
 
-            // 1. Fused FP4 gate + up + SwiGLU
-            const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, n_rows * w.dims.topk);
-            e.setPipeline(gu.pipe);
-            e.setBuffer(ar.x.buf, ar.x.off, 0);
-            e.setBuffer(contig.wg_buf, contig.wg_off, 1);
-            e.setBuffer(contig.sg_buf, contig.sg_off, 2);
-            e.setBuffer(contig.wu_buf, contig.wu_off, 3);
-            e.setBuffer(contig.su_buf, contig.su_off, 4);
-            e.setBuffer(ar.ids.buf, ar.ids.off, 5);
-            e.setBuffer(ar.act.buf, ar.act.off, 6);
-            e.setValue(fargs, 7);
-            if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
-            e.dispatchGroups(
-                mtl.Size.of(gu_l.grid_x, gu_l.grid_y, 1),
-                mtl.Size.of(gu_l.tg_threads, 1, 1),
-            );
+                // 1. Fused FP4 gate + up + SwiGLU
+                e.setPipeline(gu.pipe);
+                e.setBuffer(ar.x.buf, ar.x.off, 0);
+                e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                e.setBuffer(contig.su_buf, contig.su_off, 4);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 5);
+                e.setBuffer(ar.act.buf, ar.act.off, 6);
+                e.setValue(fargs, 7);
+                if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
+                e.dispatchGroups(
+                    mtl.Size.of(gu_l.grid_x, gu_l.grid_y, 1),
+                    mtl.Size.of(gu_l.tg_threads, 1, 1),
+                );
 
-            // 2. Fused FP4 warp-compacted down_proj + weighted topk combine
-            const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
-            e.setPipeline(dc.pipe);
-            e.setBuffer(ar.act.buf, ar.act.off, 0);
-            e.setBuffer(contig.wd_buf, contig.wd_off, 1);
-            e.setBuffer(contig.sd_buf, contig.sd_off, 2);
-            e.setBuffer(ar.ids.buf, ar.ids.off, 3);
-            e.setBuffer(ar.wts.buf, ar.wts.off, 4);
-            e.setBuffer(ar.y.buf, ar.y.off, 5);
-            e.setValue(fargs, 6);
-            if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
-            e.dispatchGroups(
-                mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
-                mtl.Size.of(dc_l.tg_threads, 1, 1),
-            );
+                // 2. Fused FP4 warp-compacted down_proj + weighted topk combine
+                e.setPipeline(dc.pipe);
+                e.setBuffer(ar.act.buf, ar.act.off, 0);
+                e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                e.setBuffer(ar.ids.buf, ar.ids.off, 3);
+                e.setBuffer(ar.wts.buf, ar.wts.off, 4);
+                e.setBuffer(ar.y.buf, ar.y.off, 5);
+                e.setValue(fargs, 6);
+                if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
+                e.dispatchGroups(
+                    mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
+                    mtl.Size.of(dc_l.tg_threads, 1, 1),
+                );
 
-            e.end();
-            cmd.commit();
+                e.end();
+                cmd.commit();
+            }
         }
-        const t0 = nowNs();
-        cmd.wait();
-        const elapsed_us: u32 = @intCast((nowNs() - t0) / 1000);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
                 std.log.err("afd_moe_worker: tuned decode GPU failure on L{d}: {s}", .{ layer_id, std.mem.span(msg) });
@@ -2256,38 +3247,107 @@ const Worker = struct {
         return measureGpuUs(cmd, elapsed_us);
     }
 
-    fn execDecodePtrs(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, wts_prescaled: bool) !u32 {
+    fn encodeCombine(
+        w: *Worker,
+        e: mtl.ComputeEncoder,
+        layer: *const RoutedLayer,
+        eout: ex.Ref,
+        slot_rstd: ex.Ref,
+        ids: ex.Ref,
+        wts: ex.Ref,
+        y_dst: ex.Ref,
+        fargs: FusedArgs,
+        n_rows: u32,
+        f32_out: bool,
+    ) void {
+        if (w.dims.expert_output_rms_norm) {
+            const enorm = layer.expert_norm.?;
+            e.setPipeline(w.rmsnorm_rstd_pipe);
+            e.setBuffer(eout.buf, eout.off, 0);
+            e.setBuffer(ids.buf, ids.off, 1);
+            e.setBuffer(slot_rstd.buf, slot_rstd.off, 2);
+            e.setValue(fargs, 3);
+            e.setValue(w.dims.rms_eps, 4);
+            e.dispatchGroups(mtl.Size.of(1, n_rows * w.dims.topk, 1), mtl.Size.of(256, 1, 1));
+
+            e.setPipeline(if (f32_out) w.rmsnorm_comb_f32_pipe else w.rmsnorm_comb_pipe);
+            e.setBuffer(eout.buf, eout.off, 0);
+            e.setBuffer(enorm.buf, enorm.off, 1);
+            e.setBuffer(slot_rstd.buf, slot_rstd.off, 2);
+            e.setBuffer(ids.buf, ids.off, 3);
+            e.setBuffer(wts.buf, wts.off, 4);
+            e.setBuffer(y_dst.buf, y_dst.off, 5);
+            e.setValue(fargs, 6);
+            e.dispatchGroups(mtl.Size.of((w.dims.hidden + 255) / 256, n_rows, 1), mtl.Size.of(256, 1, 1));
+        } else {
+            e.setPipeline(if (f32_out) w.grp_comb_f32_pipe else w.grp_comb_pipe);
+            e.setBuffer(eout.buf, eout.off, 0);
+            e.setBuffer(ids.buf, ids.off, 1);
+            e.setBuffer(wts.buf, wts.off, 2);
+            e.setBuffer(y_dst.buf, y_dst.off, 3);
+            e.setValue(fargs, 4);
+            e.dispatchGroups(mtl.Size.of((w.dims.hidden + 255) / 256, n_rows, 1), mtl.Size.of(256, 1, 1));
+        }
+    }
+
+    fn commitDecodePtrs(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, wts_prescaled: bool, f32_out: bool) !mtl.CommandBuffer {
         const layer = &(w.layers[layer_id] orelse return error.InvalidLayer);
         const ptrs_buf = layer.ptrs orelse return error.MissingPtrs;
         const ar = &w.decode_arenas[mb & 1];
         const q_idx: usize = w.queueIdx(mb);
-        const use_grouped = n_rows >= w.ptrs_grp_min_rows;
+        const need_slots_combine = w.dims.expert_output_rms_norm or f32_out;
+        const can_ds_dec = w.dims.expert_output_rms_norm and (w.ptrs_dec_ds_pipes != null) and !layer.is_mxfp8;
+        const can_f32_dc = f32_out and !w.dims.expert_output_rms_norm and !layer.is_mxfp8 and (w.ptrs_dec_dc_f32_pipes != null);
+        const use_grouped = (n_rows >= w.ptrs_grp_min_rows) or (need_slots_combine and !can_ds_dec and !can_f32_dc);
+        const e_first = w.ep.first;
+        const e_last = w.ep.last;
+        const e_count = w.ep.count();
         var n_tiles: u32 = 0;
 
         if (use_grouped) {
             const base = ar.buf.contents();
-            const E: usize = w.dims.experts;
             const npairs: usize = @as(usize, n_rows) * w.dims.topk;
             const ids_ptr: [*]const u32 = @ptrCast(@alignCast(base + ar.ids.off));
+            const counts = w.dec_counts[mb & 1][0..e_count];
+            const offsets = w.dec_offsets[mb & 1][0..e_count];
+            const cursor = w.dec_cursor[mb & 1][0..e_count];
+            @memset(counts, 0);
+            for (0..npairs) |s| {
+                const eid = ids_ptr[s];
+                if (eid >= e_first and eid < e_last) counts[eid - e_first] += 1;
+            }
+            var cur: u32 = 0;
             const tiles_ptr: [*]GroupedTile = @ptrCast(@alignCast(base + ar.grp_tiles.off));
             const slots_ptr: [*]u32 = @ptrCast(@alignCast(base + ar.grp_slots.off));
-            n_tiles = pso_spec.buildGroupedTiles(
-                ids_ptr[0..npairs],
-                w.dec_counts[mb & 1][0..E],
-                w.dec_offsets[mb & 1][0..E],
-                w.dec_cursor[mb & 1][0..E],
-                tiles_ptr,
-                slots_ptr,
-                GRP_TILE_BM,
-            );
+            for (0..e_count) |le| {
+                offsets[le] = cur;
+                const c = counts[le];
+                var off_e: u32 = 0;
+                while (off_e < c) : (off_e += GRP_TILE_BM) {
+                    const take = @min(GRP_TILE_BM, c - off_e);
+                    tiles_ptr[n_tiles] = .{ .expert = @intCast(le), .offset = cur + off_e, .count = take };
+                    n_tiles += 1;
+                }
+                cur += c;
+            }
+            @memcpy(cursor, offsets);
+            for (0..npairs) |s| {
+                const eid = ids_ptr[s];
+                if (eid >= e_first and eid < e_last) {
+                    const le = eid - e_first;
+                    const pos = cursor[le];
+                    slots_ptr[pos] = @intCast(s);
+                    cursor[le] = pos + 1;
+                }
+            }
         }
 
         const eff_scale_d: f32 = if (wts_prescaled) 1.0 else w.dims.routed_scale;
         const gargs: GroupedArgs = .{
             .hidden = w.dims.hidden,
             .inter = w.dims.inter,
-            .e_start = 0,
-            .e_count = w.dims.experts,
+            .e_start = e_first,
+            .e_count = e_count,
             .topk = w.dims.topk,
             .n_rows = n_rows,
             .n_tiles = n_tiles,
@@ -2297,107 +3357,199 @@ const Worker = struct {
             .scale_d = eff_scale_d,
             .act_limit = w.dims.act_limit,
             .act_alpha = w.dims.swiglu_alpha,
+            .gate_softcap = w.dims.mlp_gate_softcap,
+            .up_softcap = w.dims.mlp_up_softcap,
         };
         const fargs: FusedArgs = .{
             .hidden = w.dims.hidden,
             .inter = w.dims.inter,
-            .e_start = 0,
-            .e_count = w.dims.experts,
+            .e_start = e_first,
+            .e_count = e_count,
             .topk = w.dims.topk,
             .n_rows = n_rows,
             .scale_g = 1.0,
             .scale_u = 1.0,
             .scale_d = eff_scale_d,
         };
-
-        const pool = mtl.objc.Pool.push();
-        defer pool.pop();
+        const y_dst = if (f32_out) ar.y_f32 else ar.y;
 
         var cmd: mtl.CommandBuffer = undefined;
         {
             w.submit_mu[q_idx].lockUncancelable(w.io);
             defer w.submit_mu[q_idx].unlock(w.io);
-            // Non-blocking hardware GPU timestamp harvest of the previous completed commit on this queue
-            // BEFORE commandBuffer() recycles the Metal 4 slot (zero sleep, zero socket-thread stall!).
-            if (w.last_dec_cmd[q_idx]) |prev_cmd| {
-                if (measureGpuUsImmediate(prev_cmd)) |hw_prev| {
-                    w.last_hw_gpu_us[gpuBucket(w.last_dec_rows[q_idx])].store(hw_prev, .release);
+            var prearm_hit = false;
+            const can_prearm_this = !layer.is_mxfp8 and !f32_out and !need_slots_combine and !can_f32_dc;
+            if (can_prearm_this and w.armed[q_idx].active and w.armed[q_idx].layer_id == layer_id and w.armed[q_idx].mb == (mb & 1)) {
+                if (use_grouped and w.armed[q_idx].path == .ptrs_grouped) {
+                    const ctrl = w.prearmCtrl(q_idx);
+                    ctrl.gargs = gargs;
+                    ctrl.fargs = fargs;
+                    if (n_tiles > 0) {
+                        const dn_cols_per_tg: u32 = if (w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
+                        ctrl.ind_gu = .{ (w.dims.inter + 3) / 4, n_tiles, 1 };
+                        ctrl.ind_dc = .{ (w.dims.hidden + dn_cols_per_tg - 1) / dn_cols_per_tg, n_tiles, 1 };
+                    } else {
+                        ctrl.ind_gu = .{ 0, 0, 0 };
+                        ctrl.ind_dc = .{ 0, 0, 0 };
+                    }
+                    ctrl.ind_comb = .{ (w.dims.hidden + 255) / 256, n_rows, 1 };
+                    const tick = w.armed[q_idx].gate_tick;
+                    cmd = w.armed[q_idx].cmd;
+                    w.armed[q_idx].active = false;
+                    w.setQueueArmed(q_idx, false);
+                    w.gate_ev[q_idx].set(tick);
+                    w.last_dec_cmd[q_idx] = cmd;
+                    w.last_dec_rows[q_idx] = n_rows;
+                    _ = w.hop_stats.prearm_hits.fetchAdd(1, .monotonic);
+                    prearm_hit = true;
+                } else if (!use_grouped and w.armed[q_idx].path == .ptrs_direct) {
+                    const npairs: u32 = n_rows * w.dims.topk;
+                    const gu = w.ptrs_dec_gu_pipes.select(n_rows);
+                    const dc = w.ptrs_dec_dc_pipes.select(n_rows);
+                    const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, npairs);
+                    const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
+                    if (w.armed[q_idx].gu_pipe_id == @intFromPtr(gu.pipe.id) and
+                        w.armed[q_idx].dc_pipe_id == @intFromPtr(dc.pipe.id) and
+                        w.armed[q_idx].gu_tg_mem == gu_l.tg_mem_bytes and
+                        w.armed[q_idx].dc_tg_mem == dc_l.tg_mem_bytes and
+                        w.armed[q_idx].gu_tg_threads == gu_l.tg_threads and
+                        w.armed[q_idx].dc_tg_threads == dc_l.tg_threads)
+                    {
+                        const ctrl = w.prearmCtrl(q_idx);
+                        ctrl.gargs = gargs;
+                        ctrl.ind_gu = .{ gu_l.grid_x, gu_l.grid_y, 1 };
+                        ctrl.ind_dc = .{ dc_l.grid_x, dc_l.grid_y, 1 };
+                        const tick = w.armed[q_idx].gate_tick;
+                        cmd = w.armed[q_idx].cmd;
+                        w.armed[q_idx].active = false;
+                        w.setQueueArmed(q_idx, false);
+                        w.gate_ev[q_idx].set(tick);
+                        w.last_dec_cmd[q_idx] = cmd;
+                        w.last_dec_rows[q_idx] = n_rows;
+                        _ = w.hop_stats.prearm_hits.fetchAdd(1, .monotonic);
+                        prearm_hit = true;
+                    }
                 }
-                w.last_dec_cmd[q_idx] = null;
             }
-            cmd = w.queues[q_idx].commandBuffer();
-            const e = cmd.compute(.serial);
-            ex.use(e, layer.backing());
+            if (!prearm_hit) {
+                w.disarmQueueLocked(q_idx, true);
+                // Non-blocking hardware GPU timestamp harvest of the previous completed commit on this queue
+                // BEFORE commandBuffer() recycles the Metal 4 slot (zero sleep, zero socket-thread stall!).
+                if (w.last_dec_cmd[q_idx]) |prev_cmd| {
+                    if (measureGpuUsImmediate(prev_cmd)) |hw_prev| {
+                        w.last_hw_gpu_us[gpuBucket(w.last_dec_rows[q_idx])].store(hw_prev, .release);
+                    }
+                    w.last_dec_cmd[q_idx] = null;
+                }
+                cmd = w.queues[q_idx].commandBuffer();
+                const e = cmd.compute(.serial);
+                ex.use(e, layer.backing());
 
-            if (use_grouped) {
-                if (n_tiles > 0) {
-                    e.setPipeline(w.ptrs_grp_gu_pipe);
+                if (use_grouped) {
+                    if (n_tiles > 0) {
+                        const grp_gu = if (layer.is_mxfp8) w.mxfp8_pipes.?.ptrs_grp_gu else w.ptrs_grp_gu_pipe;
+                        const grp_dn = if (layer.is_mxfp8) w.mxfp8_pipes.?.ptrs_grp_dn else w.ptrs_grp_dn_pipe;
+                        e.setPipeline(grp_gu);
+                        e.setBuffer(ar.x.buf, ar.x.off, 0);
+                        e.setBuffer(ptrs_buf, 0, 1);
+                        e.setBuffer(ar.grp_tiles.buf, ar.grp_tiles.off, 2);
+                        e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
+                        e.setBuffer(ar.act.buf, ar.act.off, 4);
+                        e.setValue(gargs, 5);
+                        e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
+
+                        e.setPipeline(grp_dn);
+                        e.setBuffer(ar.act.buf, ar.act.off, 0);
+                        e.setBuffer(ptrs_buf, 0, 1);
+                        e.setBuffer(ar.grp_tiles.buf, ar.grp_tiles.off, 2);
+                        e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
+                        e.setBuffer(ar.eout.buf, ar.eout.off, 4);
+                        e.setValue(gargs, 5);
+                        const dn_cols_per_tg: u32 = if (layer.is_mxfp8 or w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
+                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + dn_cols_per_tg - 1) / dn_cols_per_tg, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                    }
+                    w.encodeCombine(e, layer, ar.eout, ar.slot_rstd, ar.ids, ar.wts, y_dst, fargs, n_rows, f32_out);
+                } else {
+                    const npairs: u32 = n_rows * w.dims.topk;
+                    const codec_spec: pso_spec.Codec = if (layer.is_mxfp8) .mxfp8 else w.fp4_mode.codecSpec();
+                    const gu = if (layer.is_mxfp8) w.mxfp8_pipes.?.ptrs_dec_gu.select(n_rows) else w.ptrs_dec_gu_pipes.select(n_rows);
+                    const gu_l = pso_spec.gateUpDecodeLaunch(codec_spec, gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, npairs);
+
+                    e.setPipeline(gu.pipe);
                     e.setBuffer(ar.x.buf, ar.x.off, 0);
                     e.setBuffer(ptrs_buf, 0, 1);
-                    e.setBuffer(ar.grp_tiles.buf, ar.grp_tiles.off, 2);
-                    e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
-                    e.setBuffer(ar.act.buf, ar.act.off, 4);
-                    e.setValue(gargs, 5);
-                    e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                    e.setBuffer(ar.ids.buf, ar.ids.off, 2);
+                    e.setBuffer(ar.act.buf, ar.act.off, 3);
+                    e.setValue(gargs, 4);
+                    if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
+                    e.dispatchGroups(
+                        mtl.Size.of(gu_l.grid_x, gu_l.grid_y, 1),
+                        mtl.Size.of(gu_l.tg_threads, 1, 1),
+                    );
 
-                    e.setPipeline(w.ptrs_grp_dn_pipe);
-                    e.setBuffer(ar.act.buf, ar.act.off, 0);
-                    e.setBuffer(ptrs_buf, 0, 1);
-                    e.setBuffer(ar.grp_tiles.buf, ar.grp_tiles.off, 2);
-                    e.setBuffer(ar.grp_slots.buf, ar.grp_slots.off, 3);
-                    e.setBuffer(ar.eout.buf, ar.eout.off, 4);
-                    e.setValue(gargs, 5);
-                    const dn_cols_per_tg: u32 = if (w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
-                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + dn_cols_per_tg - 1) / dn_cols_per_tg, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                    if (need_slots_combine and can_ds_dec) {
+                        const ds = w.ptrs_dec_ds_pipes.?.select(n_rows);
+                        const ds_l = pso_spec.gateUpDecodeLaunch(codec_spec, ds.cfg.sg_per_tg, ds.cfg.rps, ds.cfg.stage_x, w.dims.hidden, npairs);
+                        e.setPipeline(ds.pipe);
+                        e.setBuffer(ar.act.buf, ar.act.off, 0);
+                        e.setBuffer(ptrs_buf, 0, 1);
+                        e.setBuffer(ar.ids.buf, ar.ids.off, 2);
+                        e.setBuffer(ar.eout.buf, ar.eout.off, 3);
+                        e.setValue(gargs, 4);
+                        if (ds_l.tg_mem_bytes > 0) e.setThreadgroupMemory(ds_l.tg_mem_bytes, 0);
+                        e.dispatchGroups(
+                            mtl.Size.of(ds_l.grid_x, ds_l.grid_y, 1),
+                            mtl.Size.of(ds_l.tg_threads, 1, 1),
+                        );
+                        w.encodeCombine(e, layer, ar.eout, ar.slot_rstd, ar.ids, ar.wts, y_dst, fargs, n_rows, f32_out);
+                    } else if (can_f32_dc) {
+                        const dc = w.ptrs_dec_dc_f32_pipes.?.select(n_rows);
+                        const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
+                        e.setPipeline(dc.pipe);
+                        e.setBuffer(ar.act.buf, ar.act.off, 0);
+                        e.setBuffer(ptrs_buf, 0, 1);
+                        e.setBuffer(ar.ids.buf, ar.ids.off, 2);
+                        e.setBuffer(ar.wts.buf, ar.wts.off, 3);
+                        e.setBuffer(ar.y_f32.buf, ar.y_f32.off, 4);
+                        e.setValue(gargs, 5);
+                        if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
+                        e.dispatchGroups(
+                            mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
+                            mtl.Size.of(dc_l.tg_threads, 1, 1),
+                        );
+                    } else {
+                        const dc = if (layer.is_mxfp8) w.mxfp8_pipes.?.ptrs_dec_dc.select(n_rows) else w.ptrs_dec_dc_pipes.select(n_rows);
+                        const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
+                        e.setPipeline(dc.pipe);
+                        e.setBuffer(ar.act.buf, ar.act.off, 0);
+                        e.setBuffer(ptrs_buf, 0, 1);
+                        e.setBuffer(ar.ids.buf, ar.ids.off, 2);
+                        e.setBuffer(ar.wts.buf, ar.wts.off, 3);
+                        e.setBuffer(ar.y.buf, ar.y.off, 4);
+                        e.setValue(gargs, 5);
+                        if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
+                        e.dispatchGroups(
+                            mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
+                            mtl.Size.of(dc_l.tg_threads, 1, 1),
+                        );
+                    }
                 }
-                e.setPipeline(w.grp_comb_pipe);
-                e.setBuffer(ar.eout.buf, ar.eout.off, 0);
-                e.setBuffer(ar.ids.buf, ar.ids.off, 1);
-                e.setBuffer(ar.wts.buf, ar.wts.off, 2);
-                e.setBuffer(ar.y.buf, ar.y.off, 3);
-                e.setValue(fargs, 4);
-                e.dispatchGroups(mtl.Size.of((w.dims.hidden + 255) / 256, n_rows, 1), mtl.Size.of(256, 1, 1));
-            } else {
-                const npairs: u32 = n_rows * w.dims.topk;
-                const gu = w.ptrs_dec_gu_pipes.select(n_rows);
-                const dc = w.ptrs_dec_dc_pipes.select(n_rows);
-                const gu_l = pso_spec.gateUpDecodeLaunch(w.fp4_mode.codecSpec(), gu.cfg.sg_per_tg, gu.cfg.rps, gu.cfg.stage_x, w.dims.inter, npairs);
-                const dc_l = pso_spec.downCombineDecodeLaunch(dc.cfg.sg_per_tg, dc.cfg.rps, w.dims.hidden, w.dims.topk, n_rows);
 
-                e.setPipeline(gu.pipe);
-                e.setBuffer(ar.x.buf, ar.x.off, 0);
-                e.setBuffer(ptrs_buf, 0, 1);
-                e.setBuffer(ar.ids.buf, ar.ids.off, 2);
-                e.setBuffer(ar.act.buf, ar.act.off, 3);
-                e.setValue(gargs, 4);
-                if (gu_l.tg_mem_bytes > 0) e.setThreadgroupMemory(gu_l.tg_mem_bytes, 0);
-                e.dispatchGroups(
-                    mtl.Size.of(gu_l.grid_x, gu_l.grid_y, 1),
-                    mtl.Size.of(gu_l.tg_threads, 1, 1),
-                );
-
-                e.setPipeline(dc.pipe);
-                e.setBuffer(ar.act.buf, ar.act.off, 0);
-                e.setBuffer(ptrs_buf, 0, 1);
-                e.setBuffer(ar.ids.buf, ar.ids.off, 2);
-                e.setBuffer(ar.wts.buf, ar.wts.off, 3);
-                e.setBuffer(ar.y.buf, ar.y.off, 4);
-                e.setValue(gargs, 5);
-                if (dc_l.tg_mem_bytes > 0) e.setThreadgroupMemory(dc_l.tg_mem_bytes, 0);
-                e.dispatchGroups(
-                    mtl.Size.of(dc_l.grid_x, dc_l.grid_y, 1),
-                    mtl.Size.of(dc_l.tg_threads, 1, 1),
-                );
+                e.end();
+                cmd.commit();
+                w.last_dec_cmd[q_idx] = cmd;
+                w.last_dec_rows[q_idx] = n_rows;
             }
-
-            e.end();
-            cmd.commit();
-            w.last_dec_cmd[q_idx] = cmd;
-            w.last_dec_rows[q_idx] = n_rows;
         }
-        const t0 = nowNs();
-        cmd.wait();
-        const elapsed_us: u32 = @intCast((nowNs() - t0) / 1000);
+        return cmd;
+    }
+
+    fn execDecodePtrs(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, wts_prescaled: bool, f32_out: bool) !u32 {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cmd = try w.commitDecodePtrs(layer_id, mb, n_rows, wts_prescaled, f32_out);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
                 std.log.err("afd_moe_worker: ptrs decode GPU failure on L{d}: {s}", .{ layer_id, std.mem.span(msg) });
@@ -2413,11 +3565,9 @@ const Worker = struct {
     }
 
     fn execDecodeLocal(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, wts_prescaled: bool, f32_out: bool) !u32 {
-        if (!f32_out) {
-            if (w.layers[layer_id]) |layer| {
-                if (layer.ptrs != null) {
-                    return w.execDecodePtrs(layer_id, mb, n_rows, wts_prescaled);
-                }
+        if (w.layers[layer_id]) |layer| {
+            if (layer.ptrs != null) {
+                return w.execDecodePtrs(layer_id, mb, n_rows, wts_prescaled, f32_out);
             }
         }
         if (w.xmma_decode and n_rows >= w.nax_min_rows) {
@@ -2438,7 +3588,12 @@ const Worker = struct {
         return w.execDecodeDirect(layer_id, mb, n_rows, f32_out);
     }
 
-    fn commitDecodeLocalAsync(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, f32_out: bool) !mtl.CommandBuffer {
+    fn commitDecodeLocalAsync(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, wts_prescaled: bool, f32_out: bool) !mtl.CommandBuffer {
+        if (w.layers[layer_id]) |layer| {
+            if (layer.ptrs != null) {
+                return w.commitDecodePtrs(layer_id, mb, n_rows, wts_prescaled, f32_out);
+            }
+        }
         if ((w.xmma_decode and n_rows >= w.nax_min_rows) or n_rows > 16) {
             return w.commitDecodeXmma(layer_id, mb, n_rows, f32_out);
         }
@@ -2447,9 +3602,11 @@ const Worker = struct {
 
     /// Overlapped EP=2 decode on Rank 0:
     ///   1. Post non-blocking striped TB5 RDMA dispatch to Rank 1
-    ///   2. Immediately commit local Metal 4 GPU (`E=[0, 192)` -> FP32 `y_f32`)
-    ///   3. Drain RDMA TX + receive Rank 1 FP32 partial while local GPU computes
-    ///   4. Wait local GPU + SIMD `bf16_rne(y0_f32 + y1_f32)` (0-ULP bit-exact!)
+    ///   2. Immediately commit local Metal 4 GPU (`E=[0, ep.last)` -> FP32 `y_f32`)
+    ///   3. Finish RDMA TX, wait local Metal GPU (measuring true local GPU execution
+    ///      while Rank 1 computes concurrently into pre-posted RDMA RX buffers)
+    ///   4. Receive Rank 1 FP32 partial (measuring exposed tail + total wall) and SIMD
+    ///      `bf16_rne(y0_f32 + y1_f32)` (0-ULP bit-exact!)
     fn execDecodeEp2(w: *Worker, layer_id: u32, mb: u32, n_rows: u32, wts_prescaled: bool) !u32 {
         const fab = w.ep_fab orelse return error.RdmaNotConnected;
         const lane: u32 = mb & 1;
@@ -2504,7 +3661,7 @@ const Worker = struct {
         var local_cmd: ?mtl.CommandBuffer = null;
         var t_gpu0: u64 = 0;
         if (has_local) {
-            local_cmd = w.commitDecodeLocalAsync(layer_id, mb, n_rows, true) catch |err| {
+            local_cmd = w.commitDecodeLocalAsync(layer_id, mb, n_rows, wts_prescaled, true) catch |err| {
                 // Request chunks are already in flight on `lane`; fail fabric fast so the lane cannot desync.
                 fab.markDead();
                 return err;
@@ -2518,6 +3675,23 @@ const Worker = struct {
             return error.RdmaSendFailed;
         }
 
+        // Wait for local Metal GPU completion before blocking on RDMA recv so Metal 4 fallback
+        // timing (`wait_us`) measures true local GPU execution rather than peer RDMA RTT while
+        // Rank 1 runs concurrently and writes into pre-posted RDMA RX buffers.
+        var local_gpu_us: u32 = 0;
+        if (local_cmd) |cmd| {
+            _ = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+            const wait_us: u32 = elapsedUsU32(t_gpu0);
+            if (cmd.status() == .@"error") {
+                if (cmd.failure()) |msg| {
+                    std.log.err("afd_moe_worker: EP=2 local decode GPU failure on L{d}: {s}", .{ layer_id, std.mem.span(msg) });
+                }
+                fab.markDead();
+                return error.MetalCommandFailed;
+            }
+            local_gpu_us = measureGpuUs(cmd, wait_us);
+        }
+
         var resp_hdr: ep_rdma.EpRespHdr = undefined;
         const peer_f32 = w.dec_peer_y_f32[lane];
         const rx_iovs = [2]ep_rdma.Tb5Iov{
@@ -2526,24 +3700,10 @@ const Worker = struct {
         };
         var got_bytes: u32 = 0;
         if (fab.recvIov(lane, &rx_iovs, &got_bytes, false) != 0) {
-            if (local_cmd) |c| c.wait();
             std.log.err("afd_moe_worker: EP=2 recvIov ({s}) decode L{d} lane={d} failed", .{ fab.transportName(), layer_id, lane });
             return error.RdmaRecvFailed;
         }
         const rdma_roundtrip_us: u32 = elapsedUsU32(t_rdma0);
-
-        var local_gpu_us: u32 = 0;
-        if (local_cmd) |cmd| {
-            cmd.wait();
-            const wait_us: u32 = elapsedUsU32(t_gpu0);
-            if (cmd.status() == .@"error") {
-                if (cmd.failure()) |msg| {
-                    std.log.err("afd_moe_worker: EP=2 local decode GPU failure on L{d}: {s}", .{ layer_id, std.mem.span(msg) });
-                }
-                return error.MetalCommandFailed;
-            }
-            local_gpu_us = measureGpuUs(cmd, wait_us);
-        }
 
         if (got_bytes < @sizeOf(ep_rdma.EpRespHdr)) {
             std.log.err("afd_moe_worker: EP=2 truncated peer decode resp ({d}B < {d}B)", .{ got_bytes, @sizeOf(ep_rdma.EpRespHdr) });
@@ -2601,59 +3761,95 @@ const Worker = struct {
         return w.execDecodeLocal(layer_id, mb, n_rows, wts_prescaled, false);
     }
 
-    /// Execute prefill routed MoE (`n_rows > 32`) via grouped-by-expert Metal 4 FP4 kernels
-    /// with occupancy-gated MMA prefill dispatch (H5) and optional fused FP8 E4M3FN wire dequant/quant.
-    fn execPrefillGrouped(w: *Worker, layer_id: u32, bk: usize, n_rows: u32, fp8_wire: bool, wts_prescaled: bool) !u32 {
+    /// Commit grouped/NAX prefill Metal command buffer asynchronously (caller owns objc autorelease pool).
+    fn commitPrefillGrouped(w: *Worker, layer_id: u32, bk: usize, n_rows: u32, fp8_wire: bool, wts_prescaled: bool, f32_out: bool) !mtl.CommandBuffer {
         const layer = &(w.layers[layer_id] orelse return error.InvalidLayer);
         if (layer.ptrs == null and layer.contig == null) return error.ContiguousRequired;
         const pa = &w.prefill_arena;
         const base = pa.buf.contents();
-        const E: usize = w.dims.experts;
+        const e_first = w.ep.first;
+        const e_last = w.ep.last;
+        const e_count = w.ep.count();
         const npairs: usize = @as(usize, n_rows) * w.dims.topk;
         const ids_ptr: [*]const u32 = @ptrCast(@alignCast(base + pa.ids[bk].off));
 
-        // O(npairs + E) host grouping by expert -> count active experts first so MMA prefill (BM=32)
-        // is ONLY selected when average occupancy per active expert justifies BM=32 tile unpack (H5).
-        const counts = w.pf_counts[0..E];
-        const offsets = w.pf_offsets[0..E];
-        const cursor = w.pf_cursor[0..E];
+        // O(npairs + E) host grouping by expert -> count active local experts first so NAX/MMA prefill
+        // is ONLY selected when average occupancy per active expert justifies tile unpack.
+        const counts = w.pf_counts[0..e_count];
+        const offsets = w.pf_offsets[0..e_count];
+        const cursor = w.pf_cursor[0..e_count];
         @memset(counts, 0);
         var active_experts: usize = 0;
+        var owned_pairs: usize = 0;
         for (0..npairs) |s| {
             const eid = ids_ptr[s];
-            if (eid < E) {
-                if (counts[eid] == 0) active_experts += 1;
-                counts[eid] += 1;
+            if (eid >= e_first and eid < e_last) {
+                const le = eid - e_first;
+                if (counts[le] == 0) active_experts += 1;
+                counts[le] += 1;
+                owned_pairs += 1;
             }
         }
         const use_q4_mma_pf = (layer.contig != null) and
             (w.fp4_mode == .bf16 or w.fp4_mode == .fp8b128) and
             (w.mma_pf_gu_pipe != null and w.mma_pf_dn_pipe != null);
-        const use_mma_pf = (layer.ptrs != null) and
-            (w.mma_pf_gu_pipe != null and w.mma_pf_dn_pipe != null) and
+        const use_contig_nax_pf = (layer.contig != null) and
+            (w.fp4_mode == .mxfp4) and w.fp4_nax_pf and
+            (w.contig_nax_gu_pipe != null and w.contig_nax_dn_pipe != null) and
             (n_rows >= AFD_FP8_WIRE_MIN_ROWS) and
             (active_experts > 0) and
-            (npairs >= active_experts * @as(usize, w.mma_min_occ));
-        const tile_bm: u32 = if (use_q4_mma_pf) (if (w.q4_nax_pf) 64 else 16) else if (use_mma_pf) MMA_TILE_BM else GRP_TILE_BM;
+            (owned_pairs >= active_experts * @as(usize, w.mma_min_occ));
+        const has_ptrs_pf_pipes = if (layer.is_mxfp8)
+            (w.mxfp8_pipes != null)
+        else
+            (w.mma_pf_gu_pipe != null and w.mma_pf_dn_pipe != null);
+        const use_mma_pf = (layer.ptrs != null) and
+            has_ptrs_pf_pipes and
+            (n_rows >= AFD_FP8_WIRE_MIN_ROWS) and
+            (active_experts > 0) and
+            (owned_pairs >= active_experts * @as(usize, w.mma_min_occ));
+        const use_nax_tile = use_contig_nax_pf or (use_mma_pf and (if (layer.is_mxfp8) w.mxfp8_pipes.?.nax else w.fp4_nax_pf));
+        const tile_bm: u32 = if (use_q4_mma_pf)
+            (if (w.q4_nax_pf) 64 else 16)
+        else if (use_nax_tile)
+            64
+        else if (use_mma_pf)
+            MMA_TILE_BM
+        else
+            GRP_TILE_BM;
 
         const tiles_ptr: [*]GroupedTile = @ptrCast(@alignCast(base + pa.grp_tiles.off));
         const slots_ptr: [*]u32 = @ptrCast(@alignCast(base + pa.grp_slots.off));
-        const n_tiles = pso_spec.buildGroupedTilesFromCounts(
-            ids_ptr[0..npairs],
-            counts,
-            offsets,
-            cursor,
-            tiles_ptr,
-            slots_ptr,
-            tile_bm,
-        );
+        var cur: u32 = 0;
+        var n_tiles: u32 = 0;
+        for (0..e_count) |le| {
+            offsets[le] = cur;
+            const c = counts[le];
+            var off_e: u32 = 0;
+            while (off_e < c) : (off_e += tile_bm) {
+                const take = @min(tile_bm, c - off_e);
+                tiles_ptr[n_tiles] = .{ .expert = @intCast(le), .offset = cur + off_e, .count = take };
+                n_tiles += 1;
+            }
+            cur += c;
+        }
+        @memcpy(cursor, offsets);
+        for (0..npairs) |s| {
+            const eid = ids_ptr[s];
+            if (eid >= e_first and eid < e_last) {
+                const le = eid - e_first;
+                const pos = cursor[le];
+                slots_ptr[pos] = @intCast(s);
+                cursor[le] = pos + 1;
+            }
+        }
 
         const eff_scale_d: f32 = if (wts_prescaled) 1.0 else w.dims.routed_scale;
         const gargs: GroupedArgs = .{
             .hidden = w.dims.hidden,
             .inter = w.dims.inter,
-            .e_start = 0,
-            .e_count = w.dims.experts,
+            .e_start = e_first,
+            .e_count = e_count,
             .topk = w.dims.topk,
             .n_rows = n_rows,
             .n_tiles = n_tiles,
@@ -2663,12 +3859,14 @@ const Worker = struct {
             .scale_d = eff_scale_d,
             .act_limit = w.dims.act_limit,
             .act_alpha = w.dims.swiglu_alpha,
+            .gate_softcap = w.dims.mlp_gate_softcap,
+            .up_softcap = w.dims.mlp_up_softcap,
         };
         const fargs: FusedArgs = .{
             .hidden = w.dims.hidden,
             .inter = w.dims.inter,
-            .e_start = 0,
-            .e_count = w.dims.experts,
+            .e_start = e_first,
+            .e_count = e_count,
             .topk = w.dims.topk,
             .n_rows = n_rows,
             .scale_g = 1.0,
@@ -2676,161 +3874,167 @@ const Worker = struct {
             .scale_d = eff_scale_d,
         };
         const fp8_dims: [2]u32 = .{ n_rows, w.dims.hidden };
+        const y_dst = if (f32_out) pa.y_f32[bk] else pa.y[bk];
 
-        const pool = mtl.objc.Pool.push();
-        defer pool.pop();
+        w.submit_mu[0].lockUncancelable(w.io);
+        defer w.submit_mu[0].unlock(w.io);
+        w.disarmQueueLocked(0, false);
+        const cmd = w.queues[0].commandBuffer();
+        const e = cmd.compute(.serial);
+        ex.use(e, layer.backing());
 
-        var cmd: mtl.CommandBuffer = undefined;
-        {
-            w.submit_mu[0].lockUncancelable(w.io);
-            defer w.submit_mu[0].unlock(w.io);
-            cmd = w.queues[0].commandBuffer();
-            const e = cmd.compute(.serial);
-            ex.use(e, layer.backing());
+        if (fp8_wire) {
+            e.setPipeline(w.fp8_deq_pipe);
+            e.setBuffer(pa.fp8_in_scales[bk].buf, pa.fp8_in_scales[bk].off, 0);
+            e.setBuffer(pa.fp8_in_data[bk].buf, pa.fp8_in_data[bk].off, 1);
+            e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 2);
+            e.setValue(fp8_dims, 3);
+            e.dispatchGroups(mtl.Size.of((w.dims.hidden + 255) / 256, n_rows, 1), mtl.Size.of(256, 1, 1));
+        }
 
-            if (fp8_wire) {
-                e.setPipeline(w.fp8_deq_pipe);
-                e.setBuffer(pa.fp8_in_scales[bk].buf, pa.fp8_in_scales[bk].off, 0);
-                e.setBuffer(pa.fp8_in_data[bk].buf, pa.fp8_in_data[bk].off, 1);
-                e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 2);
-                e.setValue(fp8_dims, 3);
-                e.dispatchGroups(mtl.Size.of((w.dims.hidden + 255) / 256, n_rows, 1), mtl.Size.of(256, 1, 1));
-            }
+        if (n_tiles > 0) {
+            if (layer.ptrs) |ptrs_buf| {
+                if (use_mma_pf) {
+                    const pf_gu = if (layer.is_mxfp8) w.mxfp8_pipes.?.mma_pf_gu else w.mma_pf_gu_pipe.?;
+                    const pf_dn = if (layer.is_mxfp8) w.mxfp8_pipes.?.mma_pf_dn else w.mma_pf_dn_pipe.?;
+                    const bn_gu: u32 = if (use_nax_tile) 64 else 32;
+                    const bn_dn: u32 = if (use_nax_tile) 128 else 32;
+                    const tg_sz: u32 = if (use_nax_tile) 256 else 128;
 
-            if (n_tiles > 0) {
-                if (layer.ptrs) |ptrs_buf| {
-                    if (use_mma_pf) {
-                        e.setPipeline(w.mma_pf_gu_pipe.?);
-                        e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                        e.setBuffer(ptrs_buf, 0, 1);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
-                        e.setBuffer(pa.act.buf, pa.act.off, 4);
-                        e.setValue(gargs, 5);
-                        e.dispatchGroups(mtl.Size.of((w.dims.inter + 31) / 32, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                    e.setPipeline(pf_gu);
+                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                    e.setBuffer(ptrs_buf, 0, 1);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
+                    e.setBuffer(pa.act.buf, pa.act.off, 4);
+                    e.setValue(gargs, 5);
+                    e.dispatchGroups(mtl.Size.of((w.dims.inter + bn_gu - 1) / bn_gu, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
 
-                        e.setPipeline(w.mma_pf_dn_pipe.?);
-                        e.setBuffer(pa.act.buf, pa.act.off, 0);
-                        e.setBuffer(ptrs_buf, 0, 1);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
-                        e.setBuffer(pa.eout.buf, pa.eout.off, 4);
-                        e.setValue(gargs, 5);
-                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + 31) / 32, n_tiles, 1), mtl.Size.of(128, 1, 1));
-                    } else {
-                        e.setPipeline(w.ptrs_grp_gu_pipe);
-                        e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                        e.setBuffer(ptrs_buf, 0, 1);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
-                        e.setBuffer(pa.act.buf, pa.act.off, 4);
-                        e.setValue(gargs, 5);
-                        e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
-
-                        e.setPipeline(w.ptrs_grp_dn_pipe);
-                        e.setBuffer(pa.act.buf, pa.act.off, 0);
-                        e.setBuffer(ptrs_buf, 0, 1);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
-                        e.setBuffer(pa.eout.buf, pa.eout.off, 4);
-                        e.setValue(gargs, 5);
-                        const pf_dn_cols: u32 = if (w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
-                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + pf_dn_cols - 1) / pf_dn_cols, n_tiles, 1), mtl.Size.of(128, 1, 1));
-                    }
+                    e.setPipeline(pf_dn);
+                    e.setBuffer(pa.act.buf, pa.act.off, 0);
+                    e.setBuffer(ptrs_buf, 0, 1);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
+                    e.setBuffer(pa.eout.buf, pa.eout.off, 4);
+                    e.setValue(gargs, 5);
+                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + bn_dn - 1) / bn_dn, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
                 } else {
-                    const contig = layer.contig.?;
-                    if (use_q4_mma_pf) {
-                        // Phase-keyed Metal 4 NAX (BM=64, BN=64/128, TG=256 on M5+) or simdgroup MMA (BM=16, BN=32, TG=128 fallback) prefill
-                        const bn_gu: u32 = if (w.q4_nax_pf) 64 else 32;
-                        const bn_dn: u32 = if (w.q4_nax_pf) 128 else 32;
-                        const tg_sz: u32 = if (w.q4_nax_pf) 256 else 128;
-                        e.setPipeline(w.mma_pf_gu_pipe.?);
-                        e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                        e.setBuffer(contig.wg_buf, contig.wg_off, 1);
-                        e.setBuffer(contig.sg_buf, contig.sg_off, 2);
-                        e.setBuffer(contig.wu_buf, contig.wu_off, 3);
-                        e.setBuffer(contig.su_buf, contig.su_off, 4);
+                    const grp_gu = if (layer.is_mxfp8) w.mxfp8_pipes.?.ptrs_grp_gu else w.ptrs_grp_gu_pipe;
+                    const grp_dn = if (layer.is_mxfp8) w.mxfp8_pipes.?.ptrs_grp_dn else w.ptrs_grp_dn_pipe;
+                    e.setPipeline(grp_gu);
+                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                    e.setBuffer(ptrs_buf, 0, 1);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
+                    e.setBuffer(pa.act.buf, pa.act.off, 4);
+                    e.setValue(gargs, 5);
+                    e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
+
+                    e.setPipeline(grp_dn);
+                    e.setBuffer(pa.act.buf, pa.act.off, 0);
+                    e.setBuffer(ptrs_buf, 0, 1);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 2);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 3);
+                    e.setBuffer(pa.eout.buf, pa.eout.off, 4);
+                    e.setValue(gargs, 5);
+                    const pf_dn_cols: u32 = if (layer.is_mxfp8 or w.fp4_mode == .fp8b128 or w.fp4_mode == .bf16) 4 else 8;
+                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + pf_dn_cols - 1) / pf_dn_cols, n_tiles, 1), mtl.Size.of(128, 1, 1));
+                }
+            } else {
+                const contig = layer.contig.?;
+                if (use_q4_mma_pf or use_contig_nax_pf) {
+                    const bn_gu: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 64 else 32;
+                    const bn_dn: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 128 else 32;
+                    const tg_sz: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 256 else 128;
+                    e.setPipeline(if (use_contig_nax_pf) w.contig_nax_gu_pipe.? else w.mma_pf_gu_pipe.?);
+                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                    e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                    e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                    e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                    e.setBuffer(contig.su_buf, contig.su_off, 4);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
+                    e.setBuffer(pa.act.buf, pa.act.off, 7);
+                    e.setValue(gargs, 8);
+                    e.dispatchGroups(mtl.Size.of((w.dims.inter + bn_gu - 1) / bn_gu, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+
+                    e.setPipeline(if (use_contig_nax_pf) w.contig_nax_dn_pipe.? else w.mma_pf_dn_pipe.?);
+                    e.setBuffer(pa.act.buf, pa.act.off, 0);
+                    e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                    e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
+                    e.setBuffer(pa.eout.buf, pa.eout.off, 5);
+                    e.setValue(gargs, 6);
+                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + bn_dn - 1) / bn_dn, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+                } else {
+                    // 1. Grouped gate + up + activation
+                    e.setPipeline(w.grp_gu_pipe);
+                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                    e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                    e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                    e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                    e.setBuffer(contig.su_buf, contig.su_off, 4);
+                    if (w.fp4_mode == .nvfp4) {
+                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 5);
+                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 6);
+                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 7);
+                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 8);
+                        e.setBuffer(pa.act.buf, pa.act.off, 9);
+                        e.setValue(gargs, 10);
+                    } else {
                         e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
                         e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
                         e.setBuffer(pa.act.buf, pa.act.off, 7);
                         e.setValue(gargs, 8);
-                        e.dispatchGroups(mtl.Size.of((w.dims.inter + bn_gu - 1) / bn_gu, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+                    }
+                    e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
 
-                        e.setPipeline(w.mma_pf_dn_pipe.?);
-                        e.setBuffer(pa.act.buf, pa.act.off, 0);
-                        e.setBuffer(contig.wd_buf, contig.wd_off, 1);
-                        e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                    // 2. Grouped down_proj
+                    e.setPipeline(w.grp_dn_pipe);
+                    e.setBuffer(pa.act.buf, pa.act.off, 0);
+                    e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                    e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                    if (w.fp4_mode == .nvfp4) {
+                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 3);
+                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 4);
+                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 5);
+                        e.setBuffer(pa.eout.buf, pa.eout.off, 6);
+                        e.setValue(gargs, 7);
+                    } else {
                         e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
                         e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
                         e.setBuffer(pa.eout.buf, pa.eout.off, 5);
                         e.setValue(gargs, 6);
-                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + bn_dn - 1) / bn_dn, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
-                    } else {
-                        // 1. Grouped gate + up + activation
-                        e.setPipeline(w.grp_gu_pipe);
-                        e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                        e.setBuffer(contig.wg_buf, contig.wg_off, 1);
-                        e.setBuffer(contig.sg_buf, contig.sg_off, 2);
-                        e.setBuffer(contig.wu_buf, contig.wu_off, 3);
-                        e.setBuffer(contig.su_buf, contig.su_off, 4);
-                        if (w.fp4_mode == .nvfp4) {
-                            e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 5);
-                            e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 6);
-                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 7);
-                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 8);
-                            e.setBuffer(pa.act.buf, pa.act.off, 9);
-                            e.setValue(gargs, 10);
-                        } else {
-                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
-                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
-                            e.setBuffer(pa.act.buf, pa.act.off, 7);
-                            e.setValue(gargs, 8);
-                        }
-                        e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
-
-                        // 2. Grouped down_proj
-                        e.setPipeline(w.grp_dn_pipe);
-                        e.setBuffer(pa.act.buf, pa.act.off, 0);
-                        e.setBuffer(contig.wd_buf, contig.wd_off, 1);
-                        e.setBuffer(contig.sd_buf, contig.sd_off, 2);
-                        if (w.fp4_mode == .nvfp4) {
-                            e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 3);
-                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 4);
-                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 5);
-                            e.setBuffer(pa.eout.buf, pa.eout.off, 6);
-                            e.setValue(gargs, 7);
-                        } else {
-                            e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
-                            e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
-                            e.setBuffer(pa.eout.buf, pa.eout.off, 5);
-                            e.setValue(gargs, 6);
-                        }
-                        e.dispatchGroups(mtl.Size.of((w.dims.hidden + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
                     }
+                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
                 }
             }
-
-            // 3. Deterministic weighted topk combine -> y[bk]
-            e.setPipeline(w.grp_comb_pipe);
-            e.setBuffer(pa.eout.buf, pa.eout.off, 0);
-            e.setBuffer(pa.ids[bk].buf, pa.ids[bk].off, 1);
-            e.setBuffer(pa.wts[bk].buf, pa.wts[bk].off, 2);
-            e.setBuffer(pa.y[bk].buf, pa.y[bk].off, 3);
-            e.setValue(fargs, 4);
-            e.dispatchGroups(mtl.Size.of((w.dims.hidden + 255) / 256, n_rows, 1), mtl.Size.of(256, 1, 1));
-
-            if (fp8_wire) {
-                e.setPipeline(w.fp8_q_pipe);
-                e.setBuffer(pa.y[bk].buf, pa.y[bk].off, 0);
-                e.setBuffer(pa.fp8_out_scales[bk].buf, pa.fp8_out_scales[bk].off, 1);
-                e.setBuffer(pa.fp8_out_data[bk].buf, pa.fp8_out_data[bk].off, 2);
-                e.setValue(fp8_dims, 3);
-                e.dispatchGroups(mtl.Size.of(1, n_rows, 1), mtl.Size.of(256, 1, 1));
-            }
-
-            e.end();
-            cmd.commit();
         }
+
+        // 3. Deterministic weighted topk combine (with optional per-expert RMSNorm) -> y_dst
+        w.encodeCombine(e, layer, pa.eout, pa.slot_rstd, pa.ids[bk], pa.wts[bk], y_dst, fargs, n_rows, f32_out);
+
+        if (fp8_wire and !f32_out) {
+            e.setPipeline(w.fp8_q_pipe);
+            e.setBuffer(pa.y[bk].buf, pa.y[bk].off, 0);
+            e.setBuffer(pa.fp8_out_scales[bk].buf, pa.fp8_out_scales[bk].off, 1);
+            e.setBuffer(pa.fp8_out_data[bk].buf, pa.fp8_out_data[bk].off, 2);
+            e.setValue(fp8_dims, 3);
+            e.dispatchGroups(mtl.Size.of(1, n_rows, 1), mtl.Size.of(256, 1, 1));
+        }
+
+        e.end();
+        cmd.commit();
+        return cmd;
+    }
+
+    /// Execute prefill routed MoE (`n_rows > 32`) via grouped-by-expert Metal 4 NAX/MMA/FP4 kernels
+    /// with optional fused FP8 E4M3FN wire dequant/quant and per-expert RMSNorm combine.
+    fn execPrefillGrouped(w: *Worker, layer_id: u32, bk: usize, n_rows: u32, fp8_wire: bool, wts_prescaled: bool, f32_out: bool) !u32 {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cmd = try w.commitPrefillGrouped(layer_id, bk, n_rows, fp8_wire, wts_prescaled, f32_out);
         const t0 = nowNs();
         cmd.wait();
         const elapsed_us: u32 = @intCast((nowNs() - t0) / 1000);
@@ -2864,6 +4068,7 @@ const Worker = struct {
 
         w.submit_mu[0].lockUncancelable(w.io);
         defer w.submit_mu[0].unlock(w.io);
+        w.disarmQueueLocked(0, false);
         const cmd = w.queues[0].commandBuffer();
         const e = cmd.compute(.serial);
         ex.use(e, layer.backing());
@@ -2950,7 +4155,7 @@ const Worker = struct {
                 @memset(base[pa.y[bk].off .. pa.y[bk].off + total_elems * 2], 0);
                 return 0;
             }
-            return w.execPrefillXmma(layer_id, bk, n_rows, false);
+            return w.execPrefillLocal(layer_id, bk, n_rows, false, wts_prescaled, false);
         }
 
         // Use dedicated prefill lane (lane 2, 60 KiB slots) if negotiated, else lock lane 0
@@ -2991,7 +4196,7 @@ const Worker = struct {
         var local_cmd: ?mtl.CommandBuffer = null;
         var t_gpu0: u64 = 0;
         if (has_local) {
-            local_cmd = w.commitPrefillXmma(layer_id, bk, n_rows, true) catch |err| {
+            local_cmd = w.commitPrefillLocalAsync(layer_id, bk, n_rows, wts_prescaled, true) catch |err| {
                 // Request chunks are already in flight on `lane`; fail fabric fast so the lane cannot desync.
                 fab.markDead();
                 return err;
@@ -3021,7 +4226,7 @@ const Worker = struct {
 
         var local_gpu_us: u32 = 0;
         if (local_cmd) |cmd| {
-            cmd.wait();
+            _ = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
             const wait_us: u32 = elapsedUsU32(t_gpu0);
             if (cmd.status() == .@"error") {
                 if (cmd.failure()) |msg| {
@@ -3086,6 +4291,7 @@ const Worker = struct {
         {
             w.submit_mu[0].lockUncancelable(w.io);
             defer w.submit_mu[0].unlock(w.io);
+            w.disarmQueueLocked(0, false);
             cmd = w.queues[0].commandBuffer();
             const e = cmd.compute(.serial);
             e.setPipeline(w.fp8_deq_pipe);
@@ -3109,6 +4315,7 @@ const Worker = struct {
         {
             w.submit_mu[0].lockUncancelable(w.io);
             defer w.submit_mu[0].unlock(w.io);
+            w.disarmQueueLocked(0, false);
             cmd = w.queues[0].commandBuffer();
             const e = cmd.compute(.serial);
             e.setPipeline(w.fp8_q_pipe);
@@ -3123,6 +4330,27 @@ const Worker = struct {
         cmd.wait();
     }
 
+    fn commitPrefillLocalAsync(w: *Worker, layer_id: u32, bk: usize, n_rows: u32, wts_prescaled: bool, f32_out: bool) !mtl.CommandBuffer {
+        if (w.layers[layer_id]) |layer| {
+            if (layer.ptrs != null or (w.grouped_prefill and layer.contig != null)) {
+                return w.commitPrefillGrouped(layer_id, bk, n_rows, false, wts_prescaled, f32_out);
+            }
+        }
+        return w.commitPrefillXmma(layer_id, bk, n_rows, f32_out);
+    }
+
+    fn execPrefillLocal(w: *Worker, layer_id: u32, bk: usize, n_rows: u32, fp8_wire: bool, wts_prescaled: bool, f32_out: bool) !u32 {
+        if (w.layers[layer_id]) |layer| {
+            if (layer.ptrs != null or (w.grouped_prefill and layer.contig != null)) {
+                return w.execPrefillGrouped(layer_id, bk, n_rows, fp8_wire, wts_prescaled, f32_out);
+            }
+        }
+        if (fp8_wire) try w.runFp8WireDeq(bk, n_rows);
+        const gpu_us = try w.execPrefillXmma(layer_id, bk, n_rows, f32_out);
+        if (fp8_wire and !f32_out) try w.runFp8WireQuant(bk, n_rows);
+        return gpu_us;
+    }
+
     fn execPrefill(w: *Worker, layer_id: u32, bk: usize, n_rows: u32, fp8_wire: bool, wts_prescaled: bool) !u32 {
         if (w.ep.world == 2 and w.ep.rank == 0) {
             if (fp8_wire) try w.runFp8WireDeq(bk, n_rows);
@@ -3130,17 +4358,7 @@ const Worker = struct {
             if (fp8_wire) try w.runFp8WireQuant(bk, n_rows);
             return gpu_us;
         }
-        if (w.grouped_prefill) {
-            if (w.layers[layer_id]) |layer| {
-                if (layer.ptrs != null or layer.contig != null) {
-                    return w.execPrefillGrouped(layer_id, bk, n_rows, fp8_wire, wts_prescaled);
-                }
-            }
-        }
-        if (fp8_wire) try w.runFp8WireDeq(bk, n_rows);
-        const gpu_us = try w.execPrefillXmma(layer_id, bk, n_rows, false);
-        if (fp8_wire) try w.runFp8WireQuant(bk, n_rows);
-        return gpu_us;
+        return w.execPrefillLocal(layer_id, bk, n_rows, fp8_wire, wts_prescaled, false);
     }
 
     fn buildAfd3Health(w: *Worker) Afd3HealthResp {
@@ -3270,9 +4488,11 @@ const Worker = struct {
                 w.dims.swiglu_alpha,
             },
         ) catch return "{}";
+        var hop_buf: [512]u8 = undefined;
+        const hop_frag = w.hop_stats.formatJsonFragment(&hop_buf);
         const p3 = std.fmt.bufPrint(
             buf[p1.len + p2.len ..],
-            ",\"ep_world\":{d},\"ep_rank\":{d},\"ep_first\":{d},\"ep_last\":{d},\"ep_transport\":\"{s}\",\"ep_peer_rtt_p50_us\":{s},\"ep_peer_bw_GB_s\":{s},\"link_topology\":\"{s}\",\"rdma_links\":{d},\"rdma_lanes\":{d},\"rdma_devs\":\"{s}\",\"ep_rpc_calls\":{d},\"rdma_avg_us\":{d:.2},\"peer_gpu_avg_us\":{d:.2},\"load_bytes_loaded\":{d},\"load_bytes_total\":{d},\"load_elapsed_ms\":{d}}}",
+            ",\"ep_world\":{d},\"ep_rank\":{d},\"ep_first\":{d},\"ep_last\":{d},\"ep_transport\":\"{s}\",\"ep_peer_rtt_p50_us\":{s},\"ep_peer_bw_GB_s\":{s},\"link_topology\":\"{s}\",\"rdma_links\":{d},\"rdma_lanes\":{d},\"rdma_devs\":\"{s}\",\"ep_rpc_calls\":{d},\"rdma_avg_us\":{d:.2},\"peer_gpu_avg_us\":{d:.2},\"load_bytes_loaded\":{d},\"load_bytes_total\":{d},\"load_elapsed_ms\":{d},\"h2_spin_wait_us\":{d},\"h2_spin_recv_us\":{d},\"h2_prearm_enabled\":{}{s}}}",
             .{
                 w.ep.world,
                 w.ep.rank,
@@ -3291,6 +4511,10 @@ const Worker = struct {
                 w.load_bytes_loaded,
                 w.load_bytes_total,
                 w.load_progress_ms,
+                w.spin_wait_us,
+                w.spin_recv_us,
+                w.prearm_enabled,
+                hop_frag,
             },
         ) catch return "{}";
         return buf[0 .. p1.len + p2.len + p3.len];
@@ -3344,6 +4568,7 @@ const Worker = struct {
         w.total_rdma_us = 0;
         w.total_peer_gpu_us = 0;
         w.ep_rpc_calls = 0;
+        w.hop_stats.reset();
     }
 
     fn decompressZstdRows(w: *Worker, bank: u32, payload: []const u8, n_rows: u32, dst: [*]u8) !void {
@@ -3445,9 +4670,26 @@ const Worker = struct {
         while (!w.stop.load(.acquire)) {
             _ = std.c.nanosleep(&ts, null);
             if (w.stop.load(.acquire)) break;
+            // Disarm any stale pre-armed command buffer (> 50 ms) on secondary queue too,
+            // bounding GPU event wait lifetime even under a mid-frame stalled peer.
+            if (w.dual_queue) {
+                w.submit_mu[1].lockUncancelable(w.io);
+                if (w.armed[1].active and (nowNs() -| w.armed[1].armed_at_ns) >= 50_000_000) {
+                    w.disarmQueueLocked(1, false);
+                }
+                w.submit_mu[1].unlock(w.io);
+            }
             if (w.resident) |*res| {
                 w.submit_mu[0].lockUncancelable(w.io);
                 defer w.submit_mu[0].unlock(w.io);
+                if (w.armed[0].active) {
+                    if ((nowNs() -| w.armed[0].armed_at_ns) >= 50_000_000) {
+                        w.disarmQueueLocked(0, false);
+                    } else {
+                        // Live pre-arm in flight: never queue a keepalive commit behind the gate.
+                        continue;
+                    }
+                }
                 var t = res.target();
                 mtl.keepalive.Target.tick(&t);
             }
@@ -3654,12 +4896,12 @@ fn recvHdrIdleAware(fd: c_int, dst: []u8, authed: bool, auth_deadline_ns: ?u64, 
     }
 }
 
-fn drainExact(fd: c_int, n_bytes: usize) !void {
+fn drainExactReader(reader: *common_hop.ConnReader, n_bytes: usize) !void {
     var sink: [16384]u8 = undefined;
     var rem = n_bytes;
     while (rem > 0) {
         const take = @min(rem, sink.len);
-        try recvAll(fd, sink[0..take]);
+        _ = try reader.recvExact(sink[0..take]);
         rem -= take;
     }
 }
@@ -3686,7 +4928,7 @@ fn sendBenchProbeStatus(fd: c_int, reply_magic: u32, seq_id: u32, status: u32) !
 /// 4 MiB frame cap (`AFD_STATUS_INVALID_REQ`), `active_rpcs > 0 || idle < 5s` live-traffic
 /// guard (`AFD_STATUS_BUSY`), and single-buffer atomic try-lock (`AFD_STATUS_BUSY`).
 fn handleBenchProbeOp(
-    fd: c_int,
+    reader: *common_hop.ConnReader,
     reply_magic: u32,
     hdr: WireHdr,
     has_auth_token: bool,
@@ -3695,10 +4937,11 @@ fn handleBenchProbeOp(
     probe_busy: *std.atomic.Value(bool),
     probe_scratch: []u8,
 ) !void {
+    const fd = reader.fd;
     const max_frame_payload: u32 = @sizeOf(BenchProbeReq) + AFD_MAX_BENCH_PROBE_BYTES;
     if (hdr.payload_len < @sizeOf(BenchProbeReq) or hdr.payload_len > max_frame_payload) {
         if (hdr.payload_len > 0 and hdr.payload_len <= AFD_MAX_CTRL_PAYLOAD) {
-            drainExact(fd, hdr.payload_len) catch {};
+            drainExactReader(reader, hdr.payload_len) catch {};
         }
         sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INVALID_REQ) catch {};
         return error.BenchProbeFramingViolation;
@@ -3706,7 +4949,7 @@ fn handleBenchProbeOp(
 
     const t_recv0 = nowNs();
     var req: BenchProbeReq = undefined;
-    try recvAll(fd, std.mem.asBytes(&req));
+    _ = try reader.recvExact(std.mem.asBytes(&req));
     const trailing_bytes: usize = hdr.payload_len - @sizeOf(BenchProbeReq);
 
     if (req.tx_bytes > AFD_MAX_BENCH_PROBE_BYTES or trailing_bytes != req.tx_bytes) {
@@ -3719,41 +4962,41 @@ fn handleBenchProbeOp(
         req.rx_bytes > AFD_MAX_BENCH_PROBE_BYTES or
         (req.flags & ~@as(u32, AFD_BENCH_PROBE_FLAG_TOUCH)) != 0)
     {
-        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        if (req.tx_bytes > 0) try drainExactReader(reader, req.tx_bytes);
         try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INVALID_REQ);
         return;
     }
 
     // Never allow amplification under --unsafe-no-auth (auth_token == null)
     if (!has_auth_token) {
-        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        if (req.tx_bytes > 0) try drainExactReader(reader, req.tx_bytes);
         try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_UNAUTHORIZED);
         return;
     }
 
     // Live-traffic idle guard (active_rpcs > 0 or within 5s of last_rpc_ns)
     if (!common_wire.isBenchProbeIdle(active_rpcs.load(.acquire), last_rpc_ns.load(.acquire), nowNs())) {
-        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        if (req.tx_bytes > 0) try drainExactReader(reader, req.tx_bytes);
         try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_BUSY);
         return;
     }
 
     // Atomic single-buffer try-lock (zero per-connection heap growth)
     if (probe_busy.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
-        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        if (req.tx_bytes > 0) try drainExactReader(reader, req.tx_bytes);
         try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_BUSY);
         return;
     }
     defer probe_busy.store(false, .release);
 
     if (probe_scratch.len < AFD_MAX_BENCH_PROBE_BYTES) {
-        if (req.tx_bytes > 0) try drainExact(fd, req.tx_bytes);
+        if (req.tx_bytes > 0) try drainExactReader(reader, req.tx_bytes);
         try sendBenchProbeStatus(fd, reply_magic, hdr.seq_id, AFD_STATUS_INTERNAL_ERR);
         return;
     }
 
     if (req.tx_bytes > 0) {
-        try recvAll(fd, probe_scratch[0..req.tx_bytes]);
+        _ = try reader.recvExact(probe_scratch[0..req.tx_bytes]);
     }
 
     const resp_rx: u32 = switch (req.probe_kind) {
@@ -3799,7 +5042,7 @@ fn handleBenchProbeOp(
 /// Shared selector-scoped `AFD_OP_TUNING_DIGEST` handler.
 fn handleTuningDigestOp(
     a: Allocator,
-    fd: c_int,
+    reader: *common_hop.ConnReader,
     reply_magic: u32,
     hdr: WireHdr,
     rx_buf: *std.ArrayList(u8),
@@ -3807,6 +5050,7 @@ fn handleTuningDigestOp(
     host_info: *const common_stats.HostTelemetry,
     fallback_dram_floor: f64,
 ) !void {
+    const fd = reader.fd;
     if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) {
         const rh_err: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_ERR, .flags = 0, .seq_id = hdr.seq_id, .payload_len = 0 };
         sendAll(fd, std.mem.asBytes(&rh_err)) catch {};
@@ -3814,7 +5058,7 @@ fn handleTuningDigestOp(
     }
     if (hdr.payload_len > 0) {
         try rx_buf.resize(a, hdr.payload_len);
-        try recvAll(fd, rx_buf.items[0..hdr.payload_len]);
+        _ = try reader.recvExact(rx_buf.items[0..hdr.payload_len]);
     }
     const raw_sel = if (hdr.payload_len > 0) rx_buf.items[0..hdr.payload_len] else "";
     const sel = common_wire.parseTuningDigestSelector(raw_sel) catch {
@@ -3855,6 +5099,7 @@ fn handleTuningDigestOp(
 
 fn handleTcpConn(w: *Worker, fd: c_int) void {
     defer {
+        w.disarmAll();
         _ = std.c.close(fd);
         _ = w.active_conns.fetchSub(1, .acq_rel);
     }
@@ -3890,10 +5135,23 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
     if (authed) {
         _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv_io, @sizeOf(std.c.timeval));
     }
+    var reader = common_hop.ConnReader.init(fd);
 
     while (!w.stop.load(.acquire)) {
         var hdr: WireHdr = undefined;
-        recvHdrIdleAware(fd, std.mem.asBytes(&hdr), authed, auth_deadline_ns, &w.stop) catch break;
+        const t_hdr0 = nowNs();
+        reader.recvHdrAdaptive(
+            std.mem.asBytes(&hdr),
+            authed,
+            auth_deadline_ns,
+            &w.stop,
+            w.last_rpc_ns.load(.acquire),
+            w.spin_recv_us,
+            w.spin_recv_window_ns,
+            &w.hop_stats,
+            w,
+        ) catch break;
+        const t_hdr1 = nowNs();
         if (hdr.magic != AFD_WIRE_MAGIC and hdr.magic != AFD3_WIRE_MAGIC) {
             std.log.err("afd_moe_worker: bad wire magic 0x{x}", .{hdr.magic});
             break;
@@ -3907,7 +5165,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             }
             if (hdr.payload_len > 0) {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
-                recvAllDeadline(fd, rx_buf.items[0..hdr.payload_len], if (authed) null else auth_deadline_ns) catch break;
+                reader.recvExactDeadline(rx_buf.items[0..hdr.payload_len], if (authed) null else auth_deadline_ns) catch break;
             }
             const got_tok = if (hdr.payload_len > 0) rx_buf.items[0..hdr.payload_len] else "";
             const ok = if (w.auth_token) |exp| constantTimeTokenEql(exp, got_tok) else true;
@@ -3944,7 +5202,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
             if (hdr.payload_len > 0) {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
-                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+                _ = reader.recvExact(rx_buf.items[0..hdr.payload_len]) catch break;
             }
             if (reply_magic == AFD3_WIRE_MAGIC) {
                 const resp3 = w.buildAfd3Health();
@@ -3961,7 +5219,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
             if (hdr.payload_len > 0) {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
-                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+                _ = reader.recvExact(rx_buf.items[0..hdr.payload_len]) catch break;
             }
             const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_PING, .flags = 0, .seq_id = hdr.seq_id, .payload_len = hdr.payload_len };
             sendAll(fd, std.mem.asBytes(&rh)) catch break;
@@ -3970,7 +5228,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
             if (hdr.payload_len > 0) {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
-                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+                _ = reader.recvExact(rx_buf.items[0..hdr.payload_len]) catch break;
             }
             w.resetStats();
             if (reply_magic == AFD3_WIRE_MAGIC) {
@@ -3986,7 +5244,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
             if (hdr.payload_len > 0) {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
-                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+                _ = reader.recvExact(rx_buf.items[0..hdr.payload_len]) catch break;
             }
             var info = w.buildModelInfo();
             if (w.auth_token != null) info.cap_flags |= AFD_CAP_AUTH_REQUIRED | AFD_CAP_BENCH_PROBE;
@@ -3997,16 +5255,16 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             if (hdr.payload_len > AFD_MAX_CTRL_PAYLOAD) break;
             if (hdr.payload_len > 0) {
                 rx_buf.resize(w.a, hdr.payload_len) catch break;
-                recvAll(fd, rx_buf.items[0..hdr.payload_len]) catch break;
+                _ = reader.recvExact(rx_buf.items[0..hdr.payload_len]) catch break;
             }
-            var jbuf: [4096]u8 = undefined;
+            var jbuf: [8192]u8 = undefined;
             const json_bytes = w.buildWorkerInfoJson(fd, &jbuf);
             const rh: WireHdr = .{ .magic = reply_magic, .op = AFD_OP_WORKER_INFO, .flags = 0, .seq_id = hdr.seq_id, .payload_len = @intCast(json_bytes.len) };
             sendAll(fd, std.mem.asBytes(&rh)) catch break;
             sendAll(fd, json_bytes) catch break;
         } else if (hdr.op == AFD_OP_BENCH_PROBE) {
             handleBenchProbeOp(
-                fd,
+                &reader,
                 reply_magic,
                 hdr,
                 w.auth_token != null,
@@ -4018,7 +5276,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
         } else if (hdr.op == AFD_OP_TUNING_DIGEST) {
             handleTuningDigestOp(
                 w.a,
-                fd,
+                &reader,
                 reply_magic,
                 hdr,
                 &rx_buf,
@@ -4057,7 +5315,10 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             }
             if (hdr.payload_len < @sizeOf(MoeReqMeta)) break;
             var meta: MoeReqMeta = undefined;
-            recvAll(fd, std.mem.asBytes(&meta)) catch break;
+            const coalesced_meta = reader.recvExact(std.mem.asBytes(&meta)) catch break;
+            if (coalesced_meta) {
+                _ = w.hop_stats.coalesced_hdr_meta_hits.fetchAdd(1, .monotonic);
+            }
             const rem_len: usize = hdr.payload_len - @sizeOf(MoeReqMeta);
             const n_rows = meta.n_rows;
             const layer_id: u32 = meta.layer_id;
@@ -4067,6 +5328,9 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 break;
             }
             const mb: u32 = meta.mb_id;
+            if (mb != 0 and !w.seen_multi_mb.load(.monotonic)) {
+                w.seen_multi_mb.store(true, .release);
+            }
 
             const n_pairs: usize = @as(usize, n_rows) * w.dims.topk;
             const ids_b: usize = n_pairs * 4;
@@ -4103,11 +5367,11 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                     if (is_zstd) {
                         const comp_len = wire_safety.computeCompLen(rem_len, ids_b + wts_b, x_raw_b + 65536) catch break;
                         rx_buf.resize(w.a, comp_len) catch break;
-                        readv3All(fd, base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], rx_buf.items[0..comp_len]) catch break;
+                        reader.readv3All(base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], rx_buf.items[0..comp_len]) catch break;
                         w.decompressZstdRows(mb, rx_buf.items[0..comp_len], n_rows, base + ar.x.off) catch break;
                     } else {
                         if (rem_len != ids_b + wts_b + x_raw_b) break;
-                        readv3All(fd, base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], base[ar.x.off .. ar.x.off + x_raw_b]) catch break;
+                        reader.readv3All(base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], base[ar.x.off .. ar.x.off + x_raw_b]) catch break;
                     }
                     const dec_ids: [*]const u32 = @ptrCast(@alignCast(base + ar.ids.off));
                     wire_safety.validateExpertIds(dec_ids, n_pairs, w.dims.experts) catch {
@@ -4155,11 +5419,11 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                     if (is_zstd) {
                         const comp_len = wire_safety.computeCompLen(rem_len, ids_b + wts_b, x_raw_b + 65536) catch break;
                         rx_buf.resize(w.a, comp_len) catch break;
-                        readv3All(fd, base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], rx_buf.items[0..comp_len]) catch break;
+                        reader.readv3All(base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], rx_buf.items[0..comp_len]) catch break;
                         w.decompressZstdRows(mb, rx_buf.items[0..comp_len], n_rows, base + pa.x[bk].off) catch break;
                     } else {
                         if (rem_len != ids_b + wts_b + x_raw_b) break;
-                        readv3All(fd, base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.x[bk].off .. pa.x[bk].off + x_raw_b]) catch break;
+                        reader.readv3All(base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.x[bk].off .. pa.x[bk].off + x_raw_b]) catch break;
                     }
                     const pf_ids: [*]const u32 = @ptrCast(@alignCast(base + pa.ids[bk].off));
                     wire_safety.validateExpertIds(pf_ids, n_pairs, w.dims.experts) catch {
@@ -4216,68 +5480,86 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 // Fast zero-copy direct readv into Metal shared decode arena for this microbatch!
                 // Decode (n_rows <= 32) is ALWAYS raw BF16 bit-exact!
                 if (n_rows > MAX_DECODE_ROWS) break;
-                w.mb_mu[mb].lockUncancelable(w.io);
-                defer w.mb_mu[mb].unlock(w.io);
-                const ar = &w.decode_arenas[mb];
-                const base = ar.buf.contents();
-                if (is_zstd) {
-                    const comp_len = rem_len - ids_b - wts_b;
-                    if (comp_len == 0 or comp_len > x_raw_b + 65536) {
-                        std.log.err("afd_moe_worker: bad zstd comp_len={d} (x_raw_b={d})", .{ comp_len, x_raw_b });
-                        break;
+                const t_body0 = nowNs();
+                var t_exec0: u64 = 0;
+                var t_send0: u64 = 0;
+                var t_send1: u64 = 0;
+                {
+                    w.mb_mu[mb].lockUncancelable(w.io);
+                    defer w.mb_mu[mb].unlock(w.io);
+                    const ar = &w.decode_arenas[mb];
+                    const base = ar.buf.contents();
+                    if (is_zstd) {
+                        const comp_len = rem_len - ids_b - wts_b;
+                        if (comp_len == 0 or comp_len > x_raw_b + 65536) {
+                            std.log.err("afd_moe_worker: bad zstd comp_len={d} (x_raw_b={d})", .{ comp_len, x_raw_b });
+                            break;
+                        }
+                        rx_buf.resize(w.a, comp_len) catch |err| {
+                            std.log.err("afd_moe_worker: rx_buf resize failed: {s}", .{@errorName(err)});
+                            break;
+                        };
+                        reader.readv3All(base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], rx_buf.items[0..comp_len]) catch |err| {
+                            std.log.err("afd_moe_worker: decode zstd readv3All failed: {s}", .{@errorName(err)});
+                            break;
+                        };
+                        w.decompressZstdRows(mb, rx_buf.items[0..comp_len], n_rows, base + ar.x.off) catch |err| {
+                            std.log.err("afd_moe_worker: decode decompressZstdRows failed: {s}", .{@errorName(err)});
+                            break;
+                        };
+                    } else {
+                        if (rem_len != ids_b + wts_b + x_raw_b) {
+                            std.log.err("afd_moe_worker: decode rem_len={d} != expected {d}", .{ rem_len, ids_b + wts_b + x_raw_b });
+                            break;
+                        }
+                        reader.readv3All(base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], base[ar.x.off .. ar.x.off + x_raw_b]) catch |err| {
+                            std.log.err("afd_moe_worker: decode readv3All failed: {s}", .{@errorName(err)});
+                            break;
+                        };
                     }
-                    rx_buf.resize(w.a, comp_len) catch |err| {
-                        std.log.err("afd_moe_worker: rx_buf resize failed: {s}", .{@errorName(err)});
+                    const dec_ids: [*]const u32 = @ptrCast(@alignCast(base + ar.ids.off));
+                    wire_safety.validateExpertIds(dec_ids, n_pairs, w.dims.experts) catch {
+                        std.log.err("afd_moe_worker: out-of-range expert id in decode MOE_REQ (experts={d})", .{w.dims.experts});
                         break;
                     };
-                    readv3All(fd, base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], rx_buf.items[0..comp_len]) catch |err| {
-                        std.log.err("afd_moe_worker: decode zstd readv3All failed: {s}", .{@errorName(err)});
+
+                    t_exec0 = nowNs();
+                    const before_metal = w.device.allocated();
+                    const gpu_us = w.execDecode(layer_id, mb, n_rows, wts_prescaled) catch |err| {
+                        std.log.err("afd_moe_worker: execDecode L{d} rows={d} failed: {s}", .{ layer_id, n_rows, @errorName(err) });
                         break;
                     };
-                    w.decompressZstdRows(mb, rx_buf.items[0..comp_len], n_rows, base + ar.x.off) catch |err| {
-                        std.log.err("afd_moe_worker: decode decompressZstdRows failed: {s}", .{@errorName(err)});
-                        break;
+                    t_send0 = nowNs();
+                    const wall_us: u32 = elapsedUsU32(wall_t0);
+
+                    const rmeta: MoeRespMeta = .{
+                        .layer_id = meta.layer_id,
+                        .mb_id = meta.mb_id,
+                        .n_rows = n_rows,
+                        .status = 0,
+                        .mac_gpu_us = gpu_us,
+                        .mac_wall_us = wall_us,
                     };
-                } else {
-                    if (rem_len != ids_b + wts_b + x_raw_b) {
-                        std.log.err("afd_moe_worker: decode rem_len={d} != expected {d}", .{ rem_len, ids_b + wts_b + x_raw_b });
-                        break;
-                    }
-                    readv3All(fd, base[ar.ids.off .. ar.ids.off + ids_b], base[ar.wts.off .. ar.wts.off + wts_b], base[ar.x.off .. ar.x.off + x_raw_b]) catch |err| {
-                        std.log.err("afd_moe_worker: decode readv3All failed: {s}", .{@errorName(err)});
-                        break;
+                    const rh: WireHdr = .{
+                        .magic = reply_magic,
+                        .op = AFD_OP_MOE_RESP,
+                        .flags = 0,
+                        .seq_id = hdr.seq_id,
+                        .payload_len = @intCast(@sizeOf(MoeRespMeta) + x_raw_b),
                     };
+                    writev3All(fd, std.mem.asBytes(&rh), std.mem.asBytes(&rmeta), base[ar.y.off .. ar.y.off + x_raw_b]) catch break;
+                    t_send1 = nowNs();
+                    w.recordPass(before_metal, n_rows, gpu_us, wall_us) catch break;
                 }
-                const dec_ids: [*]const u32 = @ptrCast(@alignCast(base + ar.ids.off));
-                wire_safety.validateExpertIds(dec_ids, n_pairs, w.dims.experts) catch {
-                    std.log.err("afd_moe_worker: out-of-range expert id in decode MOE_REQ (experts={d})", .{w.dims.experts});
-                    break;
-                };
-
-                const before_metal = w.device.allocated();
-                const gpu_us = w.execDecode(layer_id, mb, n_rows, wts_prescaled) catch |err| {
-                    std.log.err("afd_moe_worker: execDecode L{d} rows={d} failed: {s}", .{ layer_id, n_rows, @errorName(err) });
-                    break;
-                };
-                const wall_us: u32 = elapsedUsU32(wall_t0);
-
-                const rmeta: MoeRespMeta = .{
-                    .layer_id = meta.layer_id,
-                    .mb_id = meta.mb_id,
-                    .n_rows = n_rows,
-                    .status = 0,
-                    .mac_gpu_us = gpu_us,
-                    .mac_wall_us = wall_us,
-                };
-                const rh: WireHdr = .{
-                    .magic = reply_magic,
-                    .op = AFD_OP_MOE_RESP,
-                    .flags = 0,
-                    .seq_id = hdr.seq_id,
-                    .payload_len = @intCast(@sizeOf(MoeRespMeta) + x_raw_b),
-                };
-                writev3All(fd, std.mem.asBytes(&rh), std.mem.asBytes(&rmeta), base[ar.y.off .. ar.y.off + x_raw_b]) catch break;
-                w.recordPass(before_metal, n_rows, gpu_us, wall_us) catch break;
+                w.hop_stats.recordDecodeHop(
+                    t_hdr1 -| t_hdr0,
+                    t_exec0 -| t_body0,
+                    0,
+                    t_send0 -| t_exec0,
+                    t_send1 -| t_send0,
+                );
+                // Off-critical-path: pre-arm predicted next remote layer while reply flies over TCP!
+                w.prearmDecodeAfterReply(layer_id, mb, n_rows);
             } else if (is_fp8_wire) {
                 // Opt-in prefill-only FP8 E4M3FN wire path (n_rows >= 33, lossy)
                 const bk: usize = mb;
@@ -4288,8 +5570,8 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 defer w.pf_bank_mu[bk].unlock(w.io);
                 const pa = &w.prefill_arena;
                 const base = pa.buf.contents();
-                readv3All(fd, base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.fp8_in_scales[bk].off .. pa.fp8_in_scales[bk].off + sc_b]) catch break;
-                recvAll(fd, base[pa.fp8_in_data[bk].off .. pa.fp8_in_data[bk].off + q_b]) catch break;
+                reader.readv3All(base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.fp8_in_scales[bk].off .. pa.fp8_in_scales[bk].off + sc_b]) catch break;
+                _ = reader.recvExact(base[pa.fp8_in_data[bk].off .. pa.fp8_in_data[bk].off + q_b]) catch break;
                 const pf_ids: [*]const u32 = @ptrCast(@alignCast(base + pa.ids[bk].off));
                 wire_safety.validateExpertIds(pf_ids, n_pairs, w.dims.experts) catch {
                     std.log.err("afd_moe_worker: out-of-range expert id in fp8 prefill MOE_REQ (experts={d})", .{w.dims.experts});
@@ -4338,7 +5620,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                     defer w.pf_bank_mu[bk].unlock(w.io);
                     const pa = &w.prefill_arena;
                     const base = pa.buf.contents();
-                    readv3All(fd, base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.x[bk].off .. pa.x[bk].off + x_raw_b]) catch break;
+                    reader.readv3All(base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.x[bk].off .. pa.x[bk].off + x_raw_b]) catch break;
                     const pf_ids: [*]const u32 = @ptrCast(@alignCast(base + pa.ids[bk].off));
                     wire_safety.validateExpertIds(pf_ids, n_pairs, w.dims.experts) catch {
                         std.log.err("afd_moe_worker: out-of-range expert id in raw prefill MOE_REQ (experts={d})", .{w.dims.experts});
@@ -4379,11 +5661,11 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                     if (is_zstd) {
                         const comp_len = wire_safety.computeCompLen(rem_len, ids_b + wts_b, x_raw_b + 65536) catch break;
                         rx_buf.resize(w.a, comp_len) catch break;
-                        readv3All(fd, base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], rx_buf.items[0..comp_len]) catch break;
+                        reader.readv3All(base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], rx_buf.items[0..comp_len]) catch break;
                         w.decompressZstdRows(mb, rx_buf.items[0..comp_len], n_rows, base + pa.x[bk].off) catch break;
                     } else {
                         if (rem_len != ids_b + wts_b + x_raw_b) break;
-                        readv3All(fd, base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.x[bk].off .. pa.x[bk].off + x_raw_b]) catch break;
+                        reader.readv3All(base[pa.ids[bk].off .. pa.ids[bk].off + ids_b], base[pa.wts[bk].off .. pa.wts[bk].off + wts_b], base[pa.x[bk].off .. pa.x[bk].off + x_raw_b]) catch break;
                     }
                     const pf_ids: [*]const u32 = @ptrCast(@alignCast(base + pa.ids[bk].off));
                     wire_safety.validateExpertIds(pf_ids, n_pairs, w.dims.experts) catch {
@@ -4661,7 +5943,7 @@ fn runEpPeerLane(w: *Worker, lane: u32) void {
             var gpu_us: u32 = 0;
             var status: u32 = 0;
             if (has_local) {
-                gpu_us = w.execPrefillXmma(layer_id, bk, n_rows, true) catch |err| blk: {
+                gpu_us = w.execPrefillLocal(layer_id, bk, n_rows, false, wts_prescaled, true) catch |err| blk: {
                     std.log.err("afd_moe_worker: EP peer prefill L{d} rows={d} failed: {s}", .{ layer_id, n_rows, @errorName(err) });
                     status = 3;
                     break :blk 0;
@@ -4958,8 +6240,9 @@ fn handleProbeConn(d: *ProbeDaemon, fd: c_int) void {
             sendAll(fd, std.mem.asBytes(&rh)) catch break;
             sendAll(fd, json_bytes) catch break;
         } else if (hdr.op == AFD_OP_BENCH_PROBE) {
+            var p_reader = common_hop.ConnReader.init(fd);
             handleBenchProbeOp(
-                fd,
+                &p_reader,
                 reply_magic,
                 hdr,
                 d.auth_token != null,
@@ -4969,9 +6252,10 @@ fn handleProbeConn(d: *ProbeDaemon, fd: c_int) void {
                 d.probe_scratch,
             ) catch break;
         } else if (hdr.op == AFD_OP_TUNING_DIGEST) {
+            var p_reader = common_hop.ConnReader.init(fd);
             handleTuningDigestOp(
                 d.a,
-                fd,
+                &p_reader,
                 reply_magic,
                 hdr,
                 &rx_buf,
@@ -5061,6 +6345,39 @@ fn tcpAcceptLoop(args: TcpAcceptArgs) void {
     }
 }
 
+fn parseLocalLayerMaskArg(raw_spec: []const u8, num_layers: u32) !u128 {
+    const trimmed = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
+        const mask = try std.fmt.parseInt(u128, trimmed[2..], 16);
+        if (num_layers < 128) {
+            const valid_bits: u128 = (@as(u128, 1) << @intCast(num_layers)) - 1;
+            if ((mask & ~valid_bits) != 0) return error.InvalidLayerMask;
+        }
+        return mask;
+    }
+    var mask: u128 = 0;
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |raw_tok| {
+        const tok = std.mem.trim(u8, raw_tok, " \t\r\n");
+        if (tok.len == 0) return error.InvalidLayerMask;
+        if (std.mem.indexOfScalar(u8, tok, '-')) |dash| {
+            const lo = try std.fmt.parseInt(u32, std.mem.trim(u8, tok[0..dash], " \t"), 10);
+            const hi = try std.fmt.parseInt(u32, std.mem.trim(u8, tok[dash + 1 ..], " \t"), 10);
+            if (lo > hi or hi >= num_layers or hi >= 128) return error.InvalidLayerMask;
+            var i: u32 = lo;
+            while (i <= hi) : (i += 1) {
+                mask |= (@as(u128, 1) << @intCast(i));
+            }
+        } else {
+            const idx = try std.fmt.parseInt(u32, tok, 10);
+            if (idx >= num_layers or idx >= 128) return error.InvalidLayerMask;
+            mask |= (@as(u128, 1) << @intCast(idx));
+        }
+    }
+    return mask;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -5078,7 +6395,7 @@ pub fn main(init: std.process.Init) !void {
     var probe_only: bool = false;
     var direct_hf: bool = false;
     var load_threads: u32 = hf_direct.DEFAULT_LOAD_THREADS;
-    var local_layer_mask: ?u128 = null;
+    var local_layer_mask: ?[]const u8 = null;
     var verify_load_only: bool = false;
     var ep_world: u32 = 1;
     var ep_rank: u32 = 0;
@@ -5132,8 +6449,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--load-threads")) {
             load_threads = try std.fmt.parseInt(u32, args.next() orelse return error.MissingArg, 10);
         } else if (std.mem.eql(u8, arg, "--local-layer-mask")) {
-            const raw_mask = args.next() orelse return error.MissingArg;
-            local_layer_mask = try std.fmt.parseInt(u128, raw_mask, 0);
+            local_layer_mask = args.next() orelse return error.MissingArg;
         } else if (std.mem.eql(u8, arg, "--verify-load-only")) {
             verify_load_only = true;
         } else if (std.mem.eql(u8, arg, "--tuning")) {

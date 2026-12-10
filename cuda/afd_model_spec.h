@@ -95,6 +95,7 @@ enum class ModelFamily : uint32_t {
     NemotronH       = 5,
     GenericFp4Moe   = 6,
     Fp8Block128Moe  = 7,
+    Ergo            = 8,
 };
 
 enum class ActMode : uint32_t {
@@ -155,6 +156,11 @@ struct ModelSpec {
     float    hc_alpha          = 2.0f;
     uint32_t hc_iters          = 20;
     float    routed_scale      = 1.0f;
+    uint32_t local_window      = 0;     // Optional sliding-window size (e.g. 512 for Ergo)
+    uint32_t global_every      = 0;     // Optional global attention period (e.g. 4 for Ergo: (l+1)%4==0)
+    float    global_attn_scale = 0.0f;  // Optional multiplier on global attention softmax scale (0 = none)
+    float    rope_theta        = 1000000.0f;
+    bool     moe_expert_output_rms_norm = false;
     bool     has_hc            = false;
     bool     has_ced           = false;
     bool     has_engram        = false;
@@ -171,6 +177,10 @@ struct ModelSpec {
     }
     uint32_t vocab_local() const { return (tp_size > 0) ? (vocab / tp_size) : vocab; }
     ExpLayout exp_layout() const { return ExpLayout::from_dims(moe_hidden(), moe_inter_local(), fp4_mode, has_gate_proj); }
+    bool is_local_layer(uint32_t l) const {
+        if (global_every == 0) return false;
+        return ((l + 1u) % global_every) != 0u;
+    }
     bool is_moe_layer(uint32_t l) const {
         if (!hybrid_override_pattern.empty()) {
             return (l < hybrid_override_pattern.size()) && (hybrid_override_pattern[l] == 'E');
@@ -215,18 +225,43 @@ struct ModelSpec {
         s.moe_inter    = extract_u32(cfg, "moe_intermediate_size", extract_u32(raw, "moe_intermediate_size", 0));
         s.moe_latent_size = extract_u32(cfg, "moe_latent_size", extract_u32(raw, "moe_latent_size", 0));
         s.routed_expert_hidden_size = extract_u32(cfg, "routed_expert_hidden_size", extract_u32(raw, "routed_expert_hidden_size", 0));
-        s.dense_inter  = extract_u32(cfg, "intermediate_size", extract_u32(raw, "intermediate_size", s.moe_inter));
+        s.dense_inter  = extract_u32(cfg, "intermediate_size",
+                         extract_u32(raw, "intermediate_size",
+                         extract_u32(cfg, "first_dense_intermediate_size",
+                         extract_u32(raw, "first_dense_intermediate_size", s.moe_inter))));
         s.hybrid_override_pattern = extract_str(cfg, "hybrid_override_pattern");
         if (s.hybrid_override_pattern.empty()) s.hybrid_override_pattern = extract_str(raw, "hybrid_override_pattern");
         s.experts      = extract_u32(cfg, "n_routed_experts",
-                         extract_u32(cfg, "num_local_experts",
                          extract_u32(raw, "n_routed_experts",
-                         extract_u32(raw, "num_local_experts", 0))));
+                         extract_u32(cfg, "num_experts",
+                         extract_u32(raw, "num_experts",
+                         extract_u32(cfg, "num_local_experts",
+                         extract_u32(raw, "num_local_experts", 0))))));
         s.topk         = extract_u32(cfg, "num_experts_per_tok", extract_u32(raw, "num_experts_per_tok", 0));
         s.vocab        = extract_u32(cfg, "vocab_size", extract_u32(raw, "vocab_size", 0));
-        s.dense_layers = extract_u32(cfg, "first_k_dense_replace", extract_u32(raw, "first_k_dense_replace", 0));
+        s.dense_layers = extract_u32(cfg, "first_k_dense_replace",
+                         extract_u32(raw, "first_k_dense_replace",
+                         extract_u32(cfg, "num_dense_blocks",
+                         extract_u32(raw, "num_dense_blocks", 0))));
         s.rms_eps      = extract_f32(cfg, "rms_norm_eps", extract_f32(raw, "rms_norm_eps", 1e-6f));
-        s.routed_scale = extract_f32(cfg, "routed_scaling_factor", extract_f32(raw, "routed_scaling_factor", 1.0f));
+        s.routed_scale = extract_f32(cfg, "routed_scaling_factor",
+                         extract_f32(raw, "routed_scaling_factor",
+                         extract_f32(cfg, "route_scale",
+                         extract_f32(raw, "route_scale",
+                         extract_f32(cfg, "moe_routed_scaling_factor",
+                         extract_f32(raw, "moe_routed_scaling_factor", 1.0f))))));
+        s.local_window = extract_u32(cfg, "local_attention_window", extract_u32(raw, "local_attention_window", 0));
+        s.global_every = extract_u32(cfg, "global_attention_every_n_layers", extract_u32(raw, "global_attention_every_n_layers", 0));
+        s.global_attn_scale = extract_f32(cfg, "global_attention_scale", extract_f32(raw, "global_attention_scale", 0.0f));
+        s.rope_theta   = extract_f32(cfg, "rope_theta", extract_f32(raw, "rope_theta", 1000000.0f));
+        {
+            const size_t pos = cfg.find("\"moe_expert_output_rms_norm\"");
+            if (pos != std::string::npos) {
+                const size_t t_pos = cfg.find("true", pos);
+                const size_t f_pos = cfg.find("false", pos);
+                s.moe_expert_output_rms_norm = (t_pos != std::string::npos && (f_pos == std::string::npos || t_pos < f_pos));
+            }
+        }
         s.hc_eps       = extract_f32(cfg, "hc_eps", 1e-6f);
         s.hc_alpha     = extract_f32(cfg, "hc_alpha", 2.0f);
         s.hc_iters     = extract_u32(cfg, "hc_sinkhorn_iters", 20);
@@ -242,8 +277,10 @@ struct ModelSpec {
 
         uint32_t n_sh = extract_u32(cfg, "n_shared_experts", 1);
         s.shared_inter = extract_u32(cfg, "shared_expert_intermediate_size",
+                         extract_u32(cfg, "shared_intermediate_size",
                          extract_u32(cfg, "moe_shared_expert_intermediate_size",
-                         extract_u32(raw, "moe_shared_expert_intermediate_size", s.moe_inter * n_sh)));
+                         extract_u32(raw, "shared_intermediate_size",
+                         extract_u32(raw, "moe_shared_expert_intermediate_size", s.moe_inter * n_sh)))));
 
         // Detect quantization mode (0 = MXFP4 UE8M0 g32, 1 = NVFP4 E4M3 g16, 2 = FP8 block-128)
         std::string qcfg = extract_object(raw, "quantization_config");
@@ -306,6 +343,19 @@ struct ModelSpec {
         } else if (fam_hint.find("qwen") != std::string::npos) {
             s.family = ModelFamily::Qwen3Moe;
             s.act_mode = ActMode::SwiGLU;
+        } else if (fam_hint.find("ergo") != std::string::npos) {
+            s.family = ModelFamily::Ergo;
+            s.act_mode = ActMode::ReLU2;
+            s.has_gate_proj = false;
+            s.moe_expert_output_rms_norm = true;
+            if (s.global_every == 0) s.global_every = 4u;
+            if (s.local_window == 0) s.local_window = 512u;
+            if (s.dspark_tap_layers.empty()) {
+                s.dspark_tap_layers = { 1u, 16u, 31u, 46u, 61u };
+            }
+            s.dspark_layers = 5u;
+            s.dspark_rank = 256u;
+            s.dspark_noise_tok = 4u;
         } else if (fam_hint.find("nemotron") != std::string::npos) {
             s.family = ModelFamily::NemotronH;
             std::string mlp_act = extract_str(cfg, "mlp_hidden_act");

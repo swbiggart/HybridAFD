@@ -152,7 +152,7 @@ kernel void nvfp4_gate_up_glu_grouped(
       const float uval = simd_sum(acc_u[m]) * scale_u;
       if (lane == 0) {
         ACT[size_t(dst_slots[m]) * a.inter + row] =
-            fp4_apply_act(gval, uval, a.act_mode, a.act_limit, a.act_alpha);
+            fp4_apply_act(gval, uval, a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap);
       }
     }
   }
@@ -372,7 +372,7 @@ kernel void nvfp4_gate_up_glu_ptrs_grouped(
       const float uval = simd_sum(acc_u[m]) * ep.s2_u;
       if (lane == 0) {
         ACT[size_t(tg_slot[m]) * a.inter + row] =
-            fp4_apply_act(gval, uval, a.act_mode, a.act_limit, a.act_alpha);
+            fp4_apply_act(gval, uval, a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap);
       }
     }
   }
@@ -607,7 +607,7 @@ kernel void nvfp4_gate_up_glu_mma_prefill(
     if (out_r < a.inter) {
       const float gv = has_gate ? (tg_og[m * 32u + c] * ep.s2_g) : 0.0f;
       const float uv = tg_ou[m * 32u + c] * ep.s2_u;
-      ACT[size_t(tg_slot[m]) * a.inter + out_r] = fp4_apply_act(gv, uv, a.act_mode, a.act_limit, a.act_alpha);
+      ACT[size_t(tg_slot[m]) * a.inter + out_r] = fp4_apply_act(gv, uv, a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap);
     }
   }
 }
@@ -722,3 +722,72 @@ kernel void nvfp4_down_proj_mma_prefill(
     }
   }
 }
+
+#if defined(HYBRIDAFD_HAS_NAX) && HYBRIDAFD_HAS_NAX
+// ============================================================================
+// Metal 4 NAX Grouped MoE Prefill (Apple M5+ / applegpu_g17+):
+//   BM=64, BN=64 (gate+up+act) / BN=128 (down), BK=64, TG=256 (8-SG NAX).
+//   Supports Nemotron-3-Super (no_gate ReLU^2), MiniMax-M3 (SwiGLU-OAI),
+//   and Inkling-2-Mini/Small (SoftcappedSwiGLU).
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void nvfp4_gate_up_glu_nax_prefill(
+    const device bfloat* X [[buffer(0)]],
+    const device Fp4ExpertPtrs* EXPS [[buffer(1)]],
+    const device GroupedTile* TILES [[buffer(2)]],
+    const device uint* SLOTS [[buffer(3)]],
+    device ushort* ACT [[buffer(4)]],
+    constant GroupedArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= a.n_tiles) return;
+  const GroupedTile tile = TILES[tg.y];
+  const uint m_cnt = min(tile.count, NAX_MOE_BM);
+  if (m_cnt == 0u) return;
+
+  threadgroup bfloat Xs[64][64];
+  threadgroup bfloat Wg[64][64];
+  threadgroup bfloat Wu[64][64];
+  threadgroup uint tg_slot[64];
+  threadgroup uint tg_tok[64];
+
+  const Fp4ExpertPtrs ep = EXPS[tile.expert];
+  const bool has_gate = (ep.wg != 0ull) && (a.act_mode != 3u);
+  nax_moe_nvfp4_gu_m64n64_body(
+      X,
+      has_gate ? (const device uint2*)ep.wg : nullptr,
+      has_gate ? (const device uchar*)ep.sg : nullptr,
+      (const device uint2*)ep.wu,
+      (const device uchar*)ep.su,
+      ep.s2_g, ep.s2_u, has_gate,
+      SLOTS, tile.offset, m_cnt, ACT, a.hidden, a.inter, a.topk,
+      a.act_mode, a.act_limit, a.act_alpha, a.gate_softcap, a.up_softcap,
+      Xs, Wg, Wu, tg_slot, tg_tok, tid, tg.x * 64u);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void nvfp4_down_proj_nax_prefill(
+    const device bfloat* ACT [[buffer(0)]],
+    const device Fp4ExpertPtrs* EXPS [[buffer(1)]],
+    const device GroupedTile* TILES [[buffer(2)]],
+    const device uint* SLOTS [[buffer(3)]],
+    device ushort* SLOT_OUT [[buffer(4)]],
+    constant GroupedArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= a.n_tiles) return;
+  const GroupedTile tile = TILES[tg.y];
+  const uint m_cnt = min(tile.count, NAX_MOE_BM);
+  if (m_cnt == 0u) return;
+
+  threadgroup bfloat Xs[64][64];
+  threadgroup bfloat Wd[128][64];
+  threadgroup uint tg_slot[64];
+
+  const Fp4ExpertPtrs ep = EXPS[tile.expert];
+  nax_moe_nvfp4_dn_m64n128_body(
+      ACT, (const device uint2*)ep.wd, (const device uchar*)ep.sd, ep.s2_d,
+      SLOTS, tile.offset, m_cnt, SLOT_OUT, a.inter, a.hidden,
+      Xs, Wd, tg_slot, tid, tg.x * 128u);
+}
+#endif // HYBRIDAFD_HAS_NAX

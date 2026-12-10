@@ -21,10 +21,10 @@ Pick your GPU row and **Single Mac (`1×`)** or **Dual Mac (`2×`, `EP=2`)** col
 
 | GPU Host | `1×` Mac (`48–64 GB`) | `1×` Mac (`96–128 GB`) | `1×` Mac Studio (`256–512 GB`) | `2×` Mac Studio (`96+ GB` ea, `EP=2`) |
 |---|---|---|---|---|
-| **[1× RTX 5090 (`32 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-5090)** | <a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg" width="165" alt="Qwen4-35B-A3B on SIM 5090 + 48G M4 Pro"></a><br>**[Qwen4-35B-A3B FP8](docs/models/qwen4-35b.md)** · **`114.3 C=1 DF2` · `130.8` C=4 MTP-1 tok/s** *(SIM)* (`97.1` MTP-1) | <a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-128g-max/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-128g-max/card.svg" width="165" alt="Qwen4-35B-A3B on SIM 5090 + 128G Max"></a><br>**[Qwen4-35B-A3B FP8](docs/models/qwen4-35b.md)** · **`143.8 C=1 DF2` · `177.0` C=8 DF2 tok/s** *(SIM)* (`95.7` MTP-1)<br><sub><a href="docs/assets/cards/qwen4-35b-a3b-sim-5090-96g-ultra-10g/card.svg">Qwen4-35B-A3B BF16</a> · `128.1 C=1 DF2` · `165.8` C=4 MTP-1 *(SIM)*</sub> | <a href="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg" width="165" alt="DeepSeek-V4.1-Flash on sim-5090 (31.8G) + 512G Ultra (TP=1 K=0)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`81.7 C=1` · `202.8` C=16 tok/s** *(SIM)* | `./hybridafd plan` |
-| **[1× RTX PRO 6000 (`96 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-pro-6000)** | `./hybridafd plan` | <a href="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg" width="165" alt="Qwen4-35B-A3B on RTX PRO 6000 + 96G+ Ultra (25G+ TB5 NIC)"></a><br>**[Qwen4-35B-A3B BF16](docs/models/qwen4-35b.md)** · **`158.8 C=1 DF2` · `240.2` C=4 DF2 tok/s** *(SIM)* (`112.3` MTP-1) | <a href="docs/assets/cards/deepseek-v4-1-flash-1-rtx-6000-256-gb-ultra-k-10-nvme/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-1-rtx-6000-256-gb-ultra-k-10-nvme/card.svg" width="165" alt="DeepSeek-V4.1-Flash on 1× RTX 6000 + 256+ GB Ultra (K=10, NVMe)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`97.7 C=1` · `197.3` C=16 tok/s** *(SIM)* | — |
-| **[2× RTX PRO 6000 (`192 GiB`)](docs/HARDWARE_MATRIX.md#2x-rtx-pro-6000)** | `./hybridafd plan` | `./hybridafd plan` | `./hybridafd plan` | <a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-512g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-512g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="165" alt="DeepSeek-V4.1-Flash on 2× RTX PRO 6000 + 2× 512G Ultra (25G+ TB5 NIC + TB5 RDMA)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`150.5 C=1` · `376.0` C=16 tok/s** |
-| **[2× DGX Spark (`243 GiB`)](docs/HARDWARE_MATRIX.md#2x-dgx-spark)** | `./hybridafd plan` | <a href="docs/assets/cards/deepseek-v4-1-flash-2-dgx-spark-128g-m5-max/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-dgx-spark-128g-m5-max/card.svg" width="165" alt="DeepSeek-V4.1-Flash on 2× DGX Spark + 128G M5 Max"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`37.1 C=1` · `65.0` C=8 tok/s** | `./hybridafd plan` | `./hybridafd plan` |
+| **[1× RTX 5090 (`32 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-5090)** | <a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg" width="165" alt="Qwen4-35B-A3B on SIM 5090 + 48G M4 Pro"></a><br>**[Qwen4-35B-A3B FP8](docs/models/qwen4-35b.md)** · **`124.7 C=1 DF2` · `139.0` C=8 DF2 tok/s** *(SIM)* (`105.7` MTP-1) | <a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-128g-max/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-128g-max/card.svg" width="165" alt="Qwen4-35B-A3B on SIM 5090 + 128G Max"></a><br>**[Qwen4-35B-A3B FP8](docs/models/qwen4-35b.md)** · **`150.6 C=1 DF2` · `197.9` C=8 DF2 tok/s** *(SIM)* (`104.5` MTP-1)<br><sub><a href="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-5090-96g-m5-ultra/card.svg">Nemotron-3-Super-120B NVFP4</a> · `110.2 C=1` · `156.1` C=4 *(SIM)*</sub> | <a href="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg" width="165" alt="DeepSeek-V4.1-Flash on sim-5090 (31.8G) + 512G Ultra (TP=1 K=0)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`85.1 C=1` · `206.8` C=16 tok/s** *(SIM)*<br><sub><a href="docs/assets/cards/inkling-2-small-nvfp4-sim-5090-512g-m5-ultra/card.svg">Inkling-2-Small (NVFP4 + 8L MXFP8 + 5L MTP, 1M Context) NVFP4</a> · `37.0 C=1` · `42.4` C=8 *(SIM)*</sub> | `./hybridafd plan` |
+| **[2× RTX 5090 (`64 GiB`)](docs/HARDWARE_MATRIX.md#2x-rtx-5090)** | `./hybridafd plan` | <a href="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/card.svg"><img src="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/card.svg" width="165" alt="Nemotron-3-Super-120B on SIM 2×5090 + 96G M5 Ultra"></a><br>**[Nemotron-3-Super-120B NVFP4](docs/models/nemotron-3-super.md)** · **`137.3 C=1` · `265.6` C=8 tok/s** *(SIM)* | `./hybridafd plan` | — |
+| **[1× RTX PRO 6000 (`96 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-pro-6000)** | `./hybridafd plan` | <a href="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg" width="165" alt="Qwen4-35B-A3B on RTX PRO 6000 + 96G+ Ultra (25G+ TB5 NIC)"></a><br>**[Qwen4-35B-A3B BF16](docs/models/qwen4-35b.md)** · **`172.7 C=1 DF2` · `248.9` C=8 DF2 tok/s** *(SIM)* (`124.3` MTP-1)<br><sub><a href="docs/assets/cards/inkling-2-mini-nvfp4-1-6000-96g-m5-ultra-1m-2/card.svg">Inkling-2-Mini (NVFP4 3-Pass Looped + 3L MTP, 1M Context) NVFP4</a> · `92.8 C=1` · `121.6` C=8</sub> | <a href="docs/assets/cards/deepseek-v4-1-flash-1-rtx-6000-256-gb-ultra-k-10-nvme/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-1-rtx-6000-256-gb-ultra-k-10-nvme/card.svg" width="165" alt="DeepSeek-V4.1-Flash on 1× RTX 6000 + 256+ GB Ultra (K=10, NVMe)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`100.4 C=1` · `234.1` C=16 tok/s** *(SIM)*<br><sub><a href="docs/assets/cards/minimax-m3-nvfp4-rtx-6000-max-q-studio-256-512g/card.svg">MiniMax-M3 NVFP4</a> · `49.3 C=1` · `55.8` C=8</sub> | <a href="docs/assets/cards/inkling-2-small-nvfp4-2-6000-2-256g-m5u-tb5-rdma/card.svg"><img src="docs/assets/cards/inkling-2-small-nvfp4-2-6000-2-256g-m5u-tb5-rdma/card.svg" width="165" alt="Inkling-2-Small (NVFP4 + 8L MXFP8 + 5L MTP, 1M Context) on 2× 6000 + 2× 256G M5U (TB5 RDMA)"></a><br>**[Inkling-2-Small (NVFP4 + 8L MXFP8 + 5L MTP, 1M Context) NVFP4](docs/HARDWARE_MATRIX.md#1x-rtx-pro-6000)** · **`45.8 C=1` · `62.4` C=8 tok/s** *(SIM)* |
+| **[2× RTX PRO 6000 (`192 GiB`)](docs/HARDWARE_MATRIX.md#2x-rtx-pro-6000)** | `./hybridafd plan` | <a href="docs/assets/cards/minimax-m3-nvfp4-2-rtx-6000-max-q-96g-m5-ultra/card.svg"><img src="docs/assets/cards/minimax-m3-nvfp4-2-rtx-6000-max-q-96g-m5-ultra/card.svg" width="165" alt="MiniMax-M3 on 2× RTX 6000 Max-Q + 96G M5 Ultra"></a><br>**[MiniMax-M3 NVFP4](docs/models/minimax-m3.md)** · **`75.7 C=1` · `86.0` C=8 tok/s** | <a href="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-1-512g-ultra-100gbe/card.svg"><img src="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-1-512g-ultra-100gbe/card.svg" width="165" alt="Amazon Ergo (1.1T / 55B Active MXFP4 + Ergo-dspark) on 2× RTX PRO 6000 + 1× 512G Ultra (100GbE)"></a><br>**[Amazon Ergo (1.1T / 55B Active MXFP4 + Ergo-dspark) 685B](docs/HARDWARE_MATRIX.md#2x-rtx-pro-6000)** · **`32.4 C=1` · `48.6` C=8 tok/s** | <a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-512g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-512g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="165" alt="DeepSeek-V4.1-Flash on 2× RTX PRO 6000 + 2× 512G Ultra (25G+ TB5 NIC + TB5 RDMA)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`147.7 C=1` · `392.7` C=16 tok/s**<br><sub><a href="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-2-512g-ultra-100gbe-4-tb5-rdma/card.svg">Amazon Ergo (1.1T / 55B Active MXFP4 + Ergo-dspark) 685B</a> · `39.2 C=1` · `73.5` C=8</sub> |
 
 
 *Have a different GPU/Mac combination? Solve your exact split offline:* `./hybridafd plan --vram <gpu-gib> --mac-ram <mac-gib> --model auto`
@@ -38,8 +38,10 @@ Pick your GPU row and **Single Mac (`1×`)** or **Dual Mac (`2×`, `EP=2`)** col
 
 | Model | Parameters (Total / Active) | Official Checkpoint & Drafter | Context | Verified Profiles | Model Guide |
 |---|---|---|---:|---:|---|
-| **[DeepSeek-V4.1-Flash](docs/models/deepseek-v41-flash.md)**<br>[`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | `685B` / `37B` active (`40L`, `384` experts, `188.8 GiB` Async-NVMe Engram) | `MXFP4` · Adaptive `DSpark-7` | `131K` | `5` hybrid | [**Setup & Profiles →**](docs/models/deepseek-v41-flash.md) |
-| **[Qwen4-35B-A3B](docs/models/qwen4-35b.md)**<br>[`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [`BF16`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `35B` / `3B` active (`40L` GDN+QSA, `256` experts, unmodified HF weights) | `FP8-B128` & Lossless `BF16` · Official `MTP-1` + opt-in `DFlash2` | `1M` (`2× 1M` / `4× 480K`) | `6` hybrid + `4` `--standalone` | [**Setup & Profiles →**](docs/models/qwen4-35b.md) |
+| **[DeepSeek-V4.1-Flash](docs/models/deepseek-v41-flash.md)**<br>[`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | `685B` / `37B` active (`40L`, `384` experts, `188.8 GiB` Async-NVMe Engram) | `MXFP4` · Adaptive `DSpark-7` | `131K` | `3` hybrid | [**Setup & Profiles →**](docs/models/deepseek-v41-flash.md) |
+| **[Qwen4-35B-A3B](docs/models/qwen4-35b.md)**<br>[`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [`BF16`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `35B` / `3B` active (`40L` GDN+QSA, `256` experts, unmodified HF weights) | `FP8-B128` & Lossless `BF16` · Official `MTP-1` + opt-in `DFlash2` | `1M` (`2× 1M` / `4× 480K`) | `3` hybrid + `4` `--standalone` | [**Setup & Profiles →**](docs/models/qwen4-35b.md) |
+| **[Nemotron-3-Super-120B](docs/models/nemotron-3-super.md)**<br>[`nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4) | `120B` / `12B` active (`88L` Mamba-2+GQA+LatentMoE, `512` experts) | `NVFP4` · Bundled **Native MTP** | `131K–262K` | `2` hybrid + `2` `--standalone` | [**Setup & Profiles →**](docs/models/nemotron-3-super.md) |
+| **[MiniMax-M3](docs/models/minimax-m3.md)**<br>[`nvidia/MiniMax-M3-NVFP4`](https://huggingface.co/nvidia/MiniMax-M3-NVFP4) | `232.9 GiB` (`62L`, `256` experts, non-paged BF16 KV) | `NVFP4` · Exact + Copy-Rewrite (`B=32`) | `32K` | `2` hybrid + `1` `--standalone` | [**Setup & Profiles →**](docs/models/minimax-m3.md) |
 
 
 *Every verified profile enforces exact `0-ULP` Metal parity, 0 MB macOS swap growth (`0.00 MB` Δswap), and roofline verification on NVIDIA Blackwell (`sm_120` RTX + `sm_121` DGX Spark) and Apple Silicon Macs (Metal 4).*
@@ -65,8 +67,8 @@ Representative verified setups — all running **lossless BF16 TCP wire**, **SHA
 <strong>2× RTX PRO 6000 Max-Q (192 GiB) + 2× 512 GB M5 Ultra (ConnectX-5 over TB5 PCIe + 4× TB5 RDMA EP=2, Async-NVMe) · DeepSeek-V4.1-Flash (685B)</strong><br>
 <em><code>25G+ TB5 NIC: ConnectX-5 over Thunderbolt 5 PCIe (macOS AppleEthernetMLX5 DriverKit, MTU 2034, ~21–28.5 Gb/s sustained TCP, RTX ↔ Mac Rank 0) · 4× Thunderbolt 5 RDMA (320 Gb/s aggregate UC RDMA, Mac Rank 0 ↔ Mac Rank 1, EP=2)</code> · <code>K=22</code> · <code>186.1 / 61.2 GiB/Mac</code></em> · <a href="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json">Receipt JSON</a>
 <ul>
-<li><strong>C=1 &amp; Batch:</strong> <strong>150.47 tok/s</strong> (<code>61.76</code> live OFF, <code>8/8</code> exact) · <strong>Peak Batch:</strong> <strong>376.0 tok/s</strong> (<code>C=16</code> wall)</li>
-<li><strong>8K / 32K Prefill:</strong> <strong>8,018</strong> / <strong>12,359 tok/s</strong> (<code>0.02s</code> / <code>0.06s</code> warm)</li>
+<li><strong>C=1 &amp; Batch:</strong> <strong>147.66 tok/s</strong> (<code>61.11</code> live OFF, <code>7/7</code> exact) · <strong>Peak Batch:</strong> <strong>392.7 tok/s</strong> (<code>C=16</code> wall)</li>
+<li><strong>8K / 32K Prefill:</strong> <strong>7,707</strong> / <strong>11,645 tok/s</strong> (<code>0.02s</code> / <code>0.07s</code> warm)</li>
 </ul>
 </td>
 <td width="42%" align="right" valign="middle"><a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-512g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-512g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="400" alt="DeepSeek-V4.1-Flash on 2× RTX PRO 6000 + 2× 512G Ultra (25G+ TB5 NIC + TB5 RDMA) card"></a></td>
@@ -77,8 +79,8 @@ Representative verified setups — all running **lossless BF16 TCP wire**, **SHA
 <strong>1× RTX PRO 6000 Max-Q (96 GiB) + sim-96 GB M5 Ultra (ConnectX-5 over TB5 PCIe, ~21–28.5 Gb/s TCP) · Qwen4-35B-A3B (BF16)</strong><br>
 <em><code>25G+ TB5 NIC: ConnectX-5 over Thunderbolt 5 PCIe (macOS AppleEthernetMLX5 DriverKit, MTU 2034, ~21–28.5 Gb/s sustained TCP)</code> · <code>K=20</code> · <code>92.6 / 30.2 GiB Mac</code></em> · <a href="benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json">Receipt JSON</a>
 <ul>
-<li><strong>C=1 &amp; Batch:</strong> <strong>158.82 tok/s</strong> opt-in Adaptive DFlash2 (<code>112.35</code> MTP-1 · <code>73.10</code> live OFF · <code>9/9</code> exact) · <strong>Peak Batch:</strong> <strong>240.2 tok/s</strong> (<code>C=4 DFlash2</code> wall)</li>
-<li><strong>8K / 32K Prefill:</strong> <strong>5,692</strong> / <strong>5,957 tok/s</strong> (<code>0.08s</code> / <code>0.15s</code> warm)</li>
+<li><strong>C=1 &amp; Batch:</strong> <strong>172.66 tok/s</strong> opt-in Adaptive DFlash2 (<code>124.34</code> MTP-1 · <code>80.02</code> live OFF · <code>7/7</code> exact) · <strong>Peak Batch:</strong> <strong>248.9 tok/s</strong> (<code>C=8 DFlash2</code> wall)</li>
+<li><strong>8K / 32K Prefill:</strong> <strong>4,017</strong> / <strong>5,088 tok/s</strong> (<code>0.08s</code> / <code>0.17s</code> warm)</li>
 </ul>
 </td>
 <td width="42%" align="right" valign="middle"><a href="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg" width="400" alt="Qwen4-35B-A3B on RTX PRO 6000 + 96G+ Ultra (25G+ TB5 NIC) card"></a></td>
@@ -89,28 +91,28 @@ Representative verified setups — all running **lossless BF16 TCP wire**, **SHA
 <strong>SIM 1× RTX 5090 (31.8 GiB) + 48 GB M4 Pro (2.5 GbE) · Qwen4-35B-A3B (FP8)</strong><br>
 <em><code>2.5 GbE Wired TCP (MTU 1500)</code> · <code>K=21</code> · <code>31.6 / 14.5 GiB Mac</code></em> · <a href="benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json">Receipt JSON</a>
 <ul>
-<li><strong>C=1 &amp; Batch:</strong> <strong>114.33 tok/s</strong> opt-in Adaptive DFlash2 (<code>97.11</code> MTP-1 · <code>76.07</code> live OFF · <code>8/8</code> exact) · <strong>Peak Batch:</strong> <strong>130.8 tok/s</strong> (<code>C=4 MTP-1</code> wall)</li>
-<li><strong>8K / 32K Prefill:</strong> <strong>943</strong> / <strong>958 tok/s</strong> (<code>0.14s</code> / <code>0.23s</code> warm)</li>
+<li><strong>C=1 &amp; Batch:</strong> <strong>124.70 tok/s</strong> opt-in Adaptive DFlash2 (<code>105.66</code> MTP-1 · <code>75.80</code> live OFF · <code>7/7</code> exact) · <strong>Peak Batch:</strong> <strong>139.0 tok/s</strong> (<code>C=8 DFlash2</code> wall)</li>
+<li><strong>8K / 32K Prefill:</strong> <strong>1,075</strong> / <strong>1,176 tok/s</strong> (<code>0.07s</code> / <code>0.16s</code> warm)</li>
 </ul>
 </td>
 <td width="42%" align="right" valign="middle"><a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg" width="400" alt="Qwen4-35B-A3B on SIM 5090 + 48G M4 Pro card"></a></td>
 </tr>
 <tr>
 <td width="58%" valign="top">
-<img src="docs/assets/cards/deepseek-v4-1-flash-2-dgx-spark-128g-m5-max/fabric.svg" width="100%" alt="DeepSeek-V4.1-Flash on 2× DGX Spark + 128G M5 Max"><br>
-<strong>2× DGX Spark GB10 (400G RoCEv2 TP=2, 243 GiB) + 1× Real 128 GB Apple M5 Max (2.5 GbE, K=25) · DeepSeek-V4.1-Flash (685B)</strong><br>
-<em><code>400 Gb/s RoCEv2 RDMA (Spark Rank 0 ↔ Spark Rank 1) · 2.5 GbE TCP (MTU 1500, Spark Rank 0 ↔ 128 GB M5 Max)</code> · <code>K=25</code> · <code>235.8 / 101.4 GiB Mac</code></em> · <a href="benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json">Receipt JSON</a>
+<img src="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/fabric.svg" width="100%" alt="Nemotron-3-Super-120B on SIM 2×5090 + 96G M5 Ultra"><br>
+<strong>SIM 2× RTX 5090 Asym-TP2 (63.6 GiB CAP) + sim-96 GB M5 Ultra (78 GiB cap) · Nemotron-3-Super-120B (NVFP4)</strong><br>
+<em><code>PCIe Gen5 x16 NCCL (TP=2) · 25G+ TB5 NIC: ConnectX-5 over Thunderbolt 5 PCIe (macOS AppleEthernetMLX5 DriverKit, MTU 2034)</code> · <code>K=33</code> · <code>63.3 / 19.8 GiB Mac</code></em> · <a href="benchmarks/receipts/nemotron3_super_nvfp4_sim2x5090_m5ultra96.json">Receipt JSON</a>
 <ul>
-<li><strong>C=1 &amp; Batch:</strong> <strong>37.11 tok/s</strong> (<code>15.97</code> live OFF, <code>8/8</code> exact) · <strong>Peak Batch:</strong> <strong>65.0 tok/s</strong> (<code>C=8</code> wall)</li>
-<li><strong>8K / 32K Prefill:</strong> <strong>1,410</strong> / <strong>2,080 tok/s</strong> (<code>0.24s</code> / <code>0.27s</code> warm)</li>
+<li><strong>C=1 &amp; Batch:</strong> <strong>137.31 tok/s</strong> (<code>67.71</code> live OFF, <code>7/7</code> exact) · <strong>Peak Batch:</strong> <strong>265.6 tok/s</strong> (<code>C=8</code> wall)</li>
+<li><strong>8K / 32K Prefill:</strong> <strong>2,178</strong> / <strong>2,184 tok/s</strong> (<code>0.03s</code> / <code>0.06s</code> warm)</li>
 </ul>
 </td>
-<td width="42%" align="right" valign="middle"><a href="docs/assets/cards/deepseek-v4-1-flash-2-dgx-spark-128g-m5-max/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-dgx-spark-128g-m5-max/card.svg" width="400" alt="DeepSeek-V4.1-Flash on 2× DGX Spark + 128G M5 Max card"></a></td>
+<td width="42%" align="right" valign="middle"><a href="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/card.svg"><img src="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/card.svg" width="400" alt="Nemotron-3-Super-120B on SIM 2×5090 + 96G M5 Ultra card"></a></td>
 </tr>
 </tbody>
 </table>
 
-> **All 15 verified hybrid + standalone profiles** are indexed in [**`docs/HARDWARE_MATRIX.md`**](docs/HARDWARE_MATRIX.md), [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md), and each model guide. For `25G+ TB5 NIC` / `25GbE+` Mac + Linux fabric tuning (`./hybridafd tune --check-fabric`), see [**`docs/HIGH_SPEED_FABRIC.md`**](docs/HIGH_SPEED_FABRIC.md).
+> **All 23 verified hybrid + standalone profiles** are indexed in [**`docs/HARDWARE_MATRIX.md`**](docs/HARDWARE_MATRIX.md), [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md), and each model guide. For `25G+ TB5 NIC` / `25GbE+` Mac + Linux fabric tuning (`./hybridafd tune --check-fabric`), see [**`docs/HIGH_SPEED_FABRIC.md`**](docs/HIGH_SPEED_FABRIC.md).
 
 
 ### Single-Machine Standalone Mode (`--standalone`)
@@ -150,7 +152,7 @@ cd HybridAFD
 ./hybridafd plan --vram 96 --gpus 1 --mac-ram 256 --model deepseek-v41-flash --engram-offload nvme
 
 # Fetch checksum-verified prebuilt binaries on each machine (Mac darwin-arm64 / Linux sm_120 or sm_121)
-python3 scripts/fetch_binaries.py --version v0.2.2
+python3 scripts/fetch_binaries.py --version v0.3.0
 ```
 
 <details>
@@ -158,17 +160,17 @@ python3 scripts/fetch_binaries.py --version v0.2.2
 
 - **Manual `curl` + SHA-256 & SLSA attestation verification (macOS example):**
   ```bash
-  curl -fSLO https://github.com/swbiggart/HybridAFD/releases/download/v0.2.2/hybridafd-v0.2.2-darwin-arm64.tar.gz
-  curl -fSLO https://github.com/swbiggart/HybridAFD/releases/download/v0.2.2/SHA256SUMS.txt
+  curl -fSLO https://github.com/swbiggart/HybridAFD/releases/download/v0.3.0/hybridafd-v0.3.0-darwin-arm64.tar.gz
+  curl -fSLO https://github.com/swbiggart/HybridAFD/releases/download/v0.3.0/SHA256SUMS.txt
   shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-  gh attestation verify hybridafd-v0.2.2-darwin-arm64.tar.gz -R swbiggart/HybridAFD
-  mkdir -p .build/bin && tar -xzf hybridafd-v0.2.2-darwin-arm64.tar.gz -C .build/bin --strip-components=1
+  gh attestation verify hybridafd-v0.3.0-darwin-arm64.tar.gz -R swbiggart/HybridAFD
+  mkdir -p .build/bin && tar -xzf hybridafd-v0.3.0-darwin-arm64.tar.gz -C .build/bin --strip-components=1
   # If downloaded via a web browser, clear macOS quarantine after verification:
   xattr -dr com.apple.quarantine .build/bin
   ```
 - **Prebuilt multi-arch GHCR Docker image (`linux/amd64` `sm_120` & `linux/arm64` `sm_121`):**
   ```bash
-  docker pull ghcr.io/swbiggart/hybridafd:0.2.2
+  docker pull ghcr.io/swbiggart/hybridafd:0.3.0
   GPU_MODEL_DIR=/srv/models/deepseek-v41-flash-gpu-prepared \
   AFD_PEER_HOST=<MAC_LAN_IP> AFD_LOCAL_LAYERS=20 HYBRIDAFD_TOKEN=<WORKER_TOKEN> \
   docker compose -f docker/docker-compose.yml up
@@ -243,7 +245,7 @@ python3 bench/run_bench.py --url http://127.0.0.1:28130 --no-thinking
 ## Exactness, Offline Operation & Security Defaults
 
 - **100% Offline After Weight Download:** Zero telemetry, analytics, or update pings across the CLI, Metal worker, CUDA coordinator, and monitor.
-- **Exact Parity Scope:** All TCP transfers carry lossless raw BF16 activations. Every published receipt is verified SHA-256 bit-exact comparing **speculative decoding `ON == OFF`** on the same engine and `K` split (`8/8`–`10/10` prompts), plus identical-prompt **`cold == warm`** prefix-cache exactness. *(Cross-device CUDA↔Metal reduction order and changing `K`/`TP` can differ at ULP level on near-tie greedy tokens vs. a single-machine run.)*
+- **Exact Parity Scope:** All TCP transfers carry lossless raw BF16 activations. Every published receipt is verified SHA-256 bit-exact comparing **speculative decoding `ON == OFF`** on the same engine and `K` split (`7/7` prompts), plus identical-prompt **`cold == warm`** prefix-cache exactness. *(Cross-device CUDA↔Metal reduction order and changing `K`/`TP` can differ at ULP level on near-tie greedy tokens vs. a single-machine run.)*
 - **Authenticated by Default:** `./hybridafd serve` binds `127.0.0.1:28130` by default and requires `--api-key` / `HYBRIDAFD_API_KEY` for non-loopback binds; `./hybridafd worker` requires a shared `AFD_OP_HELLO` token (`HYBRIDAFD_TOKEN`) on non-loopback binds and supports `--allow-peer <gpu-ip>` (see [`SECURITY.md`](SECURITY.md)).
 
 ---
@@ -253,5 +255,7 @@ python3 bench/run_bench.py --url http://127.0.0.1:28130 --no-thinking
 - **[Hardware Matrix](docs/HARDWARE_MATRIX.md)** — Full GPU × Mac lookup table and every verified profile grouped by GPU.
 - **[DeepSeek-V4.1-Flash Model Guide](docs/models/deepseek-v41-flash.md)** — Architecture, shard prep, certified profiles with SVG cards, copy-paste launch commands, and parity matrix.
 - **[Qwen4-35B-A3B Model Guide](docs/models/qwen4-35b.md)** — Official `FP8-B128` & lossless `BF16` direct-HF setup, split profiles + `--standalone` baseline, opt-in `DFlash2`, and parity matrix.
+- **[Nemotron-3-Super-120B Model Guide](docs/models/nemotron-3-super.md)** — `NVFP4` LatentMoE + Native MTP drafter, asym-TP2 setup, split profiles + `--standalone` baseline.
+- **[MiniMax-M3 Model Guide](docs/models/minimax-m3.md)** — `NVFP4` MoE setup, split profiles unlocking `128 GB` / `256 GB` Macs + `--standalone` baseline.
 - **[Benchmarks & Receipts](docs/BENCHMARKS.md)** · **[High-Speed Fabric](docs/HIGH_SPEED_FABRIC.md)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Hardware & Networking](docs/HARDWARE_AND_NETWORKING.md)** · **[Versioning](docs/VERSIONING.md)**
 - [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [License (Apache-2.0)](LICENSE) · [Notice](NOTICE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)

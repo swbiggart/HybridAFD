@@ -313,6 +313,92 @@ pub fn parseIpv4(ip: []const u8) !u32 {
     return out;
 }
 
+/// Maximum number of transformer layers supported by 128-bit placement bitmasks.
+pub const MAX_LAYER_MASK_LAYERS: u32 = 128;
+
+/// Parse a non-contiguous 128-bit local-layer mask string.
+/// Accepts either:
+///   - Hex bitmask: `0x3ffc0` (L6..17) or `0xf3ffc0` (L6..17 + L20..23)
+///   - Comma-separated indices/inclusive ranges: `6-17,20-23` or `0-5,40-47`
+/// Rejects out-of-range layer indices and malformed tokens (fail closed).
+pub fn parseLayerMask(spec: []const u8, num_layers: u32) !u128 {
+    if (num_layers > MAX_LAYER_MASK_LAYERS) return error.InvalidLayerMask;
+    const trimmed = std.mem.trim(u8, spec, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+
+    const valid_bits: u128 = if (num_layers == 0)
+        0
+    else if (num_layers == MAX_LAYER_MASK_LAYERS)
+        std.math.maxInt(u128)
+    else
+        (@as(u128, 1) << @intCast(num_layers)) - 1;
+
+    if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
+        if (trimmed.len <= 2) return error.InvalidLayerMask;
+        const raw = std.fmt.parseInt(u128, trimmed[2..], 16) catch return error.InvalidLayerMask;
+        if ((raw & ~valid_bits) != 0) return error.LayerMaskOutOfRange;
+        return raw;
+    }
+
+    var mask: u128 = 0;
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |raw_tok| {
+        const tok = std.mem.trim(u8, raw_tok, " \t\r\n");
+        if (tok.len == 0) return error.InvalidLayerMask;
+        if (std.mem.indexOfScalar(u8, tok, '-')) |dash| {
+            const lo_s = std.mem.trim(u8, tok[0..dash], " \t");
+            const hi_s = std.mem.trim(u8, tok[dash + 1 ..], " \t");
+            if (lo_s.len == 0 or hi_s.len == 0) return error.InvalidLayerMask;
+            const lo = std.fmt.parseInt(u32, lo_s, 10) catch return error.InvalidLayerMask;
+            const hi = std.fmt.parseInt(u32, hi_s, 10) catch return error.InvalidLayerMask;
+            if (lo > hi or hi >= num_layers) return error.LayerMaskOutOfRange;
+            var i: u32 = lo;
+            while (i <= hi) : (i += 1) {
+                mask |= (@as(u128, 1) << @intCast(i));
+            }
+        } else {
+            const idx = std.fmt.parseInt(u32, tok, 10) catch return error.InvalidLayerMask;
+            if (idx >= num_layers) return error.LayerMaskOutOfRange;
+            mask |= (@as(u128, 1) << @intCast(idx));
+        }
+    }
+    return mask;
+}
+
+/// Merge an optional prefix count (`0..prefix_k-1`) with an explicit `u128` layer mask.
+pub fn combinePrefixAndMask(num_layers: u32, prefix_k: u32, explicit_mask: u128) !u128 {
+    if (num_layers > MAX_LAYER_MASK_LAYERS) return error.InvalidLayerMask;
+    const valid_bits: u128 = if (num_layers == 0)
+        0
+    else if (num_layers == MAX_LAYER_MASK_LAYERS)
+        std.math.maxInt(u128)
+    else
+        (@as(u128, 1) << @intCast(num_layers)) - 1;
+    if ((explicit_mask & ~valid_bits) != 0) return error.LayerMaskOutOfRange;
+    var mask: u128 = explicit_mask;
+    const clamped_k = @min(prefix_k, num_layers);
+    for (0..clamped_k) |i| {
+        mask |= (@as(u128, 1) << @intCast(i));
+    }
+    return mask;
+}
+
+/// Read `TF_AFD_LOCAL_LAYERS` + `TF_AFD_LOCAL_LAYER_MASK` from process environment into a `u128` mask.
+pub fn configuredLocalLayerMaskFromEnv(num_layers: u32) !u128 {
+    const prefix_k = envU32("TF_AFD_LOCAL_LAYERS", 0);
+    var explicit: u128 = 0;
+    if (std.c.getenv("TF_AFD_LOCAL_LAYER_MASK")) |ev| {
+        const s = std.mem.trim(u8, std.mem.span(ev), " \t\r\n");
+        if (s.len > 0) explicit = try parseLayerMask(s, num_layers);
+    }
+    return combinePrefixAndMask(num_layers, prefix_k, explicit);
+}
+
+pub inline fn isLocalLayer(layer_id: usize, local_mask: u128) bool {
+    if (layer_id >= MAX_LAYER_MASK_LAYERS) return true;
+    return ((local_mask >> @intCast(layer_id)) & 1) != 0;
+}
+
 // ============================================================================
 // Portable Socket I/O & AFD_OP_HELLO Auth Layer
 // ============================================================================
@@ -1788,4 +1874,32 @@ test "parseWorkerInfoJson handles valid, null, and extreme fields safely" {
     try std.testing.expectEqual(@as(?i64, 0), snap.wired_limit_mb);
     try std.testing.expectEqual(@as(?i32, 0), snap.low_power_mode);
     try std.testing.expectEqualStrings("deadbeef01234567", snap.tuning_sha_buf[0..snap.tuning_sha_len]);
+}
+
+test "parseLayerMask supports hex, ranges, and rejects out-of-range or malformed specs" {
+    try std.testing.expectEqual(@as(u128, 0), try parseLayerMask("", 48));
+    try std.testing.expectEqual(@as(u128, 0xf3ffc0), try parseLayerMask("0xf3ffc0", 24));
+    try std.testing.expectEqual(@as(u128, 0xf3ffc0), try parseLayerMask("6-17,20-23", 24));
+    const small_mask = try parseLayerMask("0-5,40-47", 48);
+    try std.testing.expect(isLocalLayer(0, small_mask));
+    try std.testing.expect(isLocalLayer(5, small_mask));
+    try std.testing.expect(!isLocalLayer(6, small_mask));
+    try std.testing.expect(!isLocalLayer(39, small_mask));
+    try std.testing.expect(isLocalLayer(40, small_mask));
+    try std.testing.expect(isLocalLayer(47, small_mask));
+    try std.testing.expectEqual(@as(u128, 0x0000_ff00_0000_003f), small_mask);
+    // High bit (>63) works cleanly in u128
+    const hi_mask = try parseLayerMask("0-1,64-65", 70);
+    try std.testing.expect(isLocalLayer(64, hi_mask));
+    try std.testing.expect(isLocalLayer(65, hi_mask));
+    try std.testing.expect(!isLocalLayer(66, hi_mask));
+    // Prefix merge
+    const merged = try combinePrefixAndMask(48, 4, try parseLayerMask("40-47", 48));
+    try std.testing.expectEqual(@as(u128, 0x0000_ff00_0000_000f), merged);
+    // Out-of-range / malformed fail closed
+    try std.testing.expectError(error.LayerMaskOutOfRange, parseLayerMask("0x1000000", 24));
+    try std.testing.expectError(error.LayerMaskOutOfRange, parseLayerMask("24", 24));
+    try std.testing.expectError(error.LayerMaskOutOfRange, parseLayerMask("10-5", 24));
+    try std.testing.expectError(error.InvalidLayerMask, parseLayerMask("0x", 24));
+    try std.testing.expectError(error.InvalidLayerMask, parseLayerMask("6,,7", 24));
 }

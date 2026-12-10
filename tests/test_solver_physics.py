@@ -576,6 +576,88 @@ class TestSolverPhysics(unittest.TestCase):
             _validate_positive_finite_number(0.5, "prefill_pass_rows", min_val=1.0, max_val=1_048_576.0)
         self.assertEqual(_validate_positive_finite_number(128, "prefill_pass_rows", min_val=1.0, max_val=1_048_576.0), 128.0)
 
+    def test_cloud_nvidia_sku_auto_resolution_and_explicit_5090_tier(self) -> None:
+        """Newly bundled cloud NVIDIA SKUs resolve cleanly without ambiguous guessing or false sm_120 claims."""
+        from cli.errors import HybridAFDError
+        from cli.main import build_parser
+        from cli.plan_cmd import run_plan_cmd
+        from fabrictune.hw_probe import load_hardware_receipt
+
+        if load_hardware_receipt("nvidia_rtx_5090") is None:
+            # Pre-v0.3.0 public exports intentionally scope out v0.3.0 cloud-burst receipts.
+            self.skipTest("v0.3.0 cloud-burst NVIDIA receipts not bundled in this export")
+
+        parser = build_parser()
+        # Explicit --gpu-sku nvidia_rtx_5090 + --mac-sku apple_m4_pro_20c resolves to sku_only (<= 18% band)
+        args = parser.parse_args(
+            [
+                "plan", "--vram", "32", "--mac-ram", "48",
+                "--gpu-sku", "nvidia_rtx_5090", "--mac-sku", "apple_m4_pro_20c",
+                "--model", "qwen4-35b-fp8", "--json",
+            ]
+        )
+        res = run_plan_cmd(args, catalog=Catalog.load())
+        self.assertTrue(res["ok"])
+        pb = res.get("predicted_benchmark") or (res.get("selected") or {}).get("predicted_benchmark") or {}
+        self.assertEqual(pb["calibration_tier"], "sku_only")
+        self.assertLessEqual(pb["decode_c1"]["base"]["band_pct"], 18.0)
+
+        # Explicit --gpu-sku WITHOUT --mac-sku on a non-preset RAM size uses real 5090 GPU ceilings while honestly keeping arch_fallback band
+        args_no_mac = parser.parse_args(
+            ["plan", "--vram", "32", "--mac-ram", "64", "--gpu-sku", "nvidia_rtx_5090", "--model", "qwen4-35b-fp8", "--json"]
+        )
+        res_no_mac = run_plan_cmd(args_no_mac, catalog=Catalog.load())
+        self.assertTrue(res_no_mac["ok"])
+        pb_no_mac = res_no_mac.get("predicted_benchmark") or (res_no_mac.get("selected") or {}).get("predicted_benchmark") or {}
+        self.assertEqual(pb_no_mac["calibration_tier"], "arch_fallback")
+
+        # Non-Blackwell --gpu-sku derives real arch (sm_89) and refuses Blackwell-only runtime models cleanly
+        args_4090 = parser.parse_args(
+            ["plan", "--vram", "24", "--mac-ram", "48", "--gpu-sku", "nvidia_rtx_4090", "--model", "qwen4-35b-fp8", "--json"]
+        )
+        with self.assertRaises(HybridAFDError) as cm_4090:
+            run_plan_cmd(args_4090, catalog=Catalog.load())
+        self.assertEqual(cm_4090.exception.code, "ERR_UNSUPPORTED_MODEL")
+        self.assertIn("sm_89", cm_4090.exception.message)
+
+        # Conflicting explicit --gpu-arch + --gpu-sku fails closed with ERR_INVALID_ARGS
+        args_conflict = parser.parse_args(
+            [
+                "plan", "--vram", "24", "--mac-ram", "48",
+                "--gpu-sku", "nvidia_rtx_4090", "--gpu-arch", "sm_120",
+                "--model", "qwen4-35b-fp8", "--json",
+            ]
+        )
+        with self.assertRaises(HybridAFDError) as cm_conf:
+            run_plan_cmd(args_conflict, catalog=Catalog.load())
+        self.assertEqual(cm_conf.exception.code, "ERR_INVALID_ARGS")
+
+        # Auto-resolution cases with explicit Mac SKU: (vram_gib, gpu_arch, expected_gpu_sku, expected_tier)
+        auto_cases = [
+            (32.0, "sm_120", "nvidia_rtx_5090", "sku_only"),
+            (32.0, None, "nvidia_rtx_5090", "sku_only"),
+            (24.0, "sm_89", "nvidia_rtx_4090", "sku_only"),
+            (24.0, "sm_86", "nvidia_rtx_3090", "sku_only"),
+            (80.0, "sm_90a", "nvidia_h100_pcie", "sku_only"),
+            (80.0, "sm_90", "nvidia_h100_pcie", "sku_only"),
+            (141.0, "sm_90a", "nvidia_h200_sxm", "sku_only"),
+            (40.0, "sm_80", "nvidia_a100_sxm4", "sku_only"),
+            # Ambiguous footprints intentionally do NOT auto-guess (stay arch_fallback unless --gpu-sku passed)
+            (16.0, "sm_120", None, "arch_fallback"),
+            (48.0, "sm_89", None, "arch_fallback"),
+            (80.0, "sm_80", None, "arch_fallback"),
+            (24.0, None, None, "arch_fallback"),
+        ]
+        for vram, arch, exp_sku, exp_tier in auto_cases:
+            cluster, _fabric, tier = build_offline_cluster_and_fabric(
+                vram_gib=vram,
+                mac_ram_gib=48.0,
+                mac_sku="apple_m4_pro_20c",
+                gpu_arch=arch,
+            )
+            self.assertEqual(tier, exp_tier, f"Failed tier for vram={vram} arch={arch}")
+            self.assertEqual(cluster["nodes"][0]["sku_id"], exp_sku, f"Failed sku_id for vram={vram} arch={arch}")
+
 
 if __name__ == "__main__":
     unittest.main()

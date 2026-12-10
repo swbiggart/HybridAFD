@@ -911,6 +911,7 @@ class TestPredictorCalibrationGate(unittest.TestCase):
         mem_hits = 0
         mem_total = 0
         checked_presets = 0
+        manifest_presets = 0
 
         for pname, pr in active_presets.items():
             rp = REPO_ROOT / pr.receipt
@@ -928,9 +929,6 @@ class TestPredictorCalibrationGate(unittest.TestCase):
             )
 
             rec = json.loads(rp.read_text(encoding="utf-8"))
-            dc1 = pb.get("decode_c1") or {}
-            spec_p = dc1.get("speculative")
-            base_p = dc1.get("base") or {}
             entry = entries_by_receipt.get(pr.receipt)
             gt = (entry or {}).get("ground_truth") or {}
 
@@ -964,6 +962,41 @@ class TestPredictorCalibrationGate(unittest.TestCase):
                     mem_total += 1
                     if ok:
                         mem_hits += 1
+
+            # Always enforce node memory peak_gib coverage across EVERY active preset (incl. v0.3.0 models)
+            nm = pb.get("node_memory_gib") or {}
+            mem_nodes = _resolve_json_path(rec, "metrics.memory.nodes") or []
+            cuda_nodes = [nd for nd in mem_nodes if isinstance(nd, dict) and str(nd.get("kind") or "").lower() == "cuda"]
+            metal_nodes = [nd for nd in mem_nodes if isinstance(nd, dict) and str(nd.get("kind") or "").lower() == "metal"]
+            pred_gpus = [nm[k] for k in sorted(nm) if k.startswith("gpu") and isinstance(nm.get(k), dict)]
+            pred_macs = [nm[k] for k in sorted(nm) if k.startswith("mac") and isinstance(nm.get(k), dict)]
+
+            if len(cuda_nodes) == 1 and len(pred_gpus) > 1:
+                mv = cuda_nodes[0].get("peak_gib") if cuda_nodes[0].get("peak_gib") is not None else cuda_nodes[0].get("used_gib")
+                p_sum = sum(float(pg.get("device_peak_gib") or 0.0) for pg in pred_gpus)
+                p_band = max(float(pg.get("band_pct") or 0.0) for pg in pred_gpus)
+                if isinstance(mv, (int, float)) and mv > 0:
+                    _record(mv, p_sum, p_band, kind="memory")
+            else:
+                for idx_g, nd in enumerate(cuda_nodes):
+                    if idx_g < len(pred_gpus):
+                        mv = nd.get("peak_gib") if nd.get("peak_gib") is not None else nd.get("used_gib")
+                        if isinstance(mv, (int, float)) and mv > 0:
+                            _record(mv, pred_gpus[idx_g].get("device_peak_gib"), pred_gpus[idx_g].get("band_pct"), kind="memory")
+            for idx_m, nd in enumerate(metal_nodes):
+                if idx_m < len(pred_macs):
+                    mv = nd.get("peak_gib") if nd.get("peak_gib") is not None else nd.get("used_gib")
+                    if isinstance(mv, (int, float)) and mv > 0:
+                        _record(mv, pred_macs[idx_m].get("device_peak_gib"), pred_macs[idx_m].get("band_pct"), kind="memory")
+
+            # Score v1.2 decode/concurrency/prefill intervals on v1.2 calibration-manifest presets
+            # (memory coverage above is enforced across ALL active presets including v0.3.0 models).
+            if entry is None:
+                continue
+            manifest_presets += 1
+            dc1 = pb.get("decode_c1") or {}
+            spec_p = dc1.get("speculative")
+            base_p = dc1.get("base") or {}
 
             # 1. C=1 headline (drafter-matched: bundled MTP-1 for Qwen4, Adaptive DSpark-7 for DS41, etc.)
             meas_c1 = _resolve_json_path(rec, gt["spec_c1_path"]) if gt.get("spec_c1_path") else _resolve_json_path(rec, "metrics.c1.pooled_tok_s")
@@ -1005,7 +1038,17 @@ class TestPredictorCalibrationGate(unittest.TestCase):
 
             # 4. Prefill cold_tok_s at 8K / 32K (map measured prompt length to nearest nominal displayed bucket)
             pf_rows_pred = [r for r in (pb.get("prefill") or []) if isinstance(r, dict) and r.get("prompt_tokens")]
-            for pf_spec in gt.get("prefill") or []:
+            pf_specs = list(gt.get("prefill") or [])
+            if not pf_specs:
+                ctx_map = rec.get("metrics", {}).get("context") or {}
+                for lbl, nom in (("8k", 8192), ("32k", 32768)):
+                    crow = ctx_map.get(lbl)
+                    if isinstance(crow, dict) and crow.get("cold_prefill_tok_s"):
+                        pf_specs.append({
+                            "prompt_tokens": int(crow.get("prompt_tokens") or nom),
+                            "path": f"metrics.context.{lbl}.cold_prefill_tok_s",
+                        })
+            for pf_spec in pf_specs:
                 ptoks = int(pf_spec["prompt_tokens"])
                 meas_pf = _resolve_json_path(rec, pf_spec["path"])
                 if not isinstance(meas_pf, (int, float)) or not pf_rows_pred:
@@ -1016,38 +1059,22 @@ class TestPredictorCalibrationGate(unittest.TestCase):
                     prow = min(pf_rows_pred, key=lambda r: abs(int(r["prompt_tokens"]) - ptoks))
                 _record(meas_pf, prow.get("cold_tok_s"), prow.get("band_pct"), kind="prefill")
 
-            # 5. Node memory peak_gib (GPU + Mac, handling aggregate 2-GPU receipt nodes)
-            nm = pb.get("node_memory_gib") or {}
-            mem_nodes = _resolve_json_path(rec, "metrics.memory.nodes") or []
-            cuda_nodes = [nd for nd in mem_nodes if isinstance(nd, dict) and str(nd.get("kind") or "").lower() == "cuda"]
-            metal_nodes = [nd for nd in mem_nodes if isinstance(nd, dict) and str(nd.get("kind") or "").lower() == "metal"]
-            pred_gpus = [nm[k] for k in sorted(nm) if k.startswith("gpu") and isinstance(nm.get(k), dict)]
-            pred_macs = [nm[k] for k in sorted(nm) if k.startswith("mac") and isinstance(nm.get(k), dict)]
-
-            if len(cuda_nodes) == 1 and len(pred_gpus) > 1:
-                mv = cuda_nodes[0].get("peak_gib") if cuda_nodes[0].get("peak_gib") is not None else cuda_nodes[0].get("used_gib")
-                p_sum = sum(float(pg.get("device_peak_gib") or 0.0) for pg in pred_gpus)
-                p_band = max(float(pg.get("band_pct") or 0.0) for pg in pred_gpus)
-                if isinstance(mv, (int, float)) and mv > 0:
-                    _record(mv, p_sum, p_band, kind="memory")
-            else:
-                for idx_g, nd in enumerate(cuda_nodes):
-                    if idx_g < len(pred_gpus):
-                        mv = nd.get("peak_gib") if nd.get("peak_gib") is not None else nd.get("used_gib")
-                        if isinstance(mv, (int, float)) and mv > 0:
-                            _record(mv, pred_gpus[idx_g].get("device_peak_gib"), pred_gpus[idx_g].get("band_pct"), kind="memory")
-            for idx_m, nd in enumerate(metal_nodes):
-                if idx_m < len(pred_macs):
-                    mv = nd.get("peak_gib") if nd.get("peak_gib") is not None else nd.get("used_gib")
-                    if isinstance(mv, (int, float)) and mv > 0:
-                        _record(mv, pred_macs[idx_m].get("device_peak_gib"), pred_macs[idx_m].get("band_pct"), kind="memory")
-
-        self.assertGreater(checked_presets, 0)
+        self.assertEqual(
+            checked_presets,
+            12,
+            f"Expected all 12 active receipt-backed presets checked (got {checked_presets})",
+        )
+        self.assertGreater(manifest_presets, 0)
+        self.assertEqual(
+            mem_total,
+            26,
+            f"Expected 26 memory checks across all 12 active presets (got {mem_total})",
+        )
         self.assertGreater(disp_total, 0)
         self.assertGreaterEqual(
             prefill_scored,
-            2 * checked_presets,
-            f"Expected >= {2 * checked_presets} displayed prefill rows scored across presets, got {prefill_scored}",
+            2 * manifest_presets,
+            f"Expected >= {2 * manifest_presets} displayed prefill rows scored across calibrated presets, got {prefill_scored}",
         )
         self.assertEqual(
             mem_hits,

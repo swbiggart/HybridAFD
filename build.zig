@@ -61,10 +61,12 @@ fn buildStatsRegistry(
     minimax_mod: *std.Build.Module,
     nemotron_mod: *std.Build.Module,
     qwen35_mod: *std.Build.Module,
+    inkling2_mod: *std.Build.Module,
     has_qwen4: bool,
     has_minimax: bool,
     has_nemotron: bool,
     has_qwen35: bool,
+    has_inkling2: bool,
 ) *std.Build.Module {
     var buf: std.ArrayList(u8) = .empty;
     const alloc = b.allocator;
@@ -74,10 +76,12 @@ fn buildStatsRegistry(
     if (has_nemotron) buf.appendSlice(alloc, "const nemotron_afd = @import(\"nemotron\").afd;\n") catch @panic("OOM");
     if (has_qwen4) buf.appendSlice(alloc, "const qwen4_afd = @import(\"qwen4\").family.cuda_afd;\n") catch @panic("OOM");
     if (has_qwen35) buf.appendSlice(alloc, "const qwen35_afd = @import(\"qwen35\").afd;\n") catch @panic("OOM");
+    if (has_inkling2) buf.appendSlice(alloc, "const inkling2_afd = @import(\"inkling2\").afd;\n") catch @panic("OOM");
     buf.appendSlice(alloc, "pub fn formatStatsJson(a: Allocator) ![]u8 {\n") catch @panic("OOM");
     if (has_minimax) buf.appendSlice(alloc, "    if (minimax_afd.global_stats.active.load(.acquire)) return minimax_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_nemotron) buf.appendSlice(alloc, "    if (nemotron_afd.global_stats.active.load(.acquire)) return nemotron_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_qwen4) buf.appendSlice(alloc, "    if (qwen4_afd.global_stats.active.load(.acquire)) return qwen4_afd.formatStatsJson(a);\n") catch @panic("OOM");
+    if (has_inkling2) buf.appendSlice(alloc, "    if (inkling2_afd.global_stats.active.load(.acquire)) return inkling2_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_qwen35) {
         buf.appendSlice(alloc, "    return qwen35_afd.formatStatsJson(a);\n") catch @panic("OOM");
     } else {
@@ -88,6 +92,7 @@ fn buildStatsRegistry(
     if (has_nemotron) buf.appendSlice(alloc, "    nemotron_afd.resetStats();\n") catch @panic("OOM");
     if (has_qwen4) buf.appendSlice(alloc, "    qwen4_afd.resetStats();\n") catch @panic("OOM");
     if (has_qwen35) buf.appendSlice(alloc, "    qwen35_afd.resetStats();\n") catch @panic("OOM");
+    if (has_inkling2) buf.appendSlice(alloc, "    inkling2_afd.resetStats();\n") catch @panic("OOM");
     buf.appendSlice(alloc, "}\n") catch @panic("OOM");
 
     const wf = b.addWriteFiles();
@@ -101,6 +106,7 @@ fn buildStatsRegistry(
     if (has_nemotron) m.addImport("nemotron", nemotron_mod);
     if (has_qwen4) m.addImport("qwen4", qwen4_mod);
     if (has_qwen35) m.addImport("qwen35", qwen35_mod);
+    if (has_inkling2) m.addImport("inkling2", inkling2_mod);
     return m;
 }
 
@@ -113,7 +119,7 @@ fn dirExists(b: *std.Build, rel: []const u8) bool {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast or small (default fast)") orelse .fast;
-    const mode = b.option([]const u8, "mode", "Build mode: mac_worker|mac_server|dsv41_server|cuda_server|test") orelse "test";
+    const mode = b.option([]const u8, "mode", "Build mode: mac_worker|mac_server|dsv41_server|ergo_server|cuda_server|test") orelse "test";
     const macos_sdk = b.option([]const u8, "macos-sdk", "macOS SDK path") orelse "";
     const macos_min = b.option([]const u8, "macos-min", "macOS deployment target") orelse "26.0";
     const gpu = b.option([]const u8, "gpu", "CUDA SM target (e.g. sm_120, sm_121)") orelse "sm_120";
@@ -139,6 +145,7 @@ pub fn build(b: *std.Build) void {
         "metal/common/zstd_bounded.zig",
         "metal/common/hf_direct_loader.zig",
         "metal/common/pso_spec.zig",
+        "metal/common/hop_opt.zig",
         "metal/wire_safety.zig",
     }) |tf_path| {
         const tm = b.createModule(.{ .root_source_file = b.path(tf_path), .target = target, .optimize = .Debug, .link_libc = true });
@@ -189,10 +196,11 @@ pub fn build(b: *std.Build) void {
 
     if (std.mem.eql(u8, mode, "test")) return;
 
+    const tf_mode = if (std.mem.eql(u8, mode, "ergo_server")) "dsv41_server" else mode;
     const tf_dep = (if (version) |v| b.lazyDependency("tensorfold", .{
         .target = target,
         .optimize = optimize,
-        .@"hybridafd-mode" = mode,
+        .@"hybridafd-mode" = tf_mode,
         .@"macos-sdk" = macos_sdk,
         .gpu = gpu,
         .nvcc = nvcc,
@@ -200,7 +208,7 @@ pub fn build(b: *std.Build) void {
     }) else b.lazyDependency("tensorfold", .{
         .target = target,
         .optimize = optimize,
-        .@"hybridafd-mode" = mode,
+        .@"hybridafd-mode" = tf_mode,
         .@"macos-sdk" = macos_sdk,
         .gpu = gpu,
         .nvcc = nvcc,
@@ -335,6 +343,37 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&b.addInstallArtifact(srv_exe, .{}).step);
         step.dependOn(&b.addInstallArtifact(pack_exe, .{}).step);
         step.dependOn(&b.addInstallArtifact(tok_exe, .{}).step);
+    } else if (std.mem.eql(u8, mode, "ergo_server")) {
+        const dsv41 = tf_dep.module("dsv41");
+        const afd_mod = b.createModule(.{
+            .root_source_file = b.path("coordinators/ergo/cuda_afd.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "dsv41", .module = dsv41 },
+                .{ .name = "afd_common", .module = afd_common },
+                .{ .name = "engine_api", .module = tf_dep.module("engine_api") },
+                .{ .name = "core", .module = tf_dep.module("core") },
+                .{ .name = "tokenizer", .module = tf_dep.module("tokenizer") },
+                .{ .name = "dsv41_serve", .module = tf_dep.module("dsv41_serve") },
+                .{ .name = "lanes", .module = tf_dep.module("lanes") },
+                .{ .name = "json", .module = tf_dep.module("json") },
+            },
+        });
+        afd_mod.addIncludePath(b.path("proto"));
+        afd_mod.addLibraryPath(.{ .cwd_relative = afd_lib_dir });
+        afd_mod.addRPathSpecial("$ORIGIN/../lib");
+        afd_mod.linkSystemLibrary("ergo_hybrid_afd", .{});
+
+        const srv_mod = tf_dep.module("server_main");
+        const cli_mod = tf_dep.module("checkpoint_cli");
+        srv_mod.addImport("native_engines", afd_mod);
+        cli_mod.addImport("native_engines", afd_mod);
+        const srv_exe = b.addExecutable(.{ .name = "hybridafd-ergo-server", .root_module = srv_mod });
+        srv_exe.each_lib_rpath = false;
+        const step = b.step("ergo-server", "Build Amazon Ergo 1.1T MXFP4 HybridAFD server");
+        step.dependOn(&b.addInstallArtifact(srv_exe, .{}).step);
     } else if (std.mem.eql(u8, mode, "cuda_server")) {
         const sm = if (std.mem.startsWith(u8, gpu, "sm_")) gpu[3..] else if (std.mem.eql(u8, gpu, "spark")) "121" else gpu;
         const ver_run = b.addSystemCommand(&.{ nvcc, "--version" });
@@ -349,11 +388,13 @@ pub fn build(b: *std.Build) void {
         const minimax_mod = tf_dep.module("minimax_m3_cuda");
         const nemotron_mod = tf_dep.module("nemotron");
         const qwen35_mod = tf_dep.module("qwen35");
+        const inkling2_mod = tf_dep.module("inkling2");
 
         const has_qwen4 = dirExists(b, "coordinators/qwen4");
         const has_minimax = dirExists(b, "coordinators/minimax_m3");
         const has_nemotron = dirExists(b, "coordinators/nemotron");
         const has_qwen35 = dirExists(b, "coordinators/qwen3_5");
+        const has_inkling2 = dirExists(b, "coordinators/inkling2");
 
         if (has_qwen4) {
             const sm_a = if (std.mem.eql(u8, sm, "120") or std.mem.eql(u8, sm, "121")) b.fmt("{s}a", .{sm}) else sm;
@@ -392,8 +433,11 @@ pub fn build(b: *std.Build) void {
             qwen35_mod.addImport("afd_moe_fatbin", afd_ops_mod);
             qwen35_mod.addImport("afd_common", afd_common);
         }
+        if (has_inkling2) {
+            inkling2_mod.addImport("afd_common", afd_common);
+        }
 
-        const stats_reg = buildStatsRegistry(b, target, optimize, qwen4_mod, minimax_mod, nemotron_mod, qwen35_mod, has_qwen4, has_minimax, has_nemotron, has_qwen35);
+        const stats_reg = buildStatsRegistry(b, target, optimize, qwen4_mod, minimax_mod, nemotron_mod, qwen35_mod, inkling2_mod, has_qwen4, has_minimax, has_nemotron, has_qwen35, has_inkling2);
         const dispatch = b.createModule(.{
             .root_source_file = b.path("coordinators/native_cuda_dispatch.zig"),
             .target = target,

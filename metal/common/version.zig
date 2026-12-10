@@ -3,4 +3,4 @@
 //! Synchronized from repository root `VERSION` by `scripts/bootstrap.sh` and
 //! intentionally excluded from `tools/affected_benchmarks.py` kernel fingerprints
 //! so future version bumps never invalidate certified benchmark receipts.
-pub const VERSION: []const u8 = "0.2.2";
+pub const VERSION: []const u8 = "0.3.0";

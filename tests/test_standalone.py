@@ -175,7 +175,7 @@ class TestStandaloneCliEndToEnd(unittest.TestCase):
         self.assertNotIn("deepseek-v41-flash", expected_standalone)
 
         rc_bad, err_bad = _run_cli_json([
-            "plan", "--standalone", "gpu", "--preset", "1x-rtx5090-512g-qwen4-bf16", "--json",
+            "plan", "--standalone", "gpu", "--preset", "1x-rtx5090-48g-qwen4-fp8", "--json",
         ])
         self.assertNotEqual(rc_bad, 0)
         self.assertEqual(err_bad["code"], "ERR_INVALID_ARGS")
@@ -627,8 +627,8 @@ class TestStandaloneServeSafetyAndPleResolver(unittest.TestCase):
     def test_split_mode_zero_regression_on_presets_and_ple_auto(self) -> None:
         cat = Catalog.load()
         for preset_name, exp_k in (
+            ("1x-rtx5090-48g-qwen4-fp8", 21),
             ("1x-rtx5090-128g-qwen4-fp8", 21),
-            ("1x-rtx5090-512g-qwen4-bf16", 10),
             ("1x-rtx6000-512g-qwen4-bf16-2x1m", 20),
         ):
             res = run_plan_cmd(SimpleNamespace(preset=preset_name), catalog=cat)

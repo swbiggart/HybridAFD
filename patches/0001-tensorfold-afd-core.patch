@@ -26,7 +26,6 @@ index 0000000..828bf74
 +const cuda_build = @import("cuda.zig");
 +const cuda_engines = @import("cuda_engines.zig");
 +const catalog = @import("cuda_kernels.zig");
-+
 +fn put(b: *std.Build, name: []const u8, mod: *std.Build.Module) void {
 +    b.modules.put(b.allocator, b.dupe(name), mod) catch @panic("OOM");
 +}
@@ -170,6 +169,7 @@ index 0000000..828bf74
 +        put(b, "minimax_m3_cuda", eng.engines.import_table.get("minimax_m3_cuda").?);
 +        put(b, "nemotron", mods.nemotron);
 +        put(b, "qwen35", mods.qwen35);
++        put(b, "inkling2", eng.engines.import_table.get("inkling2").?);
 +        put(b, "sys", eng.engines.import_table.get("sys").?);
 +        put(b, "checkpoint_cli", cli);
 +        put(b, "server_main", srv);

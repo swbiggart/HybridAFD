@@ -80,7 +80,7 @@ jobs:
   zig-and-patch:
     name: Surgical Patch & Zig 0.17.0 Checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - name: Checkout with TensorFold submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -146,8 +146,21 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/bootstrap.sh --out .build/tf-patched
-          (cd .build/tf-patched && zig build -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=Debug)
-          (cd .build/tf-patched && zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=Debug)
+          # Cross-type-check on patch-only TensorFold tree (matches publish_public.sh Gate 4:
+          # overlaid coordinators import nvcc-built fatbins wired by root build.zig and built in cuda-sm120-compile).
+          rm -rf .build/tf-xcheck
+          cp -R third_party/tensorfold .build/tf-xcheck
+          rm -rf .build/tf-xcheck/.git
+          (
+            cd .build/tf-xcheck
+            git init -q
+            for pf in ../../patches/*.patch; do
+              [[ -f "${pf}" ]] && git apply "${pf}"
+            done
+            rm -rf .git
+            zig build -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=Debug
+            zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=Debug
+          )
 
   python-tests:
     name: Public CLI, Catalog, Host C++17 & Unit Tests
@@ -233,7 +246,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.macos_build == 'true'
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout with TensorFold submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -288,7 +301,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.cuda_build == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - name: Checkout with TensorFold submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

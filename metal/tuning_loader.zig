@@ -282,13 +282,18 @@ pub const RuntimeModelDims = struct {
     experts: u32 = 0,
     topk: u32 = 0,
     vocab_size: u32 = 0,
-    act_mode: u32 = 0, // 0=SwiGLU, 1=ClampedSwiGLU, 2=SwiGLUOai, 3=ReLU2 (no gate_proj)
+    act_mode: u32 = 0, // 0=SwiGLU, 1=ClampedSwiGLU, 2=SwiGLUOai, 3=ReLU2 (no gate_proj), 4=SoftcappedSwiGLU (Inkling-2)
     act_limit: f32 = 0.0,
     swiglu_alpha: f32 = 1.702,
     swiglu_limit: f32 = 7.0,
+    mlp_gate_softcap: f32 = 0.0,
+    mlp_up_softcap: f32 = 0.0,
     routed_scale: f32 = 1.0,
+    rms_eps: f32 = 1e-6,
     is_nvfp4: bool = false,
+    is_inkling2: bool = false,
     no_gate: bool = false,
+    expert_output_rms_norm: bool = false,
     has_layer_pattern: bool = false,
     moe_layer_mask: u128 = 0,
 
@@ -308,10 +313,13 @@ pub const RuntimeModelDims = struct {
         var d: RuntimeModelDims = .{};
         d.num_layers = TuningConfig.parseTopLevelJsonUint(sub, "num_hidden_layers") orelse
             TuningConfig.parseTopLevelJsonUint(text, "num_hidden_layers") orelse 0;
-        d.hidden = TuningConfig.parseTopLevelJsonUint(sub, "moe_latent_size") orelse
-            TuningConfig.parseTopLevelJsonUint(text, "moe_latent_size") orelse
-            TuningConfig.parseTopLevelJsonUint(sub, "hidden_size") orelse
-            TuningConfig.parseTopLevelJsonUint(text, "hidden_size") orelse 0;
+        const latent_sz = TuningConfig.parseTopLevelJsonUint(sub, "moe_latent_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "moe_latent_size") orelse 0;
+        d.hidden = if (latent_sz > 0)
+            latent_sz
+        else
+            (TuningConfig.parseTopLevelJsonUint(sub, "hidden_size") orelse
+                TuningConfig.parseTopLevelJsonUint(text, "hidden_size") orelse 0);
         d.inter = TuningConfig.parseTopLevelJsonUint(sub, "moe_intermediate_size") orelse
             TuningConfig.parseTopLevelJsonUint(text, "moe_intermediate_size") orelse
             TuningConfig.parseTopLevelJsonUint(sub, "intermediate_size") orelse
@@ -326,14 +334,34 @@ pub const RuntimeModelDims = struct {
             TuningConfig.parseTopLevelJsonUint(text, "num_experts_per_tok") orelse 0;
         d.vocab_size = TuningConfig.parseTopLevelJsonUint(sub, "vocab_size") orelse
             TuningConfig.parseTopLevelJsonUint(text, "vocab_size") orelse 0;
-        if (parseTopLevelF32(sub, "routed_scaling_factor") orelse parseTopLevelF32(text, "routed_scaling_factor")) |rs| {
+        if (parseTopLevelF32(sub, "moe_routed_scaling_factor") orelse
+            parseTopLevelF32(text, "moe_routed_scaling_factor") orelse
+            parseTopLevelF32(sub, "routed_scaling_factor") orelse
+            parseTopLevelF32(text, "routed_scaling_factor") orelse
+            parseTopLevelF32(sub, "route_scale") orelse
+            parseTopLevelF32(text, "route_scale")) |rs|
+        {
             d.routed_scale = rs;
+        }
+        if (parseTopLevelF32(sub, "rms_norm_eps") orelse parseTopLevelF32(text, "rms_norm_eps")) |eps| {
+            d.rms_eps = eps;
+        }
+        if (TuningConfig.parseTopLevelJsonBool(sub, "moe_expert_output_rms_norm") orelse
+            TuningConfig.parseTopLevelJsonBool(text, "moe_expert_output_rms_norm")) |enorm|
+        {
+            d.expert_output_rms_norm = enorm;
         }
         if (parseTopLevelF32(sub, "swiglu_alpha") orelse parseTopLevelF32(text, "swiglu_alpha")) |sa| {
             d.swiglu_alpha = sa;
         }
         if (parseTopLevelF32(sub, "swiglu_limit") orelse parseTopLevelF32(text, "swiglu_limit")) |sl| {
             d.swiglu_limit = sl;
+        }
+        if (parseTopLevelF32(sub, "mlp_gate_softcap") orelse parseTopLevelF32(text, "mlp_gate_softcap")) |gc| {
+            d.mlp_gate_softcap = gc;
+        }
+        if (parseTopLevelF32(sub, "mlp_up_softcap") orelse parseTopLevelF32(text, "mlp_up_softcap")) |uc| {
+            d.mlp_up_softcap = uc;
         }
         if (std.mem.indexOf(u8, text, "NVFP4") != null or std.mem.indexOf(u8, text, "nvfp4") != null) {
             d.is_nvfp4 = true;
@@ -354,11 +382,33 @@ pub const RuntimeModelDims = struct {
             TuningConfig.parseTopLevelJsonStr(text, "mlp_hidden_act") orelse "";
         const mtype = TuningConfig.parseTopLevelJsonStr(sub, "model_type") orelse
             TuningConfig.parseTopLevelJsonStr(text, "model_type") orelse "";
-        if (std.mem.eql(u8, mlp_act, "relu2")) {
+        if (std.mem.eql(u8, mtype, "ergo")) {
+            d.act_mode = 3;
+            d.no_gate = true;
+            d.expert_output_rms_norm = true;
+            const n_dense = TuningConfig.parseTopLevelJsonUint(sub, "num_dense_blocks") orelse
+                TuningConfig.parseTopLevelJsonUint(text, "num_dense_blocks") orelse 1;
+            if (!d.has_layer_pattern and d.num_layers > n_dense and d.num_layers <= 128) {
+                d.has_layer_pattern = true;
+                var mask: u128 = 0;
+                var li: u32 = n_dense;
+                while (li < d.num_layers) : (li += 1) {
+                    mask |= (@as(u128, 1) << @intCast(li));
+                }
+                d.moe_layer_mask = mask;
+            }
+        } else if (std.mem.eql(u8, mlp_act, "relu2")) {
             d.act_mode = 3;
             d.no_gate = true;
             // Preserve parsed routed_scaling_factor from config.json; coordinators that
             // pre-multiply router weights on GPU signal AFD_FLAG_WTS_PRESCALED in the wire header.
+        } else if (std.mem.indexOf(u8, mtype, "inkling2") != null or
+            d.mlp_gate_softcap > 0.0 or d.mlp_up_softcap > 0.0)
+        {
+            d.is_inkling2 = true;
+            d.act_mode = 4;
+            if (d.mlp_gate_softcap <= 0.0) d.mlp_gate_softcap = 4.0;
+            if (d.mlp_up_softcap <= 0.0) d.mlp_up_softcap = 25.0;
         } else if (std.mem.indexOf(u8, mtype, "deepseek") != null and
             (std.mem.indexOf(u8, text, "engram") != null or std.mem.indexOf(u8, mtype, "v4") != null))
         {
@@ -478,4 +528,52 @@ test "tuning_loader: RuntimeModelDims depth-scoping ignores nested vision_config
     try std.testing.expectEqual(@as(u32, 248320), dims.vocab_size);
     try std.testing.expect(!dims.no_gate);
     try std.testing.expectEqual(@as(u32, 0), dims.act_mode);
+}
+
+test "tuning_loader: RuntimeModelDims parses Ergo RMSNorm/ReLU2 and Inkling-2 SoftcappedSwiGLU" {
+    const ergo_json =
+        \\{
+        \\  "model_type": "ergo",
+        \\  "num_hidden_layers": 64,
+        \\  "num_dense_blocks": 1,
+        \\  "hidden_size": 6144,
+        \\  "moe_latent_size": 0,
+        \\  "moe_intermediate_size": 3072,
+        \\  "num_local_experts": 128,
+        \\  "num_experts_per_tok": 8,
+        \\  "rms_norm_eps": 1e-5,
+        \\  "moe_routed_scaling_factor": 2.828427
+        \\}
+    ;
+    const ergo = RuntimeModelDims.parseFromJson(ergo_json);
+    try std.testing.expectEqual(@as(u32, 6144), ergo.hidden);
+    try std.testing.expectEqual(@as(u32, 3072), ergo.inter);
+    try std.testing.expectEqual(@as(u32, 3), ergo.act_mode);
+    try std.testing.expect(ergo.no_gate);
+    try std.testing.expect(ergo.expert_output_rms_norm);
+    try std.testing.expect(!ergo.isMoeLayer(0));
+    try std.testing.expect(ergo.isMoeLayer(1));
+    try std.testing.expect(ergo.isMoeLayer(63));
+    try std.testing.expectApproxEqAbs(@as(f32, 1e-5), ergo.rms_eps, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.828427), ergo.routed_scale, 1e-5);
+
+    const ink_json =
+        \\{
+        \\  "model_type": "inkling2",
+        \\  "num_hidden_layers": 48,
+        \\  "hidden_size": 4608,
+        \\  "moe_intermediate_size": 2304,
+        \\  "num_experts": 384,
+        \\  "num_experts_per_tok": 8,
+        \\  "mlp_gate_softcap": 4.0,
+        \\  "mlp_up_softcap": 25.0,
+        \\  "route_scale": 8.0
+        \\}
+    ;
+    const ink = RuntimeModelDims.parseFromJson(ink_json);
+    try std.testing.expect(ink.is_inkling2);
+    try std.testing.expectEqual(@as(u32, 4), ink.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), ink.mlp_gate_softcap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), ink.mlp_up_softcap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), ink.routed_scale, 1e-6);
 }
