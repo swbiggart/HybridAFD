@@ -1969,6 +1969,29 @@ class TestValidateReceipts(unittest.TestCase):
         res_nem = vr.validate_receipt_data(r_nem, now_utc=FIXED_NOW)
         self.assertTrue(res_nem["ok"], res_nem["hard_fails"])
 
+    def test_standalone_roofline_crosscheck_rejects_stale_prefill_and_dram_eff(self) -> None:
+        sb = _base_valid_standalone()
+        sb["metrics"]["context"]["32k"]["cold_prefill_tok_s"] = 2223.66
+        live_pf32 = 2223.66
+        live_off = float(sb["metrics"]["c1"]["undrafted_pooled_tok_s"])
+        sb["metrics"]["roofline"]["dram_bound_decode_tok_s"] = 100.0
+        sb["metrics"]["roofline"]["dram_efficiency_pct"] = round(live_off, 2)
+        sb["metrics"]["roofline"]["prefill_32k_cold_tok_s"] = round(live_pf32, 2)
+        res_ok = vr.validate_receipt_data(sb, now_utc=FIXED_NOW)
+        self.assertTrue(res_ok["ok"], res_ok["hard_fails"])
+
+        sb_stale_pf = copy.deepcopy(sb)
+        sb_stale_pf["metrics"]["roofline"]["prefill_32k_cold_tok_s"] = round(live_pf32 * 4.0, 2)
+        res_pf = vr.validate_receipt_data(sb_stale_pf, now_utc=FIXED_NOW)
+        self.assertFalse(res_pf["ok"])
+        self.assertIn("gate5_roofline", res_pf["failing_gates"])
+
+        sb_stale_dram = copy.deepcopy(sb)
+        sb_stale_dram["metrics"]["roofline"]["dram_efficiency_pct"] = round(live_off + 15.0, 2)
+        res_dram = vr.validate_receipt_data(sb_stale_dram, now_utc=FIXED_NOW)
+        self.assertFalse(res_dram["ok"])
+        self.assertIn("gate5_roofline", res_dram["failing_gates"])
+
 
 if __name__ == "__main__":
     unittest.main()

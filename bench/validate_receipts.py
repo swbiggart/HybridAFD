@@ -76,6 +76,7 @@ PERFORMANCE_WAIVER_CHECKS = frozenset({
     "rpc_wire_ratio",
     "wire_coalescing_ratio",
     "worker_host_us",
+    "hop_latency",
     "dvfs_droop_ratio",
     "regression_pct",
     "concurrency_scaling",
@@ -1706,6 +1707,9 @@ def validate_receipt_data(
             return False
 
         declared_remote_layers = sum(1 for x in pl_layers if _is_remote_layer(x))
+    elif isinstance(cfg, dict) and _f(cfg.get("remote_layers")) is not None:
+        declared_remote_layers = int(_f(cfg.get("remote_layers")))
+    if declared_remote_layers is not None:
         tm = topo.get("model") if isinstance(topo.get("model"), dict) else {}
         tm_feats = tm.get("features") if isinstance(tm.get("features"), dict) else {}
         moe_layers_f = _f(tm.get("moe_layers")) or _f(tm_feats.get("moe_layers"))
@@ -1991,6 +1995,29 @@ def validate_receipt_data(
                 hard_fails.append(
                     "waiver_policy: metrics.roofline.status='waived' requires at least one valid, unexpired, policy-compliant waiver"
                 )
+        if resolved_mode == "standalone":
+            # Cross-check standalone roofline summary fields against live metrics so stale blocks fail closed.
+            rf_pf32 = _f(rf.get("prefill_32k_cold_tok_s"))
+            ctx_m = mt.get("context") if isinstance(mt.get("context"), dict) else {}
+            live_32k = ctx_m.get("32k") or ctx_m.get("32K") or {}
+            live_pf32 = _f(live_32k.get("cold_prefill_tok_s")) if isinstance(live_32k, dict) else None
+            if rf_pf32 is not None and live_pf32 is not None and live_pf32 > 0.0:
+                if abs(rf_pf32 - live_pf32) > max(1.0, 0.01 * live_pf32):
+                    hard_fails.append(
+                        f"gate5_roofline: standalone roofline.prefill_32k_cold_tok_s ({rf_pf32:.2f}) diverges from live context.32k.cold_prefill_tok_s ({live_pf32:.2f})"
+                    )
+            rf_dram_eff = _f(rf.get("dram_efficiency_pct"))
+            rf_bound = _f(rf.get("dram_bound_decode_tok_s"))
+            c1_m = mt.get("c1") if isinstance(mt.get("c1"), dict) else {}
+            live_off = _f(c1_m.get("undrafted_pooled_tok_s"))
+            if live_off is None:
+                live_off = _f(c1_m.get("pooled_tok_s"))
+            if rf_dram_eff is not None and rf_bound is not None and rf_bound > 0.0 and live_off is not None and live_off > 0.0:
+                exp_eff = (100.0 * live_off) / rf_bound
+                if abs(rf_dram_eff - exp_eff) > 1.0:
+                    hard_fails.append(
+                        f"gate5_roofline: standalone roofline.dram_efficiency_pct ({rf_dram_eff:.2f}%) diverges from live undrafted/dram_bound ({exp_eff:.2f}%)"
+                    )
 
     # Fail-closed breakdown & step_anatomy
     _check_breakdown_and_step_anatomy(mt, mode=resolved_mode, waived=waived, hard_fails=hard_fails, soft_warns=soft_warns)
