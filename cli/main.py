@@ -47,8 +47,10 @@ LINK_TOPOLOGY_CHOICES = (
     "dual_25gbe_striped",
     "single_100gbe",
     "dual_100gbe_striped",
-    "dual_40g_usb4",
+    "direct_tb_ip",
     "single_40g_usb4",
+    "dual_40g_usb4",
+    "single_80g_tb5",
 )
 
 
@@ -109,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--mac-count", type=int, default=None, choices=(1, 2), help="Number of Apple Silicon Macs (1 or 2; 2 = EP=2 sharded experts for deepseek-v41-flash).")
     p_plan.add_argument("--host-ram", type=float, default=64.0, help="Linux GPU host usable RAM in GiB (default 64.0).")
     p_plan.add_argument("--link-class", default=None, choices=("1gbe", "2.5gbe", "10gbe", "25gbe", "40g_usb4", "80g_tb5", "100gbe", "tb5_pcie_100gbe", "400g_roce"), help="Physical fabric link class for predicted throughput.")
-    p_plan.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="Transport topology: single_10gbe, dual_10gbe_striped, single_25gbe, dual_25gbe_striped, single_100gbe, dual_100gbe_striped, single_40g_usb4, or dual_40g_usb4.")
+    p_plan.add_argument("--link-topology", default=None, choices=LINK_TOPOLOGY_CHOICES, help="Transport topology: single_10gbe, dual_10gbe_striped, single_25gbe, dual_25gbe_striped, single_100gbe, dual_100gbe_striped, direct_tb_ip, single_40g_usb4, dual_40g_usb4, or single_80g_tb5.")
     p_plan.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode: auto (RAM >=220 GiB else NVMe <=8 GiB), rtx_ram, nvme (L1+L14), or l14_nvme.")
     p_plan.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode: auto, ram (host/unified RAM), rtx_ram, or nvme.")
     p_plan.add_argument("--standalone", default=None, choices=("gpu", "mac"), help="Plan a single-machine standalone run (1x CUDA GPU or 1x Apple Silicon Mac) instead of a split rig.")
@@ -135,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 backbone layer cutoff K1.")
     p_plan.add_argument("--context", type=int, default=None, help="Target context length in tokens.")
     p_plan.add_argument("--slots", type=int, default=None, help="Concurrent KV slots.")
+    p_plan.add_argument("--kv-pool-tokens", type=int, default=None, help="Optional D26 pooled paged KV total token budget (overrides slots * context multiplication).")
     p_plan.add_argument("--view", default="spectrum", choices=VIEW_MODES, help="Horizon TUI view mode for interactive terminals: spectrum (default), layers, quiet, or delta.")
     p_plan.add_argument("--theme", default="auto", choices=("auto", "dark", "light", "adaptive"), help="Terminal background theme (default auto via live OSC 11, dark fallback when unconfirmed; dark, light, or adaptive).")
     p_plan.add_argument("--no-tui", action="store_true", help="Disable interactive Horizon TUI output and print plain text.")

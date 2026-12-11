@@ -2258,10 +2258,18 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     engram_desc = str((model_obj.get("features") or {}).get("engram_storage") or "").lower()
     engram_tag = "engram nvme" if "nvme" in engram_desc else ("engram ram" if engram_desc else "")
     host_str = f"RSS {rss_gib:.1f} GiB" + (f" · {engram_tag}" if engram_tag else "") if rss_gib > 0 else "RSS —"
+    swap_delta_raw = mem.get("swap_delta_mb")
+    if swap_delta_raw is None:
+        swap_delta_raw = mem.get("swap_growth_mb")
+    if isinstance(swap_delta_raw, (int, float)) and not isinstance(swap_delta_raw, bool) and math.isfinite(float(swap_delta_raw)):
+        swap_delta = float(swap_delta_raw)
+        swap_guard = GuardItem("swap", f"{swap_delta:.1f} MB Δswap", breach=(swap_delta > 0.05))
+    else:
+        swap_guard = GuardItem("swap", "unmonitored · not on a Mac", breach=False, dim=True)
     guards = [
         GuardItem("wire", "bf16 lossless · fp8 calls 0", breach=False),
         GuardItem("reserve", f"overflows {overflows} · growth {_fmt_bytes_short(growth)}", breach=(overflows > 0 or growth > 0)),
-        GuardItem("swap", "unmonitored · not on a Mac", breach=False, dim=True),
+        swap_guard,
         GuardItem("host", host_str, breach=False),
     ]
 

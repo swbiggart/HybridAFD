@@ -92,14 +92,19 @@ SOLVER_PRIORS: dict[str, float] = {
     "nnls_ridge_dram_share": 0.50,
     "nnls_t0_scale_us": 15.0,
     # Uniform per-layer GPU / Mac / wire kernel launch & host sync overheads (us)
+    # H0/H2 measured M5 Ultra empirical baselines:
+    #   - Pre-H2 blocking Metal 4 non-GPU hop: 216.0 us (36MB payload) / 219.0 us (100MB payload) -> 217.5 us
+    #   - Post-H2 spin_wait + prearmed SharedEvent indirect dispatch: 83.7 us (36MB) / 53.0 us (100MB) -> 68.4 us
     "gpu_layer_dispatch_us": 44.0,
     "gpu_shared_dispatch_us": 18.0,
     "gpu_moe_dispatch_us": 32.0,
     "gpu_tp_allreduce_us": 28.0,
     "gpu_lm_head_dispatch_us": 95.0,
-    "mac_cb_overhead_us": 30.0,
-    "mac_fallback_dispatch_us": 42.0,
-    "wire_host_sync_us": 80.0,
+    "mac_cb_overhead_us": 68.4,
+    "mac_cb_overhead_h2_us": 68.4,
+    "mac_cb_overhead_pre_h2_us": 217.5,
+    "mac_fallback_dispatch_us": 68.4,
+    "wire_host_sync_us": 42.0,
     # Interconnect framing & multi-link efficiency factors (lossless wire payload is ALWAYS 1.0x exact bytes)
     "dual_striped_bw_eff": 1.85,
     "single_link_pf_bw_eff": 0.90,
@@ -160,6 +165,20 @@ NNLS_RIDGE_LAMBDA = SOLVER_PRIORS["nnls_ridge_lambda"]
 # Canonical HybridAFD memory, topology & offload constants (unified from legacy planners)
 MAC_SCRATCH_GIB = SOLVER_PRIORS["mac_scratch_gib"]
 CUDA_MARGIN_GIB = SOLVER_PRIORS["cuda_margin_gib"]
+
+# H0/H2 measured M5 Ultra non-GPU Metal 4 hop overheads (us) across 36MB and 100MB expert payloads
+MEASURED_MAC_HOP_PRE_H2_36MB_US = 216.0
+MEASURED_MAC_HOP_PRE_H2_100MB_US = 219.0
+MEASURED_MAC_HOP_PRE_H2_US = SOLVER_PRIORS["mac_cb_overhead_pre_h2_us"]  # 217.5 us
+MEASURED_MAC_HOP_H2_36MB_US = 83.7
+MEASURED_MAC_HOP_H2_100MB_US = 53.0
+MEASURED_MAC_HOP_H2_US = SOLVER_PRIORS["mac_cb_overhead_h2_us"]  # 68.4 us
+
+# Direct Thunderbolt / USB4 IP link rung (40 Gbps USB4 / 80 Gbps TB5 IP bridge)
+DIRECT_TB_USB4_IP_LINK_CLASSES: frozenset[str] = frozenset({"40g_usb4", "80g_tb5"})
+DIRECT_TB_USB4_IP_TOPOLOGIES: frozenset[str] = frozenset(
+    {"direct_tb_ip", "single_40g_usb4", "single_80g_tb5"}
+)
 SINGLE_GPU_ONLY_SLUGS: frozenset[str] = frozenset(
     {"qwen4-35b-bf16", "qwen4-35b-fp8", "qwen35-122b-q8"}
 )
@@ -232,6 +251,86 @@ def schema_bridge(doc: Mapping[str, Any], *, direction: str = "to_hybridafd") ->
 # =============================================================================
 # Usable Mac Wired Cap & Offload Helpers (Unified from cli/planner.py & plan_cmd.py)
 # =============================================================================
+def resolve_mac_hop_overhead_us(
+    priors: Mapping[str, float],
+    *,
+    mac_hop_mode: str = "h2_prearmed",
+) -> float:
+    """Resolve measured Mac Metal 4 non-GPU hop overhead (pre-H2 blocking vs H2 spin+prearmed)."""
+    mode = str(mac_hop_mode or "h2_prearmed").strip().lower()
+    if mode in ("pre_h2", "pre_h2_blocking", "blocking"):
+        return float(priors.get("mac_cb_overhead_pre_h2_us", MEASURED_MAC_HOP_PRE_H2_US))
+    return float(priors.get("mac_cb_overhead_us", MEASURED_MAC_HOP_H2_US))
+
+
+def compute_kv_budget_gib(
+    kv_bytes_per_tok: float,
+    slots: int,
+    max_context: int,
+    *,
+    paged_kv: bool = False,
+    kv_pool_tokens: Optional[int] = None,
+    kv_replicated_mult: float = 1.0,
+) -> dict[str, Any]:
+    """Compute KV cache VRAM footprint for either D26 pooled paged KV or legacy discrete slabs.
+
+    For D26 pooled paged KV models (or when explicit `kv_pool_tokens` is provided), KV VRAM is
+    sized by the total shared page-pool token budget rather than multiplying `slots * max_context`.
+    """
+    n_slots = max(1, int(slots))
+    ctx = max(1024, int(max_context))
+    discrete_tokens = n_slots * ctx
+    if kv_pool_tokens is not None and int(kv_pool_tokens) > 0:
+        eff_tokens = min(discrete_tokens, max(ctx, int(kv_pool_tokens)))
+        mode = "pooled_paged"
+    elif paged_kv:
+        # D26 shared growing page pool defaults to a single max-context shared token budget
+        # (dynamically shared across all active concurrent slots with copy-on-write prefix sharing).
+        eff_tokens = ctx
+        mode = "pooled_paged"
+    else:
+        eff_tokens = discrete_tokens
+        mode = "discrete_slab"
+    kv_gib = (float(eff_tokens) * float(kv_bytes_per_tok) * float(kv_replicated_mult)) / float(1024 ** 3)
+    return {
+        "kv_total_gib": kv_gib,
+        "kv_budget_mode": mode,
+        "kv_pool_tokens": eff_tokens,
+        "discrete_tokens": discrete_tokens,
+    }
+
+
+def compute_wire_bytes_per_token(
+    graph: Mapping[str, Any],
+    remote_layers: int,
+    *,
+    link_topology: str = "single_10gbe",
+    wire_format: str = "bf16",
+    b_rows: float = 1.0,
+) -> dict[str, float]:
+    """Exact per-layer and per-token bidirectional AFD wire byte budget."""
+    hidden = int(graph.get("hidden_size") or 4096)
+    hidden_moe = int(graph.get("moe_hidden_size") or hidden)
+    topk = int(graph.get("num_experts_per_tok") or 6)
+    rows = max(1.0, float(b_rows))
+    wf = str(wire_format or "bf16").strip().lower()
+    tx_act_bytes = 1.0 if wf == "fp8" else 2.0
+    rx_act_bytes = 4.0 if link_topology == "dual_10gbe_striped" else 2.0
+    # Per-row activation + topk*(u32 id + f32 weight) + 24B WireHdr+MoeReqMeta amortized over rows
+    tx_per_layer = (tx_act_bytes * float(hidden_moe)) + (8.0 * float(topk)) + (24.0 / rows)
+    rx_per_layer = (rx_act_bytes * float(hidden_moe)) + (24.0 / rows)
+    total_per_layer = tx_per_layer + rx_per_layer
+    rem = max(0, int(remote_layers))
+    return {
+        "tx_bytes_per_layer_per_token": round(tx_per_layer, 2),
+        "rx_bytes_per_layer_per_token": round(rx_per_layer, 2),
+        "wire_bytes_per_layer_per_token": round(total_per_layer, 2),
+        "tx_bytes_per_token": round(tx_per_layer * rem, 2),
+        "rx_bytes_per_token": round(rx_per_layer * rem, 2),
+        "wire_bytes_per_token": round(total_per_layer * rem, 2),
+    }
+
+
 def usable_mac_wired_gib(mac_ram_gib: float) -> float:
     """Usable Apple Silicon Metal wired cap (`0.00 MB` swap budget, `wired_limit_mb=0`)."""
     r = float(mac_ram_gib)
@@ -354,6 +453,28 @@ _MODEL_ARCH_DEFAULTS: dict[str, dict[str, Any]] = {
         "e_pool_tuner": 96,
         "no_gate": True,
     },
+    "hy4-flash-fp8": {
+        "vocab_size": 120832,
+        "attn_kind": "mla",
+        "attn_window_tokens": 2048,  # coordinators/hy4_flash/fp8/layer.zig (compressed indexer recall_limit = 2048)
+        "prefill_chunk_tokens": 4096,  # coordinators/hy4_flash/fp8/model.zig:27 (prompt_rows = 4096)
+        "supports_pingpong": True,
+        "supports_asym_tp2": False,
+        "shape_slug": "hy4_flash",
+        "e_pool_tuner": 64,
+        "no_gate": False,
+    },
+    "glm-5.3-flash-fp8": {
+        "vocab_size": 154880,
+        "attn_kind": "mla",
+        "attn_window_tokens": 2048,  # third_party/tensorfold/zig/src/families/glm/config.zig (index_topk = 2048)
+        "prefill_chunk_tokens": 2048,  # third_party/tensorfold/zig/src/families/glm/cuda_state.zig (prefill_rows = 2048)
+        "supports_pingpong": True,
+        "supports_asym_tp2": False,
+        "shape_slug": "glm53_flash",
+        "e_pool_tuner": 32,
+        "no_gate": False,
+    },
 }
 
 
@@ -414,7 +535,12 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
     min_local_k, max_local_k = model_local_layer_bounds(model_dict)
     num_layers = moe_layers
     hidden = int(arch_in.get("hidden_size") or defaults.get("hidden_size") or 4096)
-    hidden_moe = int(arch_in.get("moe_latent_size") or defaults.get("moe_hidden_size") or hidden)
+    hidden_moe = int(
+        arch_in.get("moe_latent_size")
+        or arch_in.get("routed_expert_hidden_size")
+        or defaults.get("moe_hidden_size")
+        or hidden
+    )
     inter = int(
         arch_in.get("moe_intermediate_size")
         or arch_in.get("intermediate_size")
@@ -439,7 +565,7 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
         or defaults.get("no_gate", False)
     )
 
-    gdn_or_lin = int(arch_in.get("gdn_layers") or arch_in.get("mamba_layers") or 0)
+    gdn_or_lin = int(arch_in.get("gdn_layers") or arch_in.get("mamba_layers") or arch_in.get("kda_layers") or 0)
     attn_layers = int(
         arch_in.get("qsa_layers")
         or arch_in.get("attention_layers")
@@ -639,7 +765,9 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
         "active_decode_bytes": total_active_bytes,
         "kv_bytes_per_token": kv_bytes_per_token,
         "kv_gib_per_131k_slot": kv_gib_131k,
-        "kv_shared_pool": (str(model.get("kv_cache") or "").lower() == "paged"),
+        "paged_kv": bool(model.get("paged_kv", False)) or (str(model.get("kv_cache") or "").lower() == "paged"),
+        "kv_shared_pool": bool(model.get("paged_kv", False)) or (str(model.get("kv_cache") or "").lower() == "paged"),
+        "kv_pool_tokens": model.get("kv_pool_tokens"),
         "activation_bytes_per_token": hidden_moe * 2,
         "min_local_layers": min_local_k,
         "max_local_layers": max_local_k,
@@ -1286,6 +1414,8 @@ class AfdTopologyAdapter:
         req_wire = str(constraints.get("wire_format") or graph.get("default_wire_format") or "bf16")
         req_ctx = int(constraints.get("max_context") or graph.get("default_context") or 131072)
         req_slots = int(constraints.get("slots") or graph.get("default_slots") or 8)
+        req_kv_pool_tokens = constraints.get("kv_pool_tokens")
+        req_paged_kv = constraints.get("paged_kv")
         link_topo_req = constraints.get("link_topology")
 
         # Determine link topologies from fabric
@@ -1298,8 +1428,14 @@ class AfdTopologyAdapter:
                 for lk in fabric
             )
             has_tb5 = any("tb5" in str(lk.get("link_class") or "").lower() for lk in fabric)
-            if has_tb5:
-                link_topos = ["tb5_rdma"] if max(ep_choices) >= 2 else ["single_10gbe"]
+            has_direct_tb_ip = any(
+                str(lk.get("link_class") or "").lower() in DIRECT_TB_USB4_IP_LINK_CLASSES
+                for lk in fabric
+            )
+            if has_tb5 and max(ep_choices) >= 2:
+                link_topos = ["tb5_rdma"]
+            elif has_direct_tb_ip and max(ep_choices) == 1:
+                link_topos = ["direct_tb_ip"]
             elif has_dual and max(ep_choices) >= 2:
                 link_topos = ["dual_10gbe_striped", "single_10gbe"]
             else:
@@ -1356,6 +1492,16 @@ class AfdTopologyAdapter:
                                     "offload_mode": req_offload,
                                     "slots": req_slots,
                                     "max_context": req_ctx,
+                                    **(
+                                        {"kv_pool_tokens": int(req_kv_pool_tokens)}
+                                        if req_kv_pool_tokens is not None
+                                        else {}
+                                    ),
+                                    **(
+                                        {"paged_kv": bool(req_paged_kv)}
+                                        if req_paged_kv is not None
+                                        else {}
+                                    ),
                                     "wire_format": req_wire,
                                     "drafter_enabled": bool(
                                         constraints.get("drafter_enabled", (graph.get("drafter") or {}).get("active_speculative", False))
@@ -1406,8 +1552,18 @@ class AfdTopologyAdapter:
 
         max_ctx = max(1024, int(cand.get("max_context") or 32768))
         kv_bytes_per_tok = float(graph.get("kv_bytes_per_token") or 20480)
-        kv_slots_mult = 1 if bool(graph.get("kv_shared_pool", False)) else slots
-        kv_total_gib = (kv_slots_mult * max_ctx * kv_bytes_per_tok) / float(1024 ** 3)
+        is_paged_kv = bool(cand.get("paged_kv", graph.get("paged_kv", graph.get("kv_shared_pool", False))))
+        raw_pool_toks = cand.get("kv_pool_tokens")
+        if raw_pool_toks is None:
+            raw_pool_toks = graph.get("kv_pool_tokens")
+        kv_budget = compute_kv_budget_gib(
+            kv_bytes_per_tok,
+            slots,
+            max_ctx,
+            paged_kv=is_paged_kv,
+            kv_pool_tokens=int(raw_pool_toks) if raw_pool_toks is not None else None,
+        )
+        kv_total_gib = float(kv_budget["kv_total_gib"])
         # MLA compressed KV latent is replicated whole on every TP rank (cuda/hybrid_afd_engine.cu:1258);
         # standard multi-head KV caches shard across TP ranks.
         kv_per_gpu_gib = kv_total_gib if str(graph.get("attn_kind") or "") == "mla" else (kv_total_gib / float(tp))
@@ -1546,6 +1702,8 @@ class AfdTopologyAdapter:
             "offload_resolved": offload_resolved,
             "offload_err": offload_err,
             "kv_per_gpu_gib": kv_per_gpu_gib,
+            "kv_budget_mode": kv_budget["kv_budget_mode"],
+            "kv_pool_tokens": kv_budget["kv_pool_tokens"],
             "remote_layers": remote_layers,
             "local_moe_layers": local_moe,
         }
@@ -1729,6 +1887,9 @@ class AfdTopologyAdapter:
             comp_us = (flops / (max(1.0, tflops_gpu * eff_tp) * 1e12)) * 1e6
             return P["gpu_moe_dispatch_us"] + max(bw_us, comp_us)
 
+        mac_hop_mode = str(candidate.get("mac_hop_mode") or "h2_prearmed")
+        mac_cb_us = resolve_mac_hop_overhead_us(P, mac_hop_mode=mac_hop_mode)
+
         def _t_moe_mac_layer_us(b_rows: float) -> float:
             eu = expected_unique_experts(b_rows, num_experts, topk, locality=P["routing_locality_factor"])
             eu_bot = ep_bottleneck_experts(eu, ep)
@@ -1738,12 +1899,21 @@ class AfdTopologyAdapter:
                 gu_frac = 0.5 if no_gate else (2.0 / 3.0)
                 t_gu = predict_nnls_us(gu_m, eu_bot, pairs_bot, bpe_gb * gu_frac)
                 t_dc = predict_nnls_us(dc_m, eu_bot, pairs_bot, bpe_gb * (1.0 - gu_frac))
-                return t_gu + t_dc + P["mac_cb_overhead_us"]
+                return t_gu + t_dc + mac_cb_us
             active_gb = eu_bot * bpe_gb
             bw_us = (active_gb / (P["eta_bw_mac"] * bw_mac)) * 1e6
             flops = pairs_bot * (4.0 if no_gate else 6.0) * hidden_moe * inter
             comp_us = (flops / (max(1.0, tflops_mac) * 1e12)) * 1e6
-            return P["mac_fallback_dispatch_us"] + max(bw_us, comp_us)
+            return max(P["mac_fallback_dispatch_us"], mac_cb_us) + max(bw_us, comp_us)
+
+        wire_format_c1 = str(candidate.get("wire_format") or graph.get("default_wire_format") or "bf16")
+        wire_budget_c1 = compute_wire_bytes_per_token(
+            graph,
+            remote_layers,
+            link_topology=link_topo,
+            wire_format=wire_format_c1,
+            b_rows=1.0,
+        )
 
         def _t_wire_layer_us(b_rows: float) -> float:
             # Exact lossless BF16 activation send + routing IDs/weights + BF16 (or FP32 striped) return
@@ -1955,7 +2125,7 @@ class AfdTopologyAdapter:
                     t_mac_comp = (flops_moe_tok * n_toks) / (mac_nax_tflops * 1e12)
                     ch_eu_bot = ep_bottleneck_experts(ch_eu, ep)
                     t_mac_bw = (n_ch * ch_eu_bot * bpe_gb) / (eff_bw_mac * bw_mac)
-                    t_mac_l = max(t_mac_comp, t_mac_bw) + (n_ch * P["mac_cb_overhead_us"] * 1e-6)
+                    t_mac_l = max(t_mac_comp, t_mac_bw) + (n_ch * mac_cb_us * 1e-6)
 
                     if supports_pingpong:
                         ov_rem = 0.0 if theoretical_bound else P["pf_overlap_rem_frac"]
@@ -2051,7 +2221,7 @@ class AfdTopologyAdapter:
         t_attn_b = (attn_w_gb / (bw_gpu * tp)) * 1e6 + P["gpu_layer_dispatch_us"]
         t_sh_b = (shared_w_gb / (bw_gpu * tp)) * 1e6 + P["gpu_shared_dispatch_us"]
         t_moe_gpu_b = ((eu_c1 * bpe_gb) / (bw_gpu * tp)) * 1e6 + P["gpu_moe_dispatch_us"]
-        t_moe_mac_b = ((eu_c1_bot * bpe_gb) / bw_mac) * 1e6 + P["mac_cb_overhead_us"]
+        t_moe_mac_b = ((eu_c1_bot * bpe_gb) / bw_mac) * 1e6 + mac_cb_us
         t_wire_b = _t_wire_layer_us(1.0)
         t_lm_b = (0.5 * embed_lmhead_gb / (bw_gpu * tp)) * 1e6 + P["gpu_lm_head_dispatch_us"]
         t_step_bound_us = (
@@ -2087,6 +2257,12 @@ class AfdTopologyAdapter:
             },
             "max_context_tokens": max_ctx_cfg,
             "max_slots": max_slots,
+            "kv_budget_mode": mem["kv_budget_mode"],
+            "kv_pool_tokens": mem["kv_pool_tokens"],
+            "mac_hop_mode": mac_hop_mode,
+            "mac_cb_overhead_us": round(mac_cb_us, 2),
+            "wire_bytes_per_token": wire_budget_c1["wire_bytes_per_token"],
+            "wire_bytes_per_layer_per_token": wire_budget_c1["wire_bytes_per_layer_per_token"],
             "node_memory_gib": node_memory_gib,
             "min_headroom_frac": round(min_headroom, 4),
             "offload_mode": offload_resolved,
@@ -2618,6 +2794,7 @@ def build_offline_cluster_and_fabric(
     gpu_arch: Optional[str] = None,
     link_class: Optional[str] = None,
     link_gbps: float = 10.0,
+    link_topology: Optional[str] = None,
     lock_doc: Optional[Mapping[str, Any]] = None,
     model_shape_slug: Optional[str] = None,
     model_quant_family: Optional[str] = None,
@@ -2722,6 +2899,10 @@ def build_offline_cluster_and_fabric(
                 fix=f"Pass one of: {', '.join(sorted(classes))}.",
             )
         lcls = link_class
+    elif link_topology == "single_80g_tb5":
+        lcls = "80g_tb5"
+    elif link_topology in ("direct_tb_ip", "single_40g_usb4"):
+        lcls = "40g_usb4"
     elif link_gbps >= 90.0:
         is_apple_worker = (mac_count > 0) and (
             m_sku_id.startswith("apple_") or (not m_sku_id and mac_ram_gib > 0.0)
@@ -2976,13 +3157,19 @@ def evaluate_model(
     engram_mode: Optional[str] = None
     mac_spare_after_moe_gib = round(max(0.0, mac_ram - chosen["mac_wired_gib"]), 2)
     if engram_gib > 0:
+        supports_mac_engram = bool(model.get("supports_mac_engram", True))
         if engram_offload == "auto":
-            if mac_ram >= MAC_512GB_THRESHOLD_GIB and mac_spare_after_moe_gib >= ENGRAM_MAC_SPARE_MIN_GIB:
+            if supports_mac_engram and mac_ram >= MAC_512GB_THRESHOLD_GIB and mac_spare_after_moe_gib >= ENGRAM_MAC_SPARE_MIN_GIB:
                 resolved_engram_offload = "mac_ram"
+            elif (not supports_mac_engram) and host_ram >= max(96.0, engram_gib + 32.0):
+                resolved_engram_offload = "rtx_ram"
             else:
                 resolved_engram_offload = "nvme"
         else:
-            resolved_engram_offload = engram_offload
+            if engram_offload == "mac_ram" and not supports_mac_engram:
+                resolved_engram_offload = "nvme"
+            else:
+                resolved_engram_offload = engram_offload
         engram_mode = {
             "rtx_ram": "ram_both",
             "mac_ram": "mac_ram",
@@ -3343,6 +3530,12 @@ DRAFT_OFF_CONTROLS_BY_FAMILY: dict[str, dict[str, Any]] = {
         "omit_flags": ["--drafter"],
         "citations": ["cli/serve_cmd.py:1041-1042", "cuda_native.zig:155", "cuda_engine.zig:197", "cuda_worker.zig:340"],
     },
+    "hy4_flash": {
+        "cli_flags": ["--no-drafts"],
+        "env": {"TF_HY4_DFLY": "0"},
+        "omit_flags": ["--drafter"],
+        "citations": ["coordinators/hy4_flash/fp8/model.zig:324", "cli/serve_cmd.py:1530"],
+    },
     "tensorfold_default": {
         "cli_flags": ["--no-drafts"],
         "env": {"TF_AFD_NO_MTP": "1"},
@@ -3351,7 +3544,7 @@ DRAFT_OFF_CONTROLS_BY_FAMILY: dict[str, dict[str, Any]] = {
     },
 }
 
-DRAFT_OFF_ENV: dict[str, str] = {"AFD_NO_MTP": "1", "TF_AFD_NO_MTP": "1"}
+DRAFT_OFF_ENV: dict[str, str] = {"AFD_NO_MTP": "1", "TF_AFD_NO_MTP": "1", "TF_HY4_DFLY": "0"}
 MIN_VERIFY_FULL_ROUNDS = 5
 DEFAULT_VERIFY_FULL_ROUNDS = 15
 DEFAULT_VERIFY_FULL_STEPS = 16
@@ -3364,6 +3557,7 @@ def draft_off_controls_for_model(model_slug: str) -> dict[str, Any]:
         "deepseek_v41" if slug.startswith("deepseek-v41") else
         "qwen4" if slug.startswith("qwen4-") else
         "nemotron" if slug.startswith("nemotron-") else
+        "hy4_flash" if slug.startswith("hy4-flash") else
         "tensorfold_default"
     )
     spec = DRAFT_OFF_CONTROLS_BY_FAMILY[fam]

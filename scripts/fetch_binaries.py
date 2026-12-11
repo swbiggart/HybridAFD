@@ -212,7 +212,7 @@ def _safe_extract_tar(tar_path: Path, build_dir: Path) -> list[str]:
 
 def fetch_binaries(
     *,
-    version: str = "v0.2.0",
+    version: str = "v0.3.0",
     repo: str = DEFAULT_REPO,
     url_base: str = "",
     allow_http: bool = False,
@@ -312,7 +312,7 @@ def fetch_binaries(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Download and SHA-256 verify prebuilt HybridAFD release binaries.")
-    ap.add_argument("--version", default="v0.2.0", help="Release tag (default: v0.2.0).")
+    ap.add_argument("--version", default="v0.3.0", help="Release tag (default: v0.3.0).")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repository slug (default: {DEFAULT_REPO}).")
     ap.add_argument("--url-base", default="", help="Explicit HTTPS base URL hosting tarballs and SHA256SUMS.txt.")
     ap.add_argument("--allow-http", action="store_true", help="Explicitly allow insecure http:// in --url-base (unsafe; default HTTPS-only).")
