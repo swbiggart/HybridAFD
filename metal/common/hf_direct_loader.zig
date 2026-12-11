@@ -740,6 +740,7 @@ fn parseTensorEntry(val: std.json.Value, data_base: u64, data_len: u64, file_id:
 
 const EXPERT_PREFIX_FMTS = [_][]const u8{
     "model.language_model.layers.{d}.mlp.experts",
+    "language_model.model.layers.{d}.mlp.experts",
     "model.layers.{d}.mlp.experts",
     "layers.{d}.ffn.experts",
     "model.layers.{d}.ffn.experts",
@@ -801,6 +802,7 @@ fn formatExpertPrefix(buf: []u8, fmt_idx: usize, layer: u32) ![]const u8 {
         6 => std.fmt.bufPrint(buf, EXPERT_PREFIX_FMTS[6], .{layer}),
         7 => std.fmt.bufPrint(buf, EXPERT_PREFIX_FMTS[7], .{layer}),
         8 => std.fmt.bufPrint(buf, EXPERT_PREFIX_FMTS[8], .{layer}),
+        9 => std.fmt.bufPrint(buf, EXPERT_PREFIX_FMTS[9], .{layer}),
         else => error.UnsupportedCheckpointLayout,
     };
 }
@@ -3369,4 +3371,119 @@ test "hf_direct_loader: Caveat 1a LoadProgress tracks 0 -> bytes_total monotonic
     try std.testing.expectEqual(expected_layer_bytes * 2, send.bytes_loaded);
     try std.testing.expectEqual(expected_layer_bytes * 2, send.bytes_total);
     try std.testing.expect(send.elapsed_ms >= 1);
+}
+
+test "hf_direct_loader: Hy4-flash-FP8 stacked fused BF16-scale and GLM-5.3-Flash split FP8-B128 exact parity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. tencent/Hy4-flash-FP8 layout:
+    //    model.layers.{L}.mlp.experts.{gate_up_proj, down_proj} (F8_E4M3)
+    //    model.layers.{L}.mlp.experts.{gate_up_proj_scale_inv, down_proj_scale_inv} (BF16 -> F32)
+    //    LatentMoE dims: hidden == inter == 128 (scaled down from 1536), E = 2
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dir_path);
+
+        const dims: Dims = .{ .experts = 2, .hidden = 128, .inter = 128 };
+        const plan = try planLayerBytes(.fp8, dims, .{});
+        const gu_w = try a.alloc(u8, 2 * 256 * 128);
+        defer a.free(gu_w);
+        for (gu_w, 0..) |*b, idx| b.* = @truncate((idx * 17 + 3) & 0x7E);
+        const dn_w = try a.alloc(u8, 2 * 128 * 128);
+        defer a.free(dn_w);
+        for (dn_w, 0..) |*b, idx| b.* = @truncate((idx * 11 + 5) & 0x7E);
+
+        // BF16 scales: [E=2, 2*(128/128)=2, 128/128=1] = 4 bf16 values; down [2, 1, 1] = 2 bf16 values
+        const bf16_gu = [_]u16{ 0x3F80, 0x4000, 0x3FC0, 0x4040 }; // 1.0, 2.0, 1.5, 3.0
+        const bf16_dn = [_]u16{ 0x3F00, 0x4080 }; // 0.5, 4.0
+
+        try writeSyntheticSafetensors(a, tmp.dir, io, "model-00001-of-00001.safetensors", &.{
+            .{ .name = "model.layers.1.mlp.experts.gate_up_proj", .dtype = "F8_E4M3", .shape = &.{ 2, 256, 128 }, .data = gu_w },
+            .{ .name = "model.layers.1.mlp.experts.gate_up_proj_scale_inv", .dtype = "BF16", .shape = &.{ 2, 2, 1 }, .data = std.mem.sliceAsBytes(&bf16_gu) },
+            .{ .name = "model.layers.1.mlp.experts.down_proj", .dtype = "F8_E4M3", .shape = &.{ 2, 128, 128 }, .data = dn_w },
+            .{ .name = "model.layers.1.mlp.experts.down_proj_scale_inv", .dtype = "BF16", .shape = &.{ 2, 1, 1 }, .data = std.mem.sliceAsBytes(&bf16_dn) },
+        });
+        var pack = try HfPack.open(a, io, dir_path);
+        defer pack.deinit();
+        const layout = try detectLayout(&pack, 1, 42, .fp8, dims);
+        try std.testing.expectEqual(Layout.official_fp8_fused, layout);
+
+        const arena = try a.alloc(u8, plan.total_bytes);
+        defer a.free(arena);
+        const slices = plan.bindSlices(arena, null, null, null);
+        try readLayer(a, &pack, layout, .fp8, 1, dims, slices, .{ .num_threads = 2, .chunk_bytes = 4096 });
+
+        // Verify de-interleaved wg/wu weights and widened BF16->F32 scales
+        try std.testing.expectEqualSlices(u8, gu_w[0..16384], slices.wg[0..16384]);
+        try std.testing.expectEqualSlices(u8, gu_w[16384..32768], slices.wu[0..16384]);
+        try std.testing.expectEqualSlices(u8, gu_w[32768..49152], slices.wg[16384..32768]);
+        try std.testing.expectEqualSlices(u8, gu_w[49152..65536], slices.wu[16384..32768]);
+        try std.testing.expectEqualSlices(u8, dn_w, slices.wd);
+        const sg_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, slices.sg));
+        const su_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, slices.su));
+        const sd_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, slices.sd));
+        try std.testing.expectEqual(@as(f32, 1.0), sg_f32[0]);
+        try std.testing.expectEqual(@as(f32, 1.5), sg_f32[1]);
+        try std.testing.expectEqual(@as(f32, 2.0), su_f32[0]);
+        try std.testing.expectEqual(@as(f32, 3.0), su_f32[1]);
+        try std.testing.expectEqual(@as(f32, 0.5), sd_f32[0]);
+        try std.testing.expectEqual(@as(f32, 4.0), sd_f32[1]);
+    }
+
+    // 2. zai-org/GLM-5.3-Flash layout:
+    //    model.language_model.layers.{L}.mlp.experts.{e}.{gate_proj,up_proj,down_proj}.{weight,weight_scale_inv}
+    //    F8_E4M3 weights + F32 2D [out/128, in/128] scales
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dir_path);
+
+        const dims: Dims = .{ .experts = 2, .hidden = 256, .inter = 128 };
+        const plan = try planLayerBytes(.fp8, dims, .{});
+        const gate_w = try a.alloc(u8, 128 * 256);
+        defer a.free(gate_w);
+        @memset(gate_w, 0x22);
+        const up_w = try a.alloc(u8, 128 * 256);
+        defer a.free(up_w);
+        @memset(up_w, 0x33);
+        const down_w = try a.alloc(u8, 256 * 128);
+        defer a.free(down_w);
+        @memset(down_w, 0x44);
+        const s_gu = [_]f32{ 0.25, 0.5 };
+        const s_dn = [_]f32{ 0.75, 1.25 };
+
+        try writeSyntheticSafetensors(a, tmp.dir, io, "model-00001-of-00001.safetensors", &.{
+            .{ .name = "model.language_model.layers.3.mlp.experts.0.gate_proj.weight", .dtype = "F8_E4M3", .shape = &.{ 128, 256 }, .data = gate_w },
+            .{ .name = "model.language_model.layers.3.mlp.experts.0.gate_proj.weight_scale_inv", .dtype = "F32", .shape = &.{ 1, 2 }, .data = std.mem.sliceAsBytes(&s_gu) },
+            .{ .name = "model.language_model.layers.3.mlp.experts.0.up_proj.weight", .dtype = "F8_E4M3", .shape = &.{ 128, 256 }, .data = up_w },
+            .{ .name = "model.language_model.layers.3.mlp.experts.0.up_proj.weight_scale_inv", .dtype = "F32", .shape = &.{ 1, 2 }, .data = std.mem.sliceAsBytes(&s_gu) },
+            .{ .name = "model.language_model.layers.3.mlp.experts.0.down_proj.weight", .dtype = "F8_E4M3", .shape = &.{ 256, 128 }, .data = down_w },
+            .{ .name = "model.language_model.layers.3.mlp.experts.0.down_proj.weight_scale_inv", .dtype = "F32", .shape = &.{ 2, 1 }, .data = std.mem.sliceAsBytes(&s_dn) },
+            .{ .name = "model.language_model.layers.3.mlp.experts.1.gate_proj.weight", .dtype = "F8_E4M3", .shape = &.{ 128, 256 }, .data = gate_w },
+            .{ .name = "model.language_model.layers.3.mlp.experts.1.gate_proj.weight_scale_inv", .dtype = "F32", .shape = &.{ 1, 2 }, .data = std.mem.sliceAsBytes(&s_gu) },
+            .{ .name = "model.language_model.layers.3.mlp.experts.1.up_proj.weight", .dtype = "F8_E4M3", .shape = &.{ 128, 256 }, .data = up_w },
+            .{ .name = "model.language_model.layers.3.mlp.experts.1.up_proj.weight_scale_inv", .dtype = "F32", .shape = &.{ 1, 2 }, .data = std.mem.sliceAsBytes(&s_gu) },
+            .{ .name = "model.language_model.layers.3.mlp.experts.1.down_proj.weight", .dtype = "F8_E4M3", .shape = &.{ 256, 128 }, .data = down_w },
+            .{ .name = "model.language_model.layers.3.mlp.experts.1.down_proj.weight_scale_inv", .dtype = "F32", .shape = &.{ 2, 1 }, .data = std.mem.sliceAsBytes(&s_dn) },
+        });
+        var pack = try HfPack.open(a, io, dir_path);
+        defer pack.deinit();
+        const layout = try detectLayout(&pack, 3, 45, .fp8, dims);
+        try std.testing.expectEqual(Layout.official_fp8_split, layout);
+
+        const arena = try a.alloc(u8, plan.total_bytes);
+        defer a.free(arena);
+        const slices = plan.bindSlices(arena, null, null, null);
+        try readLayer(a, &pack, layout, .fp8, 3, dims, slices, .{ .num_threads = 2, .chunk_bytes = 4096 });
+        try std.testing.expectEqualSlices(u8, gate_w, slices.wg[0..gate_w.len]);
+        try std.testing.expectEqualSlices(u8, up_w, slices.wu[0..up_w.len]);
+        try std.testing.expectEqualSlices(u8, down_w, slices.wd[0..down_w.len]);
+        const sd_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, slices.sd));
+        try std.testing.expectEqual(@as(f32, 0.75), sd_f32[0]);
+        try std.testing.expectEqual(@as(f32, 1.25), sd_f32[1]);
+    }
 }

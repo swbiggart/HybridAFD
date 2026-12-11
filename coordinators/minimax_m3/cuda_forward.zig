@@ -21,6 +21,14 @@ pub const Exl3 = struct {
     grouped: cuda.exl3_grouped.Grouped,
 };
 
+/// Exact ABI match to `tf_common::Pg` (`third_party/tensorfold/zig/kernels/cuda/common/kv_pages.cuh`).
+pub const Pg = extern struct {
+    tab: u64,
+    page: i64,
+    tok: c_int,
+    stride: c_int,
+};
+
 /// A forward's kernels: EXL3 projections and experts, the lane (bf16 indexer, dspark/'s MXFP8), the router, our glue.
 pub const Modules = struct {
     gpa: std.mem.Allocator,
@@ -29,6 +37,9 @@ pub const Modules = struct {
     nvfp4: cuda.experts.Nvfp4Experts,
     afd_ops_mod: cuda.Module,
     afd_pack_partial: cuda.Function,
+    prep_paged: cuda.Function,
+    index_scores_tc_paged: cuda.Function,
+    attn_prompt_tc_paged: cuda.Function,
     dspark_attn: cuda.Function,
     act_rows: cuda.act_rows.ActRows,
     lane: cuda.qmmf.Lane,
@@ -36,7 +47,22 @@ pub const Modules = struct {
     k: kern.Kernels,
 
     pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context) !Modules {
-        var m: Modules = .{ .gpa = gpa, .experts_mod = try cuda.Module.load(d, cuda.kernels.experts), .x3 = undefined, .nvfp4 = undefined, .afd_ops_mod = undefined, .afd_pack_partial = undefined, .dspark_attn = undefined, .act_rows = undefined, .lane = undefined, .router = undefined, .k = undefined };
+        var m: Modules = .{
+            .gpa = gpa,
+            .experts_mod = try cuda.Module.load(d, cuda.kernels.experts),
+            .x3 = undefined,
+            .nvfp4 = undefined,
+            .afd_ops_mod = undefined,
+            .afd_pack_partial = undefined,
+            .prep_paged = undefined,
+            .index_scores_tc_paged = undefined,
+            .attn_prompt_tc_paged = undefined,
+            .dspark_attn = undefined,
+            .act_rows = undefined,
+            .lane = undefined,
+            .router = undefined,
+            .k = undefined,
+        };
         errdefer m.experts_mod.unload();
         m.x3 = try gpa.create(Exl3);
         errdefer gpa.destroy(m.x3);
@@ -50,6 +76,9 @@ pub const Modules = struct {
         m.afd_ops_mod = try cuda.Module.load(d, @import("afd_moe_fatbin").bytes);
         errdefer m.afd_ops_mod.unload();
         m.afd_pack_partial = try m.afd_ops_mod.function("tf_mm3_afd_pack_partial");
+        m.prep_paged = try m.afd_ops_mod.function("tf_mm3_prep_paged");
+        m.index_scores_tc_paged = try m.afd_ops_mod.function("tf_mm3_index_scores_tc_paged");
+        m.attn_prompt_tc_paged = try m.afd_ops_mod.function("tf_mm3_attn_prompt_tc_paged");
         m.dspark_attn = try m.afd_ops_mod.function("tf_mm3_dspark_attn");
         m.act_rows = try cuda.act_rows.ActRows.load(d);
         errdefer m.act_rows.unload();
@@ -342,7 +371,14 @@ pub const Forward = struct {
         const o = b.o + base * hq * D * 2;
         const in = f.projections(window);
         const iw = (hk + 1) * co.index_dim;
-        try kern.prep(&f.m.k, f.stream, .{
+        const paged = st.isPaged();
+        const pg: Pg = if (paged) .{
+            .tab = st.kvPageTablePtr(),
+            .page = @intCast(st.kvPageElemStride()),
+            .tok = @intCast(st.kvPageTokens()),
+            .stride = @intCast(st.kvMaxPages()),
+        } else undefined;
+        const prep_cfg: kern.Prep = .{
             .xq = kern.Rows.of(in.q + base * hq * D * 2, hq * D),
             .xk = kern.Rows.of(in.k + base * hk * D * 2, hk * D),
             .xv = kern.Rows.of(in.v + base * hk * D * 2, hk * D),
@@ -364,7 +400,12 @@ pub const Forward = struct {
             .rotary = co.rotary,
             .eps = co.eps,
             .theta = co.theta,
-        });
+        };
+        if (paged) {
+            try launchPrepPaged(f.m.prep_paged, f.stream, prep_cfg, pg);
+        } else {
+            try kern.prep(&f.m.k, f.stream, prep_cfg);
+        }
         if (from == R) return; // its keys, values and index keys are in the caches; nothing reads its rows
         const nb = co.blocks(pos + R);
         const topk: usize = co.topk_blocks;
@@ -382,11 +423,51 @@ pub const Forward = struct {
         const tiq = iq + from * hi * co.index_dim * 2;
         const to = o + from * hq * D * 2;
         if (!all) {
-            try kern.indexScores(&f.m.k, f.stream, tiq, st.indexKeys(co, j), scores, n, at, hi, nb);
+            if (paged) {
+                try launchIndexScoresPaged(f.m.index_scores_tc_paged, f.stream, tiq, st.indexKeys(co, j), scores, pg, n, at, hi, nb);
+            } else {
+                try kern.indexScores(&f.m.k, f.stream, tiq, st.indexKeys(co, j), scores, n, at, hi, nb);
+            }
             try kern.indexSelect(&f.m.k, f.stream, scores, sel, bits, n, at, hi, nb, topk, words);
         }
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        try kern.attnPrompt(&f.m.k, f.stream, tq, st.keys(j), st.values(co, j), bits, to, n, at, hq, hk, if (all) 0 else words, scale);
+        if (paged) {
+            try launchAttnPromptPaged(f.m.attn_prompt_tc_paged, f.stream, tq, st.keys(j), st.values(co, j), bits, to, pg, n, at, hq, hk, if (all) 0 else words, scale);
+        } else {
+            try kern.attnPrompt(&f.m.k, f.stream, tq, st.keys(j), st.values(co, j), bits, to, n, at, hq, hk, if (all) 0 else words, scale);
+        }
+    }
+
+    fn launchPrepPaged(func: cuda.Function, s: cuda.Stream, p: kern.Prep, pg: Pg) !void {
+        var a: cuda.Args = .{};
+        for ([_]kern.Rows{ p.xq, p.xk, p.xv, p.xi }) |r| a.add(r);
+        for ([_]u64{ p.qw, p.kw, p.iqw, p.ikw, p.q, p.iq, p.kc, p.vc, p.ik }) |v| a.add(v);
+        a.add(pg);
+        for ([_]usize{ p.rows, p.pos, p.hq, p.hk, p.hi, p.rotary }) |v| a.add(@as(c_int, @intCast(v)));
+        a.add(p.eps);
+        a.add(p.theta);
+        const units = p.hq + p.hk + p.hi + 1;
+        try cuda.launch.launch(func, .{ .grid = .{ .x = @intCast((units + 7) / 8), .y = @intCast(p.rows), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    fn launchIndexScoresPaged(func: cuda.Function, s: cuda.Stream, iq: u64, ik: u64, scores: u64, pg: Pg, rows: usize, pos: usize, heads: usize, blocks: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ iq, ik, scores }) |v| a.add(v);
+        a.add(pg);
+        for ([_]usize{ rows, pos, heads, blocks }) |v| a.add(@as(c_int, @intCast(v)));
+        try cuda.launch.launch(func, .{ .grid = .{ .x = @intCast(blocks), .y = @intCast((rows * heads + 63) / 64), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+    }
+
+    fn launchAttnPromptPaged(func: cuda.Function, s: cuda.Stream, q: u64, kc: u64, vc: u64, bits: u64, o: u64, pg: Pg, rows: usize, pos: usize, hq: usize, hk: usize, words: usize, scale: f32) !void {
+        if (hq != 16 * hk) return error.UnsupportedMiniMaxAttention;
+        var a: cuda.Args = .{};
+        for ([_]u64{ q, kc, vc, bits, o }) |v| a.add(v);
+        a.add(pg);
+        for ([_]usize{ rows, pos, hq, hk, words }) |v| a.add(@as(c_int, @intCast(v)));
+        a.add(scale);
+        a.add(@as(c_int, 0));
+        a.add(@as(c_int, -1));
+        try cuda.launch.launch(func, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = @intCast(hk), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
     }
 
     /// The first `keep` rows of the last forward committed on each segment's sequence.

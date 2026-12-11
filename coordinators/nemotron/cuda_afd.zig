@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const common = @import("afd_common");
 const wire = common.afd_client;
+pub const pipeline = common.afd_pipeline;
 const stats_http = common.stats_http;
 const Config = @import("config.zig").Config;
 
@@ -111,8 +112,17 @@ pub const Client = struct {
     start_layer: u32,
     pingpong: bool,
     pingpong_min_rows: usize,
+    worker_cap_flags: u32,
     overlap_shared: bool,
     fp8_wire: bool,
+
+    pub fn pipelineConfig(c: *const Client) pipeline.PipelineConfig {
+        return .{
+            .enabled = c.pingpong,
+            .min_rows = c.pingpong_min_rows,
+            .worker_cap_flags = c.worker_cap_flags,
+        };
+    }
 
     pub fn initFromEnv(a: std.mem.Allocator, cfg: Config) !?*Client {
         const remote_c = std.c.getenv("TF_AFD_REMOTE") orelse return null;
@@ -120,8 +130,8 @@ pub const Client = struct {
         const hp = try wire.parseHostPort(std.mem.span(remote_c), wire.AFD_DEFAULT_PORT);
         const start_layer = remoteStartLayer() orelse return null;
 
-        const pingpong = envBool("TF_AFD_PINGPONG", true);
-        const pingpong_min_rows: usize = envU32("TF_AFD_PINGPONG_MIN_ROWS", 2);
+        const pingpong = pipeline.envPingPongEnabled();
+        const pingpong_min_rows: usize = pipeline.envMinRows();
         const overlap_shared = envBool("TF_AFD_OVERLAP_SHARED", true);
         const fp8_wire = envBool("TF_AFD_FP8_WIRE", envBool("AFD_FP8_WIRE", false));
         const h: usize = cfg.latent;
@@ -183,6 +193,7 @@ pub const Client = struct {
             .start_layer = start_layer,
             .pingpong = pingpong,
             .pingpong_min_rows = pingpong_min_rows,
+            .worker_cap_flags = if (mi.cap_flags != 0) mi.cap_flags else wire.AFD_CAP_PINGPONG,
             .overlap_shared = overlap_shared,
             .fp8_wire = fp8_wire,
         };

@@ -64,16 +64,33 @@ except ImportError:  # v0.1.0 export without cli/horizon_tui.py
 from cli.palette import detect_color_mode, detect_theme_with_confidence
 from cli.ports import DEFAULT_WORKER_PORT
 from cli.afd_adapter import (
+    DIRECT_TB_USB4_IP_TOPOLOGIES,
     MAC_SCRATCH_GIB,
     SINGLE_GPU_ONLY_SLUGS,
     SOLVER_PRIORS,
     AfdTopologyAdapter,
     build_offline_cluster_and_fabric,
     catalog_to_layer_graph,
+    compute_kv_budget_gib,
+    compute_wire_bytes_per_token,
     mac_feasibility_scratch_gib,
     quality_tier_for_quant,
+    resolve_mac_hop_overhead_us,
     schema_bridge,
     usable_mac_wired_gib,
+)
+
+PLAN_LINK_TOPOLOGIES: tuple[str, ...] = (
+    "single_10gbe",
+    "dual_10gbe_striped",
+    "single_25gbe",
+    "dual_25gbe_striped",
+    "single_100gbe",
+    "dual_100gbe_striped",
+    "direct_tb_ip",
+    "single_40g_usb4",
+    "dual_40g_usb4",
+    "single_80g_tb5",
 )
 
 _FABRICTUNE_SRC = REPO_ROOT / "packages" / "fabrictune" / "src"
@@ -130,6 +147,7 @@ class ProvenPreset:
     gpu_sku: str | None = None
     mac_sku: str | None = None
     link_class: str | None = None
+    kv_pool_tokens: int | None = None
 
 
 def _preset_default_skus(preset: ProvenPreset) -> tuple[str | None, str | None, str | None]:
@@ -177,44 +195,26 @@ def _preset_default_skus(preset: ProvenPreset) -> tuple[str | None, str | None, 
 PROVEN_PRESETS: dict[str, ProvenPreset] = {
     "2x-rtx6000-2mac-tb5-dsv41": ProvenPreset(
         name="2x-rtx6000-2mac-tb5-dsv41",
-        description="2x RTX PRO 6000 (192 GiB) + 2x 512 GB M5 Ultra (4x TB5 RDMA EP=2, Async-NVMe Engram, K=22) — DeepSeek-V4.1-Flash",
+        description="2x RTX PRO 6000 (192 GiB) + 2x sim-96 GB M5 Ultra (78G cap, 4x TB5 RDMA EP=2, Host-RAM Engram, K=22) — DeepSeek-V4.1-Flash",
         model="deepseek-v41-flash",
         gpus=2,
         vram_per_gpu_gib=96.0,
         gpu_arch="sm_120",
-        mac_ram_gib=512.0,
+        mac_ram_gib=96.0,
         local_layers=22,
-        context_tokens=139264,
+        context_tokens=131072,
         slots=16,
         mac_count=2,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        engram_offload="nvme",
-        measured_tok_s=147.7,
-        measured_label="measured C=1 pooled (25G+ TB5 NIC + 4x TB5 RDMA EP=2, K=22, Adaptive DSpark-7, Async-NVMe Engram)",
+        engram_offload="rtx_ram",
+        measured_tok_s=152.5,
+        measured_label="measured C=1 pooled (25G+ TB5 NIC + 4x TB5 RDMA EP=2, 2x sim-96 GB M5 Ultra 78G cap, K=22, Adaptive DSpark-7, Host-RAM Engram)",
         receipt="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
-    ),
-    "1x-rtx6000-256g-dsv41": ProvenPreset(
-        name="1x-rtx6000-256g-dsv41",
-        description="1x RTX PRO 6000 (96 GiB, TP=1, K=10) + 1x 256+ GB M5 Ultra (215 GiB cap, L10..39 sliced, Async-NVMe Engram) — DeepSeek-V4.1-Flash",
-        model="deepseek-v41-flash",
-        gpus=1,
-        vram_per_gpu_gib=96.0,
-        gpu_arch="sm_120",
-        mac_ram_gib=256.0,
-        local_layers=10,
-        context_tokens=131072,
-        slots=16,
-        link_topology="single_100gbe",
-        link_class="tb5_pcie_100gbe",
-        engram_offload="nvme",
-        measured_tok_s=100.4,
-        measured_label="measured C=1 pooled (1x RTX PRO 6000 TP=1 K=10, 25G+ TB5 NIC, 215 GiB cap, Adaptive DSpark-7, Async-NVMe Engram)",
-        receipt="benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
     ),
     "1x-rtx5090-512g-dsv41": ProvenPreset(
         name="1x-rtx5090-512g-dsv41",
-        description="SIM 1x RTX 5090 (31.8 GiB CAP, TP=1, K=0) + 1x 512 GB M5 Ultra (Async-NVMe Engram) — DeepSeek-V4.1-Flash",
+        description="SIM 1x RTX 5090 (31.8 GiB CAP, TP=1, K=0) + 1x 512 GB M5 Ultra (Host-RAM Engram) — DeepSeek-V4.1-Flash",
         model="deepseek-v41-flash",
         gpus=1,
         vram_per_gpu_gib=32.0,
@@ -225,9 +225,9 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=16,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        engram_offload="nvme",
-        measured_tok_s=85.1,
-        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 25G+ TB5 NIC, Adaptive DSpark-7, Async-NVMe Engram)",
+        engram_offload="rtx_ram",
+        measured_tok_s=86.1,
+        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 25G+ TB5 NIC, Adaptive DSpark-7, Host-RAM Engram)",
         receipt="benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
     ),
     "1x-rtx6000-256g-minimax-m3": ProvenPreset(
@@ -243,7 +243,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=2,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=49.3,
+        measured_tok_s=42.3,
         measured_label="measured C=1 pooled (100 GbE, 6L MiniMax-M3-DSpark, exact BF16; 512 GB M5 Ultra sim-256 GB cap)",
         receipt="benchmarks/receipts/minimax_m3_nvfp4_1x6000_maxq_256g.json",
     ),
@@ -260,7 +260,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=2,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=75.7,
+        measured_tok_s=77.8,
         measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=40 + sim-96 GB M5 Ultra, 6L MiniMax-M3-DSpark, 100 GbE)",
         receipt="benchmarks/receipts/minimax_m3_nvfp4_2x6000_m5ultra96.json",
     ),
@@ -277,7 +277,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=4,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=110.2,
+        measured_tok_s=114.0,
         measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + sim-96 GB M5 Ultra (78 GiB cap, K=21, Native MTP, 25G+ TB5 NIC, C=1 pooled)",
         receipt="benchmarks/receipts/nemotron3_super_nvfp4_sim5090_m5ultra96.json",
     ),
@@ -295,13 +295,13 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=8,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=137.3,
+        measured_tok_s=139.2,
         measured_label="simulated 31.8 GiB/GPU VRAM cap on 2x RTX PRO 6000 + sim-96 GB M5 Ultra (asym-TP2 K0=33/K1=61, Native MTP, 25G+ TB5 NIC, C=1 pooled)",
         receipt="benchmarks/receipts/nemotron3_super_nvfp4_sim2x5090_m5ultra96.json",
     ),
     "1x-rtx5090-48g-qwen4-fp8": ProvenPreset(
         name="1x-rtx5090-48g-qwen4-fp8",
-        description="SIM 1x RTX 5090 (31.8 GiB cap) + Real 48 GB M4 Pro (2.5 GbE, K=21) — Qwen4-35B-A3B (Official FP8, MTP-1, Async-NVMe PLE)",
+        description="SIM 1x RTX 5090 (31.8 GiB cap) + Real 48 GB M4 Pro (2.5 GbE, K=21) — Qwen4-35B-A3B (Official FP8, MTP-1, Host-RAM PLE)",
         model="qwen4-35b-fp8",
         gpus=1,
         vram_per_gpu_gib=32.0,
@@ -310,43 +310,29 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=21,
         context_tokens=36864,
         slots=4,
-        measured_tok_s=105.7,
-        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + Real 48 GB M4 Pro (2.5 GbE, 14.5 GiB wired, K=21, MTP-1, Async-NVMe PLE, C=1 pooled)",
+        measured_tok_s=98.1,
+        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + Real 48 GB M4 Pro (2.5 GbE, 14.5 GiB wired, K=21, MTP-1, Host-RAM PLE, C=1 pooled)",
         receipt="benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
         gpu_sku="nvidia_rtx_pro_6000_maxq",
         mac_sku="apple_m4_pro_20c",
         link_class="2.5gbe",
     ),
-    "1x-rtx5090-128g-qwen4-fp8": ProvenPreset(
-        name="1x-rtx5090-128g-qwen4-fp8",
-        description="SIM 1x RTX 5090 (31.8 GiB cap) + 128 GB M5 Max (2.5 GbE, K=21) — Qwen4-35B-A3B (Official FP8, MTP-1, Async-NVMe PLE)",
-        model="qwen4-35b-fp8",
-        gpus=1,
-        vram_per_gpu_gib=32.0,
-        gpu_arch="sm_120",
-        mac_ram_gib=128.0,
-        local_layers=21,
-        context_tokens=36864,
-        slots=4,
-        measured_tok_s=104.5,
-        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + Real 128 GB M5 Max (2.5 GbE, 14.5 GiB wired, K=21, MTP-1, Async-NVMe PLE, C=1 pooled)",
-        receipt="benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json",
-    ),
     "1x-rtx6000-512g-qwen4-bf16-2x1m": ProvenPreset(
         name="1x-rtx6000-512g-qwen4-bf16-2x1m",
-        description="1x RTX PRO 6000 (96 GiB) + sim-96 GB M5 Ultra (78G cap, 25G+ TB5 NIC) — Qwen4-35B-A3B (Official Lossless BF16, 4x 480K Native Context, MTP-1)",
+        description="1x RTX PRO 6000 (96 GiB) + sim-96 GB M5 Ultra (78G cap, 25G+ TB5 NIC) — Qwen4-35B-A3B (Official Lossless BF16, Growing Paged KV 4x 491K, MTP-1)",
         model="qwen4-35b-bf16",
         gpus=1,
         vram_per_gpu_gib=96.0,
         gpu_arch="sm_120",
         mac_ram_gib=96.0,
-        local_layers=20,
+        local_layers=32,
         context_tokens=491520,
         slots=4,
+        kv_pool_tokens=1130752,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=124.3,
-        measured_label="measured C=1 pooled (1x RTX PRO 6000 + sim-96 GB M5 Ultra, 78G cap, 30.2 GiB wired, 25G+ TB5 NIC, K=20, 4x 480K ctx, MTP-1)",
+        measured_tok_s=150.2,
+        measured_label="measured C=1 pooled (1x RTX PRO 6000 + sim-96 GB M5 Ultra, 78G cap, 12.2 GiB wired, 25G+ TB5 NIC, K=32, Growing Paged KV 4x 491K ctx, MTP-1)",
         receipt="benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json",
     ),
     "2x-rtx6000-512g-ergo-k16": ProvenPreset(
@@ -360,7 +346,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=16,
         context_tokens=131072,
         slots=8,
-        measured_tok_s=32.4,
+        measured_tok_s=33.5,
         measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=16 + 1x 512 GB M5 Ultra, 100 GbE, Ergo-dspark)",
         receipt="benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json",
     ),
@@ -377,9 +363,79 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=8,
         mac_count=2,
         link_topology="single_10gbe",
-        measured_tok_s=39.2,
+        measured_tok_s=40.6,
         measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=9 + 2x 512 GB M5 Ultra 4x TB5 RDMA EP=2, 100 GbE, 1M paged KV, Ergo-dspark)",
         receipt="benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json",
+    ),
+    "1x-rtx5090-256g-hy4-flash": ProvenPreset(
+        name="1x-rtx5090-256g-hy4-flash",
+        description="SIM 1x RTX 5090 (31.8 GiB cap, K=4) + sim-256 GB M5 Ultra (215G cap, 100 GbE, PCIe NVMe Engram) — Tencent/Hy4-flash (FP8-B128 + DFly2)",
+        model="hy4-flash-fp8",
+        gpus=1,
+        vram_per_gpu_gib=32.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=256.0,
+        local_layers=4,
+        context_tokens=40960,
+        slots=8,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        engram_offload="nvme",
+        measured_tok_s=47.0,
+        measured_label="measured C=1 pooled (SIM 1x RTX 5090 31.8G cap K=4 + sim-256 GB M5 Ultra, 100 GbE, PCIe NVMe Engram, DFly2)",
+        receipt="benchmarks/receipts/hy4_flash_fp8_sim5090_m5ultra256.json",
+    ),
+    "1x-rtx6000-128g-hy4-flash": ProvenPreset(
+        name="1x-rtx6000-128g-hy4-flash",
+        description="1x RTX PRO 6000 (96 GiB, K=22) + 128 GB M5 Max (2.5 GbE, PCIe NVMe Engram) — Tencent/Hy4-flash (FP8-B128 + DFly2)",
+        model="hy4-flash-fp8",
+        gpus=1,
+        vram_per_gpu_gib=96.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=128.0,
+        local_layers=22,
+        context_tokens=40960,
+        slots=8,
+        link_topology="single_10gbe",
+        link_class="2.5gbe",
+        engram_offload="nvme",
+        measured_tok_s=52.9,
+        measured_label="measured C=1 pooled (1x RTX PRO 6000 K=22 + 128 GB M5 Max, 2.5 GbE, PCIe NVMe Engram, DFly2)",
+        receipt="benchmarks/receipts/hy4_flash_fp8_1x6000_m5max128.json",
+    ),
+    "1x-rtx5090-512g-glm53-flash": ProvenPreset(
+        name="1x-rtx5090-512g-glm53-flash",
+        description="SIM 1x RTX 5090 (31.8 GiB cap, K=3) + 512 GB M5 Ultra (100 GbE) — zai-org/GLM-5.3-Flash (FP8-B128 + DFlash2)",
+        model="glm-5.3-flash-fp8",
+        gpus=1,
+        vram_per_gpu_gib=32.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=512.0,
+        local_layers=3,
+        context_tokens=40960,
+        slots=8,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=57.0,
+        measured_label="measured C=1 pooled (SIM 1x RTX 5090 31.8G cap K=3 + 512 GB M5 Ultra, 100 GbE, DFlash2)",
+        receipt="benchmarks/receipts/glm53_flash_fp8_sim5090_m5ultra512.json",
+    ),
+    "1x-rtx6000-512g-glm53-flash": ProvenPreset(
+        name="1x-rtx6000-512g-glm53-flash",
+        description="1x RTX PRO 6000 (96 GiB, K=12) + 512 GB M5 Ultra (100 GbE) — zai-org/GLM-5.3-Flash (FP8-B128 + DFlash2)",
+        model="glm-5.3-flash-fp8",
+        gpus=1,
+        vram_per_gpu_gib=96.0,
+        gpu_arch="sm_120",
+        mac_ram_gib=512.0,
+        local_layers=12,
+        context_tokens=40960,
+        slots=8,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=68.2,
+        measured_label="measured C=1 pooled (1x RTX PRO 6000 K=12 + 512 GB M5 Ultra, 100 GbE, DFlash2)",
+        receipt="benchmarks/receipts/glm53_flash_fp8_1x6000_m5ultra512.json",
     ),
 }
 
@@ -482,6 +538,7 @@ def compute_split(
     engram_offload: str = "auto",
     context_tokens: int | None = None,
     slots: int | None = None,
+    kv_pool_tokens: int | None = None,
     requested_k: int | None = None,
     requested_rank1_k: int | None = None,
     preset: ProvenPreset | None = None,
@@ -516,9 +573,23 @@ def compute_split(
         drafter_gib = 0.0
     engram_gib = float(model.get("engram_gib", 0.0))
     kv_per_131k = float(model.get("kv_gib_per_131k_slot", 1.5))
+    kv_bytes_per_tok = kv_per_131k * float(1024 ** 3) / 131072.0
     kv_replicated_mult = float(gpus) if str(model.get("kv_cache") or "").lower().startswith("mla") else 1.0
-    kv_slots_mult = 1.0 if str(model.get("kv_cache") or "").lower() == "paged" else float(n_slots)
-    kv_gib = round(kv_per_131k * kv_replicated_mult * (ctx / 131072.0) * kv_slots_mult, 2)
+    eff_pool_toks = kv_pool_tokens if kv_pool_tokens is not None else model.get("kv_pool_tokens")
+    is_paged_kv = (
+        bool(model.get("paged_kv", False))
+        or (str(model.get("kv_cache") or "").lower() == "paged")
+        or (eff_pool_toks is not None)
+    )
+    kv_budget = compute_kv_budget_gib(
+        kv_bytes_per_tok,
+        n_slots,
+        ctx,
+        paged_kv=is_paged_kv,
+        kv_pool_tokens=int(eff_pool_toks) if eff_pool_toks is not None else None,
+        kv_replicated_mult=kv_replicated_mult,
+    )
+    kv_gib = round(float(kv_budget["kv_total_gib"]), 2)
 
     # Reserve principled per-GPU CUDA safety margin + per-slot activation scratch
     # (unified with AfdTopologyAdapter.rank_safety_margin_gib and SOLVER_PRIORS, capped at 4 GiB/GPU).
@@ -651,10 +722,11 @@ def compute_split(
     # Engram host-RAM truth: auto pins L1+L14 (188.8 GiB) in RAM on >= 220 GiB hosts,
     # or streams BOTH L1+L14 via 24-thread async-NVMe pread (<= 8 GiB RSS) on low-RAM hosts.
     if engram_gib > 0.0:
+        engram_layers_lbl = "L1/L11/L21/L31" if str(model.get("slug") or "").startswith("hy4-") else "L1 + L14"
         if engram_offload == "nvme":
             engram_host_ram_gib = 0.0
             engram_note = (
-                "Async-NVMe offload for L1 + L14 (`--engram-offload nvme` / `AFD_ENGRAM_OFFLOAD=nvme`, "
+                f"Async-NVMe offload for {engram_layers_lbl} (`--engram-offload nvme` / `AFD_ENGRAM_OFFLOAD=nvme`, "
                 "0 GiB Engram mmap, <= 8 GiB total RTX host RAM)."
             )
         elif engram_offload == "l14_nvme":
@@ -667,7 +739,7 @@ def compute_split(
             engram_host_ram_gib = round(engram_gib, 1)
             engram_note = (
                 f"Host-RAM mmap ({engram_gib:.1f} GiB resident on >= 256 GB GPU-host RAM; "
-                "`--engram-offload auto` automatically uses L1+L14 async-NVMe <= 8 GiB RSS on < 220 GB hosts, "
+                f"`--engram-offload auto` automatically uses {engram_layers_lbl} async-NVMe <= 8 GiB RSS on < 220 GB hosts, "
                 "or pass `--engram-offload nvme` explicitly)."
             )
     else:
@@ -863,6 +935,15 @@ def compute_split(
         else:
             reason = f"No feasible backbone layer split K in [{min_k_backbone}, {max_k_backbone}]."
 
+    graph_for_wire = catalog_to_layer_graph(model)
+    wire_budget = compute_wire_bytes_per_token(
+        graph_for_wire,
+        remote_moe,
+        link_topology=link_topology,
+        wire_format="bf16",
+        b_rows=1.0,
+    )
+
     return {
         "model": slug,
         "name": model["name"],
@@ -892,6 +973,11 @@ def compute_split(
             "feasible_k_range": [min_k_backbone, max_k_backbone] if max_k_backbone >= min_k_backbone else [],
             "gpu_weights_gib": gpu_weights_gib,
             "kv_cache_gib": kv_gib,
+            "kv_budget_mode": kv_budget["kv_budget_mode"],
+            "kv_pool_tokens": kv_budget["kv_pool_tokens"],
+            "wire_bytes_per_token": wire_budget["wire_bytes_per_token"],
+            "wire_bytes_per_layer_per_token": wire_budget["wire_bytes_per_layer_per_token"],
+            "mac_cb_overhead_us": round(resolve_mac_hop_overhead_us(SOLVER_PRIORS), 2),
             "gpu_total_gib": gpu_total_gib,
             "mac_weights_gib": mac_weights_gib,
             "mac_total_gib": mac_total_gib,
@@ -939,13 +1025,23 @@ def compute_standalone_memory_budget(
     eff_ctx: int,
     eff_slots: int,
     drafter_gib: float = 0.0,
+    kv_pool_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Single source of truth for standalone memory budgeting & PLE resolution across `plan` and `serve`."""
     total_gib = float(model["total_gib"])
     ple_gib = float(model.get("ple_gib") or 0.0)
     active_weights_gib = round(total_gib - ple_gib, 1)
     kv_per_131k = float(model.get("kv_gib_per_131k_slot") or 2.56)
-    kv_gib = round(eff_slots * (eff_ctx / 131072.0) * kv_per_131k, 2)
+    kv_bytes_per_tok = kv_per_131k * float(1024 ** 3) / 131072.0
+    eff_pool_toks = kv_pool_tokens if kv_pool_tokens is not None else model.get("kv_pool_tokens")
+    kv_budget = compute_kv_budget_gib(
+        kv_bytes_per_tok,
+        eff_slots,
+        eff_ctx,
+        paged_kv=bool(model.get("paged_kv", False)),
+        kv_pool_tokens=int(eff_pool_toks) if eff_pool_toks is not None else None,
+    )
+    kv_gib = round(float(kv_budget["kv_total_gib"]), 2)
     norm_ple = "rtx_ram" if requested_ple in ("ram", "rtx_ram") else (requested_ple or "auto")
 
     if standalone_kind == "mac":
@@ -987,6 +1083,8 @@ def compute_standalone_memory_budget(
         "active_weights_gib": active_weights_gib,
         "weights_gib": weights_gib,
         "kv_gib": kv_gib,
+        "kv_budget_mode": kv_budget["kv_budget_mode"],
+        "kv_pool_tokens": kv_budget["kv_pool_tokens"],
         "drafter_gib": round(drafter_gib, 3),
         "host_rss_overhead_gib": host_rss_overhead_gib,
         "resolved_ple": resolved_ple,
@@ -1238,6 +1336,10 @@ def _attach_prediction(
     mac_ram = float(hw.get("mac_ram_gib") or 96.0)
     gpu_arch = str(hw.get("gpu_arch") or "sm_120")
 
+    eff_link_topo = str(hw.get("link_topology") or "single_10gbe")
+    if mac_count == 2 and eff_link_topo == "single_10gbe":
+        eff_link_topo = "tb5_tcp" if ep_transport == "tcp" else "tb5_rdma"
+
     graph = catalog_to_layer_graph(model)
     cluster, fabric, cal_tier = build_offline_cluster_and_fabric(
         vram_gib=vram_per_gpu,
@@ -1250,6 +1352,7 @@ def _attach_prediction(
         gpu_arch=gpu_arch,
         link_class=link_class,
         link_gbps=2.5 if gpu_arch == "sm_121" else 10.0,
+        link_topology=eff_link_topo,
         lock_doc=lock_doc,
         model_shape_slug=str(graph.get("shape_slug") or ""),
         model_quant_family=str(model.get("quant_family") or ""),
@@ -1271,9 +1374,6 @@ def _attach_prediction(
                 tuning_digests[f"mac{i}"] = bundled_td
 
     drafter_info = graph.get("drafter") or {}
-    eff_link_topo = str(hw.get("link_topology") or "single_10gbe")
-    if mac_count == 2 and eff_link_topo == "single_10gbe":
-        eff_link_topo = "tb5_tcp" if ep_transport == "tcp" else "tb5_rdma"
     cand = {
         "K": int(sp["local_layers"]),
         "K1_asym": int(sp["rank1_local_layers"]) if sp.get("rank1_local_layers") is not None else int(sp["local_layers"]),
@@ -1283,6 +1383,8 @@ def _attach_prediction(
         "offload_mode": str(sp.get("engram_offload") or "auto"),
         "slots": int(sp.get("slots") or 4),
         "max_context": int(sp.get("context_tokens") or 32768),
+        "kv_pool_tokens": sp.get("kv_pool_tokens") if sp.get("kv_budget_mode") == "pooled_paged" else None,
+        "paged_kv": sp.get("kv_budget_mode") == "pooled_paged",
         "wire_format": str(split_res.get("wire_format") or "bf16"),
         "drafter_enabled": bool(drafter_info.get("active_speculative", False)),
     }
@@ -1312,7 +1414,8 @@ def _plan_model_with_solver(
     engram_offload: str,
     context_tokens: int | None,
     slots: int | None,
-    requested_k: int | None,
+    kv_pool_tokens: int | None = None,
+    requested_k: int | None = None,
     requested_rank1_k: int | None,
     preset: ProvenPreset | None,
     active_presets: dict[str, ProvenPreset],
@@ -1335,6 +1438,7 @@ def _plan_model_with_solver(
         engram_offload=engram_offload,
         context_tokens=context_tokens,
         slots=slots,
+        kv_pool_tokens=kv_pool_tokens,
         requested_k=requested_k,
         requested_rank1_k=requested_rank1_k,
         preset=preset,
@@ -1379,6 +1483,7 @@ def _plan_model_with_solver(
             gpu_arch=gpu_arch,
             link_class=eff_link_class,
             link_gbps=2.5 if gpu_arch == "sm_121" else 10.0,
+            link_topology=link_topology,
             lock_doc=lock_doc,
             model_shape_slug=str(graph.get("shape_slug") or ""),
             model_quant_family=str(model.get("quant_family") or ""),
@@ -1404,6 +1509,7 @@ def _plan_model_with_solver(
             "max_context": int(sp.get("context_tokens") or 32768),
             "link_topology": link_topology,
             "offload_mode": engram_offload,
+            **({"kv_pool_tokens": int(kv_pool_tokens), "paged_kv": True} if kv_pool_tokens is not None else {}),
         }
         adapter = AfdTopologyAdapter()
         incumbent_cand: dict[str, Any] | None = None
@@ -1484,6 +1590,7 @@ def _plan_model_with_solver(
                 engram_offload=engram_offload,
                 context_tokens=context_tokens,
                 slots=slots,
+                kv_pool_tokens=kv_pool_tokens,
                 requested_k=opt_k,
                 requested_rank1_k=opt_r1,
                 preset=None,
@@ -1904,8 +2011,19 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         raise HybridAFDError("ERR_INVALID_ARGS", f"--mac-count must be 1 or 2 (got {mac_count}).")
     raw_link_topo = getattr(args, "link_topology", None)
     link_topology = str(raw_link_topo if raw_link_topo is not None else (preset.link_topology if preset else "single_10gbe"))
-    if link_topology not in ALLOWED_LINK_TOPOLOGIES:
-        raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology must be one of {', '.join(ALLOWED_LINK_TOPOLOGIES)} (got {link_topology!r}).")
+    if link_topology not in PLAN_LINK_TOPOLOGIES:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            f"--link-topology must be one of {', '.join(PLAN_LINK_TOPOLOGIES)} (got {link_topology!r}).",
+        )
+    raw_kv_pool = getattr(args, "kv_pool_tokens", None)
+    kv_pool_tokens = (
+        int(raw_kv_pool)
+        if raw_kv_pool is not None
+        else (preset.kv_pool_tokens if preset is not None else None)
+    )
+    if kv_pool_tokens is not None and kv_pool_tokens <= 0:
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--kv-pool-tokens must be positive (got {kv_pool_tokens}).")
     raw_engram = getattr(args, "engram_offload", None)
     engram_offload = str(raw_engram if raw_engram is not None else (preset.engram_offload if preset else "auto"))
     if engram_offload not in ("auto", "rtx_ram", "nvme", "l14_nvme"):
@@ -1926,6 +2044,7 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                 engram_offload=engram_offload,
                 context_tokens=ctx,
                 slots=slots,
+                kv_pool_tokens=kv_pool_tokens,
                 requested_k=requested_k,
                 requested_rank1_k=requested_rank1_k,
                 preset=preset,
@@ -2141,6 +2260,7 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         engram_offload=engram_offload,
         context_tokens=ctx,
         slots=slots,
+        kv_pool_tokens=kv_pool_tokens,
         requested_k=requested_k,
         requested_rank1_k=requested_rank1_k,
         preset=preset,

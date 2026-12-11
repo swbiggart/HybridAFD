@@ -205,7 +205,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         self.assertEqual(frame.total_layers, 40)
         self.assertEqual(frame.ep_world, 2)
         self.assertEqual(frame.tp_size, 2)
-        self.assertAlmostEqual(frame.tok_s or 0.0, 392.74, places=2)
+        self.assertAlmostEqual(frame.tok_s or 0.0, 395.58, places=2)
 
         # 5-phase staircase: C=1 -> C=2 -> C=4 -> C=8 -> C=16
         self.assertEqual([p[0] for p in frame.spark_phases], ["C=1", "C=2", "C=4", "C=8", "C=16"])
@@ -243,12 +243,12 @@ class TestMonitorReplayAndRender(unittest.TestCase):
             self.assertTrue(all(len(ln) <= w for ln in lines), [len(ln) for ln in lines])
             self.assertNotIn("\x1b[", txt)
         txt = mon.render_monitor_text(frame, width=94, color_mode="none")
-        for token in ("tok/s", "24.5/req", "K=22", "L39", "LM", "DSpark 2.5/7", "wire", "25G+ TB5 NIC 0.71 Gb/s",
-                      "RTT 1.03 ms", "EP=2 TB5 RDMA", "bf16 · 0 fp8", "serial", "actual", "hidden", "guards",
+        for token in ("tok/s", "24.7/req", "K=22", "L39", "LM", "DSpark 2.5/7", "wire", "25G+ TB5 NIC 0.40 Gb/s",
+                      "RTT 0.59 ms", "EP=2 TB5 RDMA", "bf16 · 0 fp8", "serial", "actual", "hidden", "guards",
                       "reserve 0 overflows", "2× RTX PRO 6000 + 2× M5 Ultra", "16/16 · 0 waiting"):
             self.assertIn(token, txt)
         # The locked 3-row block digits spell the live tok/s and sit pinned to the right edge
-        big = mon._big_rows("392.7")
+        big = mon._big_rows("395.6")
         txt_lines = txt.splitlines()
         for r in range(3):
             row_glyph = big[r].rstrip()
@@ -258,14 +258,14 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         for ch in "╭╮╰╯│⣶⢖⠉⠛⠿⣿▓▒░":
             self.assertNotIn(ch, txt)
         # Every number is drawn once, next to the thing it measures
-        for once in ("1.31×", "42.4 ms", "55.4 ms", "13.0 ms", "0.71 Gb/s", "1.03 ms"):
+        for once in ("1.28×", "22.5 ms", "28.9 ms", "6.3 ms", "0.40 Gb/s", "0.59 ms"):
             self.assertEqual(txt.count(once), 1, once)
 
         # Solid plies: rank 0 hugs the bottom of its row (▄ / ▁), rank 1 the top (▀ / ▔), so each pair fuses
         gpu0, gpu1 = self._row(txt, "GPU0"), self._row(txt, "GPU1")
         self.assertIn("▄" * 22 + "▁" * 18 + " ▄▄ ", gpu0)
         self.assertIn("▀" * 22 + "▔" * 18 + " ▀▀ ", gpu1)
-        self.assertIn("93.2 /  95.6 G", gpu0)
+        self.assertIn("93.3 / 95.6 G", gpu0)
         # Metal starts exactly where the full CUDA layers stop (1 column = 1 layer)
         self.assertEqual(self._row(txt, "Mac0").index("▖"), gpu0.index("▁"))
 
@@ -310,8 +310,10 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         self.assertIn("▖" * 18, self._row(mono, "Mac0"))
         self.assertIn("▘" * 18, self._row(mono, "Mac1"))
         self.assertNotIn("▄", self._row(mono, "Mac0"))
-        step_metal = [ln for ln in mono.splitlines() if "Metal 27.1 ms" in ln][0]
-        self.assertIn("▘" * 30, step_metal)
+        mono_lines = mono.splitlines()
+        actual_idx = next(i for i, ln in enumerate(mono_lines) if ln.lstrip().startswith("actual"))
+        step_metal = mono_lines[actual_idx + 1]
+        self.assertIn("▘" * 24, step_metal)
         self.assertIn("▄", self._row(mono, "actual"))
         # With color available the texture is not needed: Metal stays solid
         self.assertNotIn("▖", self._row(color, "Mac0"))
@@ -380,16 +382,16 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         t77 = mon.render_monitor_text(f78, width=94, color_mode="none")
         self.assertIn("▄" * 13 + "▖" + "▁" * 25, self._row(t77, "GPU0"))
         self.assertIn("▗" + "▖" * 25, self._row(t77, "Mac0"))
-        # Exactly 64 layers without a drafter still fits 1 column per layer at width=95; 65 does not
+        # Exactly 64 layers without a drafter still fits 1 column per layer at width=94; 65 does not
         f64 = mon.frame_from_receipt(HERO_RECEIPT)
         f64.drafter, f64.dspark_target_k, f64.dspark_avg_accepted = None, None, None
         f64.total_layers, f64.local_layers = 64, 20
-        t64 = mon.render_monitor_text(f64, width=95, color_mode="none")
+        t64 = mon.render_monitor_text(f64, width=94, color_mode="none")
         self.assertNotIn("1 column =", t64)
         self.assertIn("▄" * 20 + "▁" * 44 + " ▄▄", self._row(t64, "GPU0"))
         self.assertNotIn("DSpark", t64)
         f64.total_layers = 65
-        self.assertIn("1 column = 2 layers", mon.render_monitor_text(f64, width=95, color_mode="none"))
+        self.assertIn("1 column = 2 layers", mon.render_monitor_text(f64, width=94, color_mode="none"))
         # 40 layers at full width stay 1 column per layer
         self.assertNotIn("1 column =", mon.render_monitor_text(frame, width=94, color_mode="none"))
         # K = 0 (everything remote) and an unknown split both render without inventing a band
@@ -405,7 +407,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         t_unk = mon.render_monitor_text(f0, width=94, color_mode="none")
         self.assertIn("layer split unknown", t_unk)
         self.assertNotIn("▁", self._row(t_unk, "GPU0"))
-        self.assertIn("93.2 /  95.6 G", self._row(t_unk, "GPU0"))
+        self.assertIn("93.3 / 95.6 G", self._row(t_unk, "GPU0"))
 
         # Mac1 unmonitored: dotted outline instead of a ply, no memory claim, and `R1 ✗` in the footer
         fu = mon.frame_from_receipt(HERO_RECEIPT)
@@ -431,9 +433,9 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         t20 = mon.render_monitor_text(frame, width=94, height=20, color_mode="none")
         self.assertEqual(len(t20.splitlines()), 20)
         self.assertNotIn("serial", t20)
-        self.assertIn("13.0 ms", self._row(t20, "actual"))
+        self.assertIn("6.3 ms", self._row(t20, "actual"))
         self.assertIn("wait", self._row(t20, "step"))
-        self.assertIn("1.31×", t20)
+        self.assertIn("1.28×", t20)
         # Then spacer rows, never the guards or the footer
         for h in (19, 18, 17, 16):
             th = mon.render_monitor_text(frame, width=94, height=h, color_mode="none")
@@ -556,7 +558,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         rendered = mon.render_monitor_text(f, width=96, color_mode="none")
         self.assertIn("● MIXED", rendered)
         self.assertIn("prefill 55% busy · 7.8k tok/s", rendered)
-        self.assertIn(mon._big_rows("392.7")[0].rstrip(), rendered)
+        self.assertIn(mon._big_rows("395.6")[0].rstrip(), rendered)
         # PREFILL: the hero switches to the prefill rate, in cyan
         f.activity_badge = "PREFILL"
         f.tok_s = 0.0
@@ -612,14 +614,14 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         # ... including the hidden-time dimension line, its value, and the Metal ply (no bright leftovers)
         self.assertIn(f"\x1b[2;{c0}m▄", actual_idle)
         self.assertIn(f"\x1b[2;{i3}m├", actual_idle)
-        self.assertIn(f"\x1b[2;{i2}m13.0 ms", actual_idle)
+        self.assertIn(f"\x1b[2;{i2}m6.3 ms", actual_idle)
         self.assertIn(f"\x1b[2;{m0}m▀", metal_idle)
         for ln in (actual_idle, metal_idle):
             self.assertNotIn(f"\x1b[{c0}m", ln)
             self.assertNotIn(f"\x1b[{m0}m", ln)
             self.assertNotIn(i1, ln)
         active_tc = mon.render_monitor_text(mon.frame_from_receipt(HERO_RECEIPT), width=96, color_mode="truecolor")
-        self.assertIn(f"\x1b[1;{i1}m13.0 ms", active_tc)
+        self.assertIn(f"\x1b[1;{i1}m6.3 ms", active_tc)
         self.assertIn(f"\x1b[{m0}m▀", active_tc)
 
         # Engine: an idle tick zeroes tok/s AND a stale /health prefill rate; zero us_prefill_* delta stays IDLE
@@ -701,7 +703,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         data = json.loads(buf_json.getvalue())
         self.assertTrue(data["ok"])
         self.assertEqual(data["mode"], "replay")
-        self.assertAlmostEqual(data["tok_s"], 392.74, places=2)
+        self.assertAlmostEqual(data["tok_s"], 395.58, places=2)
         self.assertIs(data["step_stale"], False)
 
         with tempfile.TemporaryDirectory() as td:
@@ -725,7 +727,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
             for name in ("MAG_4", "VIOLET_2_T", "WIRE_T"):
                 self.assertNotIn(pal.TUI_DARK_TOKENS[name].hex, svg1, name)
             texts = [el.text for el in root.iter() if el.tag.endswith("text") and el.text]
-            for needle in ("tok/s", "K=22", "DSpark", "2.5/7", "TB5 RDMA", "13.0 ms", "42.4 ms", "1.31×", "GPU0", "Mac1"):
+            for needle in ("tok/s", "K=22", "DSpark", "2.5/7", "TB5 RDMA", "6.3 ms", "22.5 ms", "1.28×", "GPU0", "Mac1"):
                 self.assertTrue(any(needle in t for t in texts), needle)
             # Block / rule glyphs are drawn as vector paths, never as <text> (prevents cross-OS font drift)
             for t in texts:
@@ -1527,8 +1529,8 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
     def test_replay_real_phase_sequence_and_footer_keys(self) -> None:
         seq = mon.replay_frames_from_receipt(HERO_RECEIPT)
         self.assertGreaterEqual(len(seq), 6)  # peak C=8, IDLE, PREFILL, C=1, C=2, C=4
-        # Starts on peak frame (392.74 tok/s, C=16)
-        self.assertAlmostEqual(seq[0][0].tok_s or 0.0, 392.74, places=2)
+        # Starts on peak frame (395.58 tok/s, C=16)
+        self.assertAlmostEqual(seq[0][0].tok_s or 0.0, 395.58, places=2)
         self.assertEqual(seq[0][0].active_slots, 16)
         states = [f.state for f, _ in seq]
         badges = [f.activity_badge for f, _ in seq]
@@ -1540,7 +1542,7 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
         self.assertFalse(idle_frame.has_rpc)
         # PREFILL frame shows ONLY real measured cold_prefill_tok_s (no synthetic busy %, slots, wire, or DSpark)
         pre_frame = [f for f, _ in seq if f.activity_badge == "PREFILL"][0]
-        self.assertAlmostEqual(pre_frame.prefill_tok_s or 0.0, 11645.2, places=1)
+        self.assertAlmostEqual(pre_frame.prefill_tok_s or 0.0, 11762.03, places=1)
         self.assertEqual(pre_frame.prefill_busy_pct, 0.0)
         self.assertIsNone(pre_frame.active_slots)
         self.assertIsNone(pre_frame.dspark_avg_accepted)
@@ -1551,7 +1553,7 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
         self.assertNotIn("RTT", pre_txt)
         # Single-phase C=1 sparkline renders "C=1", never "C=1→C=1"
         c1_frame = [f for f, _ in seq if f.active_slots == 1 and f.activity_badge == "DECODE"][0]
-        self.assertAlmostEqual(c1_frame.tok_s or 0.0, 147.66, places=2)
+        self.assertAlmostEqual(c1_frame.tok_s or 0.0, 152.46, places=2)
         c1_txt = mon.render_monitor_text(c1_frame, width=94, color_mode="none")
         self.assertNotIn("C=1→C=1", c1_txt)
         # Replay footer omits dead `w ` window key and advertises `r rows` & `t theme`

@@ -3,6 +3,7 @@
 // batched Tensor-Core BF16 GEMM, fused HC RMSNorm, GDN prefill, MTP helpers, and remote AFD packing).
 // Compiled as its own fatbin (qwen4_afd) with TensorFold's IEEE glue flags — zero patches to qwen4_hc.cu.
 #include "common/glue_math.cuh"
+#include "common/kv_pages.cuh"
 #ifdef __CUDACC__
 #include "common/qmm_frag.cuh"
 #endif
@@ -2809,5 +2810,263 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_df_top16_merge(
     if (threadIdx.x < q4df::TOP) {
         out[r * 2 * q4df::TOP + threadIdx.x] = oi[threadIdx.x];
         out[r * 2 * q4df::TOP + q4df::TOP + threadIdx.x] = __float_as_int(ov[threadIdx.x]);
+    }
+}
+
+
+// ============================================================================
+// D26 Shared Growing Paged KV Attention Kernels (`tf_common::Pg`)
+// ============================================================================
+
+__device__ __forceinline__ long long q4_pg_row(const tf_common::Pg& pg, int pos, int per, int row_elems) {
+    return static_cast<long long>(pg.tab[pos / per]) * pg.page + static_cast<long long>(pos % per) * row_elems;
+}
+
+// General HI<=8 paged QSA indexer scores (0-ULP match to fn_qsa_scores, CUDA Graph position-independent).
+// Grid = (rows, (NB + 63) / 64, 1), block = 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_qsa_scores_paged(
+    const __nv_bfloat16* __restrict__ IQ,
+    const __nv_bfloat16* __restrict__ POOLED,
+    const int* __restrict__ POS0,
+    float* __restrict__ SC,
+    int NB, int HI, int RATIO, int TOP, tf_common::Pg pg) {
+    constexpr int DI = 128;
+    __shared__ float qs[8][DI];
+    const int r = (int)blockIdx.x;
+    const int j = (int)blockIdx.y;
+    const int complete = (POS0[0] + r + 1) / RATIO;
+    if (complete <= TOP || j * 64 >= complete) return;
+    for (int e = (int)threadIdx.x; e < HI * DI; e += 256) {
+        qs[e / DI][e % DI] = __bfloat162float(IQ[static_cast<long long>(r) * HI * DI + e]);
+    }
+    __syncthreads();
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int per = pg.tok / RATIO;
+    const float scale = __fsqrt_rn(static_cast<float>(DI));
+    uint2 raw[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int b = j * 64 + warp * 8 + i;
+        raw[i] = (b < complete)
+            ? *reinterpret_cast<const uint2*>(POOLED + q4_pg_row(pg, b, per, DI) + 4 * lane)
+            : make_uint2(0, 0);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int b = j * 64 + warp * 8 + i;
+        if (b >= complete) break;
+        const __nv_bfloat16* kb = reinterpret_cast<const __nv_bfloat16*>(&raw[i]);
+        float total = 0.0f;
+        for (int h = 0; h < HI; ++h) {
+            float part = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) part = __fmaf_rn(__bfloat162float(kb[e]), qs[h][4 * lane + e], part);
+            for (int off = 16; off > 0; off >>= 1) part = __fadd_rn(part, __shfl_xor_sync(0xffffffffu, part, off));
+            total = __fadd_rn(total, fmaxf(part, 0.0f));
+        }
+        if (lane == 0) SC[static_cast<long long>(r) * NB + b] = __fdiv_rn(total, scale);
+    }
+}
+
+// Fast Fused Paged QSA Attention for prefill (HD=256, TK=32, G<=8, 0-ULP match to qwen4_qsa_attn_fast):
+// Reads K/V through `tf_common::Pg` (fixed startup backing pool + per-stream page-table base pointers).
+extern "C" __global__ void __launch_bounds__(128) qwen4_qsa_attn_fast_paged(
+    const __nv_bfloat16* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ KC,
+    const __nv_bfloat16* __restrict__ VC,
+    const int* __restrict__ POS0,
+    __nv_bfloat16* __restrict__ OUT,
+    const int* __restrict__ IDS,
+    const int* __restrict__ NKR,
+    const int* __restrict__ SPR,
+    int rows, int H, int HK, int G, int CH, float SCALE, int IDW, tf_common::Pg pg) {
+    constexpr int HD = 256, TK = 32, QR = 16;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    typedef __nv_bfloat16 Row[HD + 8];
+    Row* qs = reinterpret_cast<Row*>(smem_raw);       // [16][264]
+    Row* kt = qs + QR;                                // [32][264]
+    Row* vt = kt + TK;                                // [32][264]
+    __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(vt + TK);
+    __shared__ float red_m[4][QR], red_l[4][QR];
+    __shared__ int key_ids[TK];
+    __shared__ long long key_at[TK];
+
+    const int r = (int)blockIdx.x;
+    const int hk = (int)blockIdx.y;
+    if (r >= rows || hk >= HK) return;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int pos0 = POS0[0];
+    const bool sparse = SPR[r] != 0;
+
+    if (!sparse && G <= 8 && (r & 1) == 1 && SPR[r - 1] == 0) return;
+    const bool paired = (!sparse && G <= 8 && (r & 1) == 0 && (r + 1) < rows && SPR[r + 1] == 0);
+
+    const int n0_lim = pos0 + r + 1;
+    const int n = sparse ? NKR[r] : (paired ? (pos0 + r + 2) : n0_lim);
+    if (n <= 0) return;
+    const int c_end = (n + CH - 1) / CH;
+
+    for (int e = (int)threadIdx.x; e < QR * (HD / 8); e += 128) {
+        const int i = e / (HD / 8);
+        const int v = e % (HD / 8);
+        if (i < G) {
+            qmm_frag::cp16z(&qs[i][8 * v], Q + ((long long)r * H + hk * G + i) * HD + 8 * v, true);
+        } else if (paired && i >= 8 && (i - 8) < G) {
+            qmm_frag::cp16z(&qs[i][8 * v], Q + ((long long)(r + 1) * H + hk * G + (i - 8)) * HD + 8 * v, true);
+        } else {
+            qmm_frag::cp16z(&qs[i][8 * v], Q, false);
+        }
+    }
+    qmm_frag::commit();
+    qmm_frag::wait<0>();
+    __syncthreads();
+
+    float mm[2] = {-INFINITY, -INFINITY};
+    float ll[2] = {0.0f, 0.0f};
+    float oo[8][4] = {};
+
+    for (int cc = 0; cc < c_end; ++cc) {
+        const int start = cc * CH;
+        float m[2] = {-INFINITY, -INFINITY};
+        float l[2] = {0.0f, 0.0f};
+        float o[8][4] = {};
+        const int tiles = min(n - start, CH);
+
+        for (int t0 = 0; t0 < tiles; t0 += TK) {
+            if (threadIdx.x < TK) {
+                const int ki = start + t0 + (int)threadIdx.x;
+                const int key = (ki < n) ? (sparse ? IDS[(long long)r * IDW + ki] : ki) : -1;
+                key_ids[threadIdx.x] = key;
+                key_at[threadIdx.x] = (key >= 0) ? (q4_pg_row(pg, key, pg.tok, HK * HD) + (long long)hk * HD) : 0;
+            }
+            __syncthreads();
+            for (int e = (int)threadIdx.x; e < TK * (HD / 8); e += 128) {
+                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[k];
+                qmm_frag::cp16z(&kt[k][8 * v], KC + key_at[k] + 8 * v, key >= 0);
+            }
+            qmm_frag::commit();
+            for (int e = (int)threadIdx.x; e < TK * (HD / 8); e += 128) {
+                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[k];
+                qmm_frag::cp16z(&vt[k][8 * v], VC + key_at[k] + 8 * v, key >= 0);
+            }
+            qmm_frag::commit();
+
+            qmm_frag::wait<1>();
+            __syncthreads();
+
+            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+            for (int ks = 0; ks < HD / 16; ks += 2) {
+                uint32_t a0[4], a1[4], b[4];
+                qmm_frag::ldmatrix4(a0, &qs[lane % 16][ks * 16 + (lane / 16) * 8]);
+                qmm_frag::ldmatrix4(a1, &qs[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
+                qmm_frag::ldmatrix4(b, &kt[warp * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
+                qmm_frag::mma(s, a0, b[0], b[1]);
+                qmm_frag::mma(s, a1, b[2], b[3]);
+            }
+
+            float tile_m[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int h = e >> 1;
+                const int key = key_ids[warp * 8 + 2 * t + (e & 1)];
+                const bool valid = (key >= 0) && (h == 0 ? (!paired || key < n0_lim) : paired);
+                s[e] = valid ? __fmul_rn(s[e], SCALE) : -INFINITY;
+                tile_m[h] = fmaxf(tile_m[h], s[e]);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
+                tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
+                if (t == 0) red_m[warp][g + 8 * h] = tile_m[h];
+            }
+            __syncthreads();
+
+            float next_m[2], alpha[2], rsum[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = g + 8 * h;
+                const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
+                const bool active = tm != -INFINITY;
+                next_m[h] = active ? fmaxf(m[h], tm) : m[h];
+                alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_glue::tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
+                rsum[h] = 0.0f;
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int h = e >> 1;
+                const float p = (s[e] == -INFINITY) ? 0.0f : tf_glue::tf_exp(__fsub_rn(s[e], next_m[h]));
+                rsum[h] = __fadd_rn(rsum[h], p);
+                ps[g + 8 * h][warp * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                rsum[h] = __fadd_rn(rsum[h], __shfl_xor_sync(0xffffffffu, rsum[h], 1));
+                rsum[h] = __fadd_rn(rsum[h], __shfl_xor_sync(0xffffffffu, rsum[h], 2));
+                if (t == 0) red_l[warp][g + 8 * h] = rsum[h];
+            }
+            qmm_frag::wait<0>();
+            __syncthreads();
+
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = g + 8 * h;
+                const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][row], red_l[1][row]), red_l[2][row]), red_l[3][row]);
+                l[h] = __fmaf_rn(l[h], alpha[h], sum);
+                m[h] = next_m[h];
+            }
+#pragma unroll
+            for (int q = 0; q < 8; ++q)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
+
+            for (int ks = 0; ks < TK / 16; ++ks) {
+                uint32_t a[4];
+                qmm_frag::ldmatrix4(a, &ps[lane % 16][ks * 16 + (lane / 16) * 8]);
+#pragma unroll
+                for (int q = 0; q < 8; q += 2) {
+                    uint32_t b[4];
+                    qmm_frag::ldmatrix4t(b, &vt[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
+                    qmm_frag::mma(o[q], a, b[0], b[1]);
+                    qmm_frag::mma(o[q + 1], a, b[2], b[3]);
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const bool active = l[h] > 0.0f;
+            const float next = active ? fmaxf(mm[h], m[h]) : mm[h];
+            const float a = active ? (mm[h] == -INFINITY ? 0.0f : tf_glue::tf_exp(__fsub_rn(mm[h], next))) : 1.0f;
+            const float bb = active ? tf_glue::tf_exp(__fsub_rn(m[h], next)) : 0.0f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) oo[q][2 * h + e] = __fmaf_rn(o[q][2 * h + e], bb, __fmul_rn(oo[q][2 * h + e], a));
+            ll[h] = __fmaf_rn(l[h], bb, __fmul_rn(ll[h], a));
+            mm[h] = next;
+        }
+    }
+
+    if (g < G) {
+        const long long row0 = ((long long)r * H + hk * G + g) * HD;
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+                OUT[row0 + warp * 64 + q * 8 + 2 * t + e] = __float2bfloat16_rn(__fdiv_rn(oo[q][e], ll[0]));
+        if (paired) {
+            const long long row1 = ((long long)(r + 1) * H + hk * G + g) * HD;
+#pragma unroll
+            for (int q = 0; q < 8; ++q)
+#pragma unroll
+                for (int e = 0; e < 2; ++e)
+                    OUT[row1 + warp * 64 + q * 8 + 2 * t + e] = __float2bfloat16_rn(__fdiv_rn(oo[q][2 + e], ll[1]));
+        }
     }
 }

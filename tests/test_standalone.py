@@ -628,8 +628,7 @@ class TestStandaloneServeSafetyAndPleResolver(unittest.TestCase):
         cat = Catalog.load()
         for preset_name, exp_k in (
             ("1x-rtx5090-48g-qwen4-fp8", 21),
-            ("1x-rtx5090-128g-qwen4-fp8", 21),
-            ("1x-rtx6000-512g-qwen4-bf16-2x1m", 20),
+            ("1x-rtx6000-512g-qwen4-bf16-2x1m", 32),
         ):
             res = run_plan_cmd(SimpleNamespace(preset=preset_name), catalog=cat)
             self.assertTrue(res["selected"]["fits"])

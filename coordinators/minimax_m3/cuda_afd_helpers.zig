@@ -3,6 +3,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const afd_mod = @import("cuda_afd.zig");
+const afd_pipe = afd_mod.pipeline;
 const cfg = @import("config.zig");
 const weights = @import("cuda_weights.zig");
 const state = @import("cuda_state.zig");
@@ -119,17 +120,41 @@ pub fn useHostSnaps(afd_enabled: bool) bool {
 
 pub fn copyStateHost(e: anytype, q: anytype, host_ptr: [*]u8, at: usize, out: bool) !void {
     const hk = e.share.kv.len();
-    const kvb = at * hk * e.c.head_dim * 2;
-    const ikb = at * e.c.index_dim * 2;
     var off: usize = 0;
-    for (0..e.c.layers) |l| {
-        for ([_]u64{ q.st.keys(l), q.st.values(&e.c, l), q.st.indexKeys(&e.c, l) }, [_]usize{ kvb, kvb, ikb }) |dev_ptr, n| {
-            if (out) {
-                try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(host_ptr + off, dev_ptr, n, e.stream.handle), "cuMemcpyDtoHAsync");
-            } else {
-                try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dev_ptr, host_ptr + off, n, e.stream.handle), "cuMemcpyHtoDAsync");
+    if (q.st.isPaged()) {
+        // Full 128-token prefix pages are retained zero-copy in `Snap.retained_pages`;
+        // copy only the optional partial trailing page (`at % page_tokens`, e.g. 64 tokens on snap_grid=64).
+        const ptok: usize = q.st.kvPageTokens();
+        const full_pages = at / ptok;
+        const tail = at % ptok;
+        if (tail > 0) {
+            const tail_pid = q.st.pageIdAt(full_pages);
+            const p_off: u64 = @as(u64, tail_pid) * @as(u64, q.st.kvPageBytes());
+            const kvb = tail * hk * e.c.head_dim * 2;
+            const ikb = tail * e.c.index_dim * 2;
+            for (0..e.c.layers) |l| {
+                for ([_]u64{ q.st.keys(l) + p_off, q.st.values(&e.c, l) + p_off, q.st.indexKeys(&e.c, l) + p_off }, [_]usize{ kvb, kvb, ikb }) |dev_ptr, n| {
+                    if (out) {
+                        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(host_ptr + off, dev_ptr, n, e.stream.handle), "cuMemcpyDtoHAsync");
+                    } else {
+                        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dev_ptr, host_ptr + off, n, e.stream.handle), "cuMemcpyHtoDAsync");
+                    }
+                    off += n;
+                }
             }
-            off += n;
+        }
+    } else {
+        const kvb = at * hk * e.c.head_dim * 2;
+        const ikb = at * e.c.index_dim * 2;
+        for (0..e.c.layers) |l| {
+            for ([_]u64{ q.st.keys(l), q.st.values(&e.c, l), q.st.indexKeys(&e.c, l) }, [_]usize{ kvb, kvb, ikb }) |dev_ptr, n| {
+                if (out) {
+                    try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(host_ptr + off, dev_ptr, n, e.stream.handle), "cuMemcpyDtoHAsync");
+                } else {
+                    try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dev_ptr, host_ptr + off, n, e.stream.handle), "cuMemcpyHtoDAsync");
+                }
+                off += n;
+            }
         }
     }
     const draft_layers: usize = if (e.drafter) |dr| dr.w.c.layers else 0;
@@ -381,7 +406,7 @@ pub fn loadAttentionMx(L: anytype, i: u32) !weights.Attention {
     };
 }
 
-/// Remote HybridAFD routed MoE on Mac Metal with intra-layer shared-expert overlap & 2-MB ping-pong.
+/// Remote HybridAFD routed MoE on Mac Metal with shared two-lane AFD pipeline (`afd_pipeline.zig`).
 pub fn moeRemote(f: *const fw.Forward, layer_id: usize, m: weights.Moe, R: usize, out_slot: u64) !void {
     const b = f.b;
     const co = &f.w.config;
@@ -392,19 +417,11 @@ pub fn moeRemote(f: *const fw.Forward, layer_id: usize, m: weights.Moe, R: usize
         return;
     }
     const topk: usize = co.topk;
-    const pairs = R * topk;
     const st = f.afd orelse return error.AfdNotConnected;
     const client = st.client;
 
     try kern.router(&f.m.k, f.stream, b.x, m.router, b.logits32, R, h, co.experts);
     try kern.route(&f.m.k, f.stream, b.logits32, m.bias, b.pick, b.wts, R, co.experts, topk);
-
-    const x_bytes = R * h * 2;
-    const ids_bytes = pairs * 4;
-    try f.d.check(f.d.api.cuMemcpyDtoHAsync_v2(st.hx.bytes.ptr, b.x, x_bytes, f.stream.handle), "mm3 afd D2H x");
-    try f.d.check(f.d.api.cuMemcpyDtoHAsync_v2(st.hids.bytes.ptr, b.pick, ids_bytes, f.stream.handle), "mm3 afd D2H pick");
-    try f.d.check(f.d.api.cuMemcpyDtoHAsync_v2(st.hwts.bytes.ptr, b.wts, ids_bytes, f.stream.handle), "mm3 afd D2H wts");
-    try f.stream.synchronize();
 
     const ids_ptr: [*]const i32 = @ptrCast(@alignCast(st.hids.bytes.ptr));
     const wts_ptr: [*]const f32 = @ptrCast(@alignCast(st.hwts.bytes.ptr));
@@ -412,44 +429,99 @@ pub fn moeRemote(f: *const fw.Forward, layer_id: usize, m: weights.Moe, R: usize
     const y_ptr: [*]u16 = @ptrCast(@alignCast(st.hy.bytes.ptr));
 
     const max_chunk: usize = 2048;
+    const pipe_cfg = client.pipelineConfig();
     const allow_pf_pp = afd_mod.envBool("TF_AFD_PINGPONG_PREFILL", false);
     var shared_launched = false;
     var off: usize = 0;
     while (off < R) {
         const chunk = @min(max_chunk, R - off);
         const is_pf = b.prefill or (chunk > 128);
-        const can_pp = client.pingpong and (!is_pf or allow_pf_pp) and chunk >= client.pingpong_min_rows and (!is_pf or !client.fp8_wire or chunk >= 2 * afd_mod.AFD_FP8_WIRE_MIN_ROWS);
-        if (can_pp) {
-            const half = chunk / 2;
-            const rem = chunk - half;
-            const t_pp0 = afd_mod.nowNs();
-            const p0 = try client.sendMoe(0, @intCast(layer_id), @intCast(half), ids_ptr + off * topk, wts_ptr + off * topk, x_ptr + off * h, is_pf);
-            const p1 = try client.sendMoe(1, @intCast(layer_id), @intCast(rem), ids_ptr + (off + half) * topk, wts_ptr + (off + half) * topk, x_ptr + (off + half) * h, is_pf);
-            if (!shared_launched and client.overlap_shared) {
-                try f.mlp(m.shared, f.w.share.shared.len(), R, b.sy, .f32);
-                shared_launched = true;
+        const can_pp = (!is_pf or allow_pf_pp) and pipe_cfg.canInterleave(chunk, is_pf, client.fp8_wire);
+        const ranges = afd_pipe.splitRows(chunk, pipe_cfg.min_rows, can_pp);
+        var pipe = afd_pipe.TwoLanePipeline(afd_mod.PendingRpc).init(can_pp);
+
+        const Hooks = struct {
+            fwd: *const fw.Forward,
+            moe: weights.Moe,
+            total_rows: usize,
+            hidden_dim: usize,
+            k_top: usize,
+            chunk_off: usize,
+            is_prefill: bool,
+            shared_done: *bool,
+            client_ptr: *afd_mod.Client,
+            st_ptr: *AfdState,
+            i_ptr: [*]const i32,
+            w_ptr: [*]const f32,
+            x_p: [*]const u16,
+            y_p: [*]u16,
+
+            pub fn gpuPrepLane(hk: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                const abs_row = hk.chunk_off + lane.row0;
+                const x_off_b = abs_row * hk.hidden_dim * 2;
+                const x_b = lane.rows * hk.hidden_dim * 2;
+                const ids_off_b = abs_row * hk.k_top * 4;
+                const ids_b = lane.rows * hk.k_top * 4;
+                try hk.fwd.d.check(hk.fwd.d.api.cuMemcpyDtoHAsync_v2(hk.st_ptr.hx.bytes.ptr + x_off_b, hk.fwd.b.x + x_off_b, x_b, hk.fwd.stream.handle), "mm3 afd D2H x");
+                try hk.fwd.d.check(hk.fwd.d.api.cuMemcpyDtoHAsync_v2(hk.st_ptr.hids.bytes.ptr + ids_off_b, hk.fwd.b.pick + ids_off_b, ids_b, hk.fwd.stream.handle), "mm3 afd D2H pick");
+                try hk.fwd.d.check(hk.fwd.d.api.cuMemcpyDtoHAsync_v2(hk.st_ptr.hwts.bytes.ptr + ids_off_b, hk.fwd.b.wts + ids_off_b, ids_b, hk.fwd.stream.handle), "mm3 afd D2H wts");
+                try hk.fwd.stream.synchronize();
             }
-            const m0 = try client.recvMoe(p0, y_ptr + off * h);
-            const m1 = try client.recvMoe(p1, y_ptr + (off + half) * h);
-            const pp_wall_us = (afd_mod.nowNs() - t_pp0) / 1000;
-            const serial_est_us: u64 = @as(u64, m0.mac_wall_us) + @as(u64, m1.mac_wall_us) + 480;
-            if (serial_est_us > pp_wall_us) {
-                _ = afd_mod.global_stats.total_overlap_saved_us.fetchAdd(serial_est_us - pp_wall_us, .monotonic);
+
+            pub fn sendMoe(hk: *@This(), lid: usize, lane: afd_pipe.LaneRange) !afd_mod.PendingRpc {
+                const abs_row = hk.chunk_off + lane.row0;
+                return hk.client_ptr.sendMoe(
+                    lane.lane,
+                    @intCast(lid),
+                    @intCast(lane.rows),
+                    hk.i_ptr + abs_row * hk.k_top,
+                    hk.w_ptr + abs_row * hk.k_top,
+                    hk.x_p + abs_row * hk.hidden_dim,
+                    hk.is_prefill,
+                );
             }
-            _ = afd_mod.global_stats.pingpong_calls.fetchAdd(1, .monotonic);
-        } else {
-            const p0 = try client.sendMoe(0, @intCast(layer_id), @intCast(chunk), ids_ptr + off * topk, wts_ptr + off * topk, x_ptr + off * h, is_pf);
-            if (!shared_launched and client.overlap_shared) {
-                try f.mlp(m.shared, f.w.share.shared.len(), R, b.sy, .f32);
-                shared_launched = true;
+
+            pub fn gpuShared(hk: *@This(), _: usize, _: afd_pipe.LaneRange) !void {
+                if (!hk.shared_done.* and hk.client_ptr.overlap_shared) {
+                    try hk.fwd.mlp(hk.moe.shared, hk.fwd.w.share.shared.len(), hk.total_rows, hk.fwd.b.sy, .f32);
+                    hk.shared_done.* = true;
+                }
             }
-            _ = try client.recvMoe(p0, y_ptr + off * h);
-        }
+
+            pub fn recvMoe(hk: *@This(), _: usize, lane: afd_pipe.LaneRange, tok: afd_mod.PendingRpc) !void {
+                const abs_row = hk.chunk_off + lane.row0;
+                _ = try hk.client_ptr.recvMoe(tok, hk.y_p + abs_row * hk.hidden_dim);
+            }
+
+            pub fn gpuFinishLane(hk: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                const abs_row = hk.chunk_off + lane.row0;
+                const y_off_b = abs_row * hk.hidden_dim * 2;
+                const y_b = lane.rows * hk.hidden_dim * 2;
+                try hk.fwd.d.check(hk.fwd.d.api.cuMemcpyHtoDAsync_v2(hk.fwd.b.ey + y_off_b, hk.st_ptr.hy.bytes.ptr + y_off_b, y_b, hk.fwd.stream.handle), "mm3 afd H2D y");
+            }
+        };
+
+        var hooks: Hooks = .{
+            .fwd = f,
+            .moe = m,
+            .total_rows = R,
+            .hidden_dim = h,
+            .k_top = topk,
+            .chunk_off = off,
+            .is_prefill = is_pf,
+            .shared_done = &shared_launched,
+            .client_ptr = client,
+            .st_ptr = st,
+            .i_ptr = ids_ptr,
+            .w_ptr = wts_ptr,
+            .x_p = x_ptr,
+            .y_p = y_ptr,
+        };
+        _ = try pipe.stepLayerTwoLane(layer_id, ranges, &hooks, &afd_mod.global_stats);
         off += chunk;
     }
     if (!shared_launched) {
         try f.mlp(m.shared, f.w.share.shared.len(), R, b.sy, .f32);
     }
-    try f.d.check(f.d.api.cuMemcpyHtoDAsync_v2(b.ey, st.hy.bytes.ptr, x_bytes, f.stream.handle), "mm3 afd H2D y");
     try packPartial(f.m.afd_pack_partial, f.stream, b.ey, b.sy, out_slot, R, h);
 }

@@ -505,6 +505,12 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
             const k = &g.attention.?;
+            if (comptime @hasDecl(@TypeOf(state.*), "isPaged")) {
+                if (state.isPaged()) {
+                    try g.indexedPaged(scratch, w, state, layer, x, y);
+                    return;
+                }
+            }
             const l = state.layout.layers[layer];
             const kv_key = stateView(Attention.View, try state.kv(l.key));
             const kv_val = stateView(Attention.View, try state.kv(l.value));
@@ -889,6 +895,178 @@ pub fn Gpu(comptime M: type) type {
                 try g.pointwise.?.encode(e_og, pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, sub_x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, sub_y) });
                 e_og.barrier();
                 g.prof.addLaunch(1);
+                r += n;
+            }
+        }
+        /// Shared-growing-paged-KV QSA path (D26): uses the single startup-allocated KV backing
+        /// pool + per-slot page-table row (`tf_page_offset`) with zero mid-pass allocations.
+        fn indexedPaged(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
+            const k = &g.attention.?;
+            const m = if (g.moe) |*mv| mv else return error.Qwen4PagedMetalKernelsUnavailable;
+            const geom = k.geometry;
+            const lo = state.kvLayerOffsets(layer);
+            const backing = state.kvBacking();
+            const pt_buf = state.kvTableBuffer();
+            const pt_off = state.kvTableByteOffset();
+            const page_bytes = state.kvPageBytes();
+            const parts = @import("metal_attention_source.zig").parts;
+            var r: usize = 0;
+            while (r < x.rows) {
+                const n = @min(@as(usize, 128), x.rows - r);
+                const sub_x = if (x.rows <= 128) x else try x.subRows(r, n);
+                const sub_y = if (x.rows <= 128) y else try y.subRows(r, n);
+                const p: @import("cuda_attention.zig").Call = .{ .rows = n, .start = state.base_pos + r, .capacity = state.layout.capacity, .eps = g.c.eps };
+                const z = try @import("metal_attention.zig").sizes(geom, p);
+                const plan = try @import("attention_plan.zig").Plan.init(geom, p);
+                var v: [18]Attention.View = undefined;
+                v[0] = try view(Attention.View, sub_x);
+                v[1] = raw(Attention.View, w.qn.buffer);
+                v[2] = raw(Attention.View, w.kn.buffer);
+                v[3] = raw(Attention.View, w.iqn.buffer);
+                v[4] = raw(Attention.View, w.ikn.buffer);
+                v[5] = raw(Attention.View, g.rope.?);
+                const mark = scratch.used;
+                defer scratch.rewind(mark) catch unreachable;
+                for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| {
+                    const buffer = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
+                    v[i] = try view(Attention.View, buffer);
+                }
+                const e = try g.encoder();
+                // 1. qwen4_attn_prep (Q, K, IQ + RoPE)
+                e.setPipeline(k.pipes[0]);
+                e.setBuffer(v[0].buffer, v[0].offset, 0);
+                e.setBytes(std.mem.sliceAsBytes(plan.positions[0..p.rows]), 1);
+                e.setBuffer(v[1].buffer, v[1].offset, 2);
+                e.setBuffer(v[2].buffer, v[2].offset, 3);
+                e.setBuffer(v[3].buffer, v[3].offset, 4);
+                e.setBytes(std.mem.asBytes(&p.eps), 5);
+                e.setBuffer(v[5].buffer, v[5].offset, 6);
+                e.setBuffer(v[6].buffer, v[6].offset, 7);
+                e.setBuffer(v[7].buffer, v[7].offset, 8);
+                e.setBuffer(v[10].buffer, v[10].offset, 9);
+                e.dispatchGroups(M.Size.of(1, geom.heads + geom.kv + geom.index_heads, p.rows), M.Size.of(256, 1, 1));
+                e.barrier();
+                // 2. Paged KV + raw index-K scatter into shared pool
+                m.qsaStoreKvPaged(
+                    e,
+                    v[0].buffer,
+                    v[0].offset,
+                    v[7].buffer,
+                    v[7].offset,
+                    backing,
+                    lo.key_off,
+                    lo.value_off,
+                    lo.index_off,
+                    pt_buf,
+                    pt_off,
+                    page_bytes,
+                    p.rows,
+                    p.start,
+                    geom.projectionWidth(),
+                    geom.heads,
+                    geom.kv,
+                    geom.index_heads,
+                    geom.index_dim,
+                );
+                // 3. Optional paged index key pooling (ratio raw index rows -> 1 pooled key)
+                if (plan.pool_count > 0) {
+                    m.qsaIdxPoolPaged(
+                        e,
+                        backing,
+                        lo.index_off,
+                        lo.pooled_off,
+                        w.ikn.buffer,
+                        g.rope.?,
+                        pt_buf,
+                        pt_off,
+                        page_bytes,
+                        plan.first_pool,
+                        plan.pool_count,
+                        geom.index_dim,
+                        geom.ratio,
+                        geom.rotary,
+                        p.eps,
+                    );
+                }
+                // 4 & 5. Indexer scores + top-k selection (bit-exact skip when all rows are dense)
+                var any_sparse = false;
+                for (0..p.rows) |sr| {
+                    if (plan.sparse[sr] != 0) any_sparse = true;
+                }
+                if (any_sparse or g.trace != null) {
+                    const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
+                    m.qsaIdxScoresPaged(
+                        e,
+                        v[10].buffer,
+                        v[10].offset,
+                        backing,
+                        lo.pooled_off,
+                        plan.complete[0..p.rows],
+                        v[13].buffer,
+                        v[13].offset,
+                        pt_buf,
+                        pt_off,
+                        page_bytes,
+                        p.rows,
+                        z.score_stride,
+                        geom.index_heads,
+                        geom.ratio,
+                        geom.top,
+                    );
+                    e.setPipeline(k.pipes[3]);
+                    e.setBuffer(v[13].buffer, v[13].offset, 0);
+                    e.setBytes(std.mem.sliceAsBytes(&shape), 1);
+                    e.setBytes(std.mem.sliceAsBytes(plan.complete[0..p.rows]), 2);
+                    e.setBytes(std.mem.sliceAsBytes(plan.ends[0..p.rows]), 3);
+                    e.setBuffer(v[14].buffer, v[14].offset, 4);
+                    e.dispatchGroups(M.Size.of(p.rows, 1, 1), M.Size.of(1024, 1, 1));
+                    e.barrier();
+                }
+                const idx_launches: u64 = if (any_sparse or g.trace != null) 2 else 0;
+                // 6. Paged QSA attention split-parts + merge
+                m.qsaAttnPartsPaged(
+                    e,
+                    v[6].buffer,
+                    v[6].offset,
+                    backing,
+                    lo.key_off,
+                    lo.value_off,
+                    v[14].buffer,
+                    v[14].offset,
+                    plan.keys[0..p.rows],
+                    plan.sparse[0..p.rows],
+                    v[15].buffer,
+                    v[15].offset,
+                    v[16].buffer,
+                    v[16].offset,
+                    pt_buf,
+                    pt_off,
+                    page_bytes,
+                    p.rows,
+                    geom.heads,
+                    geom.kv,
+                    try geom.ids(),
+                    parts,
+                    0.0625,
+                );
+                e.setPipeline(k.pipes[5]);
+                e.setBuffer(v[15].buffer, v[15].offset, 0);
+                e.setBuffer(v[16].buffer, v[16].offset, 1);
+                e.setBuffer(v[0].buffer, v[0].offset, 2);
+                e.setBuffer(v[17].buffer, v[17].offset, 3);
+                e.dispatchGroups(M.Size.of(1, geom.heads, p.rows), M.Size.of(256, 1, 1));
+                e.barrier();
+                g.prof.addLaunch(4 + idx_launches + @as(u64, @intFromBool(plan.pool_count > 0)));
+                // 7. Output gate
+                if (g.in_prefill or n > 128) {
+                    m.outputGatePf(e, v[17].buffer, v[17].offset, sub_x, sub_y, g.rounding == .hf, 256);
+                    g.prof.addLaunch(1);
+                } else {
+                    const pt: core.hc_pointwise.Params = .{ .rows = @intCast(n), .hidden = @intCast(sub_y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(sub_x.width), .gate_dim = 256 };
+                    try g.pointwise.?.encode(e, pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, sub_x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, sub_y) });
+                    e.barrier();
+                    g.prof.addLaunch(1);
+                }
                 r += n;
             }
         }

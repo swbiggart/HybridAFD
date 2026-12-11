@@ -11,7 +11,9 @@ const std = @import("std");
 const cfg = @import("config.zig");
 const Reader = @import("reader.zig").Reader;
 const afd = @import("cuda_afd.zig");
+const afd_pipe = afd.pipeline;
 const prof = @import("cuda_prof.zig");
+const seg_graph = @import("afd_common").cuda_segment_graph;
 
 pub fn localExpertBytesPerLayer(c: *const cfg.Config) u64 {
     if (!c.is_moe) return 0;
@@ -659,6 +661,248 @@ pub fn Moe(comptime C: type) type {
             const y_shared = try scratch.take(rows, H, .bf16);
             const sh_gate = try scratch.take(rows, 1, .bf16);
             const sh_inter: usize = @intCast(moe_w.shared_gate_proj.params.n);
+            const remote_can_pp = (local_ll == null and self.client != null and
+                self.client.?.pipelineConfig().canInterleave(rows, gpu.in_prefill, false));
+            const use_hybrid_seg_graph = (local_ll == null and !gpu.in_prefill and rows <= 16 and
+                !remote_can_pp and rows <= self.max_remote_rows and !gpu.prof.active and
+                (@hasDecl(@TypeOf(gpu.*), "canCaptureHybridSegmentGraphs") and gpu.canCaptureHybridSegmentGraphs(self.c)));
+
+            if (use_hybrid_seg_graph) {
+                // H4 Inter-RPC CUDA Segment Graphs for hybrid AFD decode (allMoeLocal() == false):
+                // Captures & replays 3 fixed-pointer segments around the Mac MoE RPC:
+                //   1) router_pack   : router GEMV + top-K route + pack_remote + async D2H
+                //   2) shared_expert : shared_gate + gate_proj + up_proj + swiglu + down_proj (overlapped with Mac RPC)
+                //   3) combine_post  : async H2D y_routed + add_shared_fn
+                const client = self.client orelse return error.AfdWorkerRequired;
+                const ids_t = try scratch.take(rows, K, .f32);
+                const wts_t = try scratch.take(rows, K, .f32);
+                const sg = try scratch.take(rows, sh_inter, .bf16);
+                const su = try scratch.take(rows, sh_inter, .bf16);
+                const sa = try scratch.take(rows, sh_inter, .bf16);
+                const y_out = try scratch.take(rows, H, .bf16);
+
+                const ids_bytes = pairs * 4;
+                const wts_bytes = pairs * 4;
+                const x_bytes = rows * H * 2;
+                const total_pack = ids_bytes + wts_bytes + x_bytes;
+                if (total_pack > self.host_pack_bytes.len or rows * H > self.host_y.len) return error.Qwen4MoeRemoteRowOverflow;
+
+                const ids_h: []u32 = @as([*]u32, @ptrCast(@alignCast(self.host_pack_bytes.ptr)))[0..pairs];
+                const wts_h: []f32 = @as([*]f32, @ptrCast(@alignCast(self.host_pack_bytes.ptr + ids_bytes)))[0..pairs];
+                const x_h: []u16 = @as([*]u16, @ptrCast(@alignCast(self.host_pack_bytes.ptr + ids_bytes + wts_bytes)))[0 .. rows * H];
+                const y_h = self.host_y[0 .. rows * H];
+
+                var sb = gpu.segGraphBackend();
+                const bucket = seg_graph.batchBucket(rows);
+
+                // Segment 1: Router + Route + Pack + D2H
+                {
+                    const RouterPackBody = struct {
+                        moe_self: *Self,
+                        g: @TypeOf(gpu),
+                        mw: @TypeOf(moe_w),
+                        x_t: Tensor,
+                        logits_t: Tensor,
+                        ids_dev: Tensor,
+                        wts_dev: Tensor,
+                        ids_host: []u32,
+                        wts_host: []f32,
+                        x_host: []u16,
+                        n_rows: usize,
+                        n_pairs: usize,
+                        n_h: usize,
+                        n_e: usize,
+                        n_k: usize,
+                        pack_bytes: usize,
+                        ids_b: usize,
+                        wts_b: usize,
+                        x_b: usize,
+                        pub fn run(b: @This()) !void {
+                            try b.g.project(b.mw.gate, b.x_t, b.logits_t);
+                            {
+                                var ra: C.Args = .{};
+                                ra.add(b.logits_t.buffer.ptr + b.logits_t.offset);
+                                ra.add(b.ids_dev.buffer.ptr + b.ids_dev.offset);
+                                ra.add(b.wts_dev.buffer.ptr + b.wts_dev.offset);
+                                ra.add(@as(c_int, @intCast(b.n_rows)));
+                                ra.add(@as(c_int, @intCast(b.n_e)));
+                                ra.add(@as(c_int, @intCast(b.n_k)));
+                                try C.launch.launch(b.moe_self.route_fn, .{ .grid = .{ .x = @intCast(b.n_rows) }, .block = .{ .x = 256 } }, b.moe_self.backend.stream, &ra);
+                            }
+                            if (b.moe_self.pack_remote_fn != null and b.moe_self.dev_pack != null) {
+                                const dp = b.moe_self.dev_pack.?;
+                                var pa: C.Args = .{};
+                                pa.add(b.ids_dev.buffer.ptr + b.ids_dev.offset);
+                                pa.add(b.wts_dev.buffer.ptr + b.wts_dev.offset);
+                                pa.add(b.x_t.buffer.ptr + b.x_t.offset);
+                                pa.add(dp.ptr);
+                                pa.add(@as(c_int, @intCast(b.n_pairs)));
+                                pa.add(@as(c_int, @intCast(b.n_rows * b.n_h)));
+                                const tot_u32 = (b.pack_bytes + 3) / 4;
+                                try C.launch.launch(b.moe_self.pack_remote_fn.?, .{ .grid = .{ .x = @intCast((tot_u32 + 255) / 256) }, .block = .{ .x = 256 } }, b.moe_self.backend.stream, &pa);
+                                try b.moe_self.backend.driver.check(
+                                    b.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(b.moe_self.host_pack_bytes.ptr, dp.ptr, b.pack_bytes, b.moe_self.backend.stream.handle),
+                                    "qwen4_moe seg pack d2h",
+                                );
+                            } else {
+                                try b.moe_self.backend.driver.check(
+                                    b.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(b.ids_host).ptr, b.ids_dev.buffer.ptr + b.ids_dev.offset, b.ids_b, b.moe_self.backend.stream.handle),
+                                    "qwen4_moe seg ids d2h",
+                                );
+                                try b.moe_self.backend.driver.check(
+                                    b.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(b.wts_host).ptr, b.wts_dev.buffer.ptr + b.wts_dev.offset, b.wts_b, b.moe_self.backend.stream.handle),
+                                    "qwen4_moe seg wts d2h",
+                                );
+                                try b.moe_self.backend.driver.check(
+                                    b.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(b.x_host).ptr, b.x_t.buffer.ptr + b.x_t.offset, b.x_b, b.moe_self.backend.stream.handle),
+                                    "qwen4_moe seg x d2h",
+                                );
+                            }
+                        }
+                    };
+                    const key1: seg_graph.SegmentKey = .{
+                        .layer_id = @intCast(layer),
+                        .seg_kind = .router_pack,
+                        .batch_bucket = bucket,
+                        .lane_id = 0,
+                    };
+                    const sig1 = seg_graph.PointerSignature.fromPtrs(
+                        x.buffer.ptr + x.offset,
+                        logits.buffer.ptr + logits.offset,
+                        ids_t.buffer.ptr + ids_t.offset,
+                        wts_t.buffer.ptr + wts_t.offset,
+                        if (self.dev_pack) |dp| dp.ptr else @intFromPtr(self.host_pack_bytes.ptr),
+                    );
+                    _ = try gpu.seg_graphs.runOrCapture(key1, sig1, 0, &sb, RouterPackBody{
+                        .moe_self = self,
+                        .g = gpu,
+                        .mw = moe_w,
+                        .x_t = x,
+                        .logits_t = logits,
+                        .ids_dev = ids_t,
+                        .wts_dev = wts_t,
+                        .ids_host = ids_h,
+                        .wts_host = wts_h,
+                        .x_host = x_h,
+                        .n_rows = rows,
+                        .n_pairs = pairs,
+                        .n_h = H,
+                        .n_e = E,
+                        .n_k = K,
+                        .pack_bytes = total_pack,
+                        .ids_b = ids_bytes,
+                        .wts_b = wts_bytes,
+                        .x_b = x_bytes,
+                    });
+                }
+                try self.backend.stream.synchronize();
+
+                // Fire non-blocking Mac MoE RPC (drain response on mid-step GPU error so socket stays synced)
+                try client.sendMoe(layer, 0, rows, false, ids_h, wts_h, x_h);
+                var lane0_pending = true;
+                errdefer if (lane0_pending) {
+                    client.recvMoe(0, rows, y_h) catch {};
+                };
+
+                // Segment 2: Overlapped GPU Shared Expert while Mac executes routed MoE
+                {
+                    const SharedBody = struct {
+                        g: @TypeOf(gpu),
+                        mw: @TypeOf(moe_w),
+                        x_t: Tensor,
+                        y_sh: Tensor,
+                        sh_g: Tensor,
+                        sg_t: Tensor,
+                        su_t: Tensor,
+                        sa_t: Tensor,
+                        pub fn run(b: @This()) !void {
+                            try runSharedExpertPrealloc(b.g, b.mw, b.x_t, b.y_sh, b.sh_g, b.sg_t, b.su_t, b.sa_t);
+                        }
+                    };
+                    const key2: seg_graph.SegmentKey = .{
+                        .layer_id = @intCast(layer),
+                        .seg_kind = .shared_expert,
+                        .batch_bucket = bucket,
+                        .lane_id = 0,
+                    };
+                    const sig2 = seg_graph.PointerSignature.fromPtrs(
+                        x.buffer.ptr + x.offset,
+                        y_shared.buffer.ptr + y_shared.offset,
+                        sh_gate.buffer.ptr + sh_gate.offset,
+                        sg.buffer.ptr + sg.offset,
+                        moe_w.shared_gate.weight.ptr,
+                    );
+                    _ = try gpu.seg_graphs.runOrCapture(key2, sig2, 0, &sb, SharedBody{
+                        .g = gpu,
+                        .mw = moe_w,
+                        .x_t = x,
+                        .y_sh = y_shared,
+                        .sh_g = sh_gate,
+                        .sg_t = sg,
+                        .su_t = su,
+                        .sa_t = sa,
+                    });
+                }
+
+                // Receive BF16 routed output from Mac
+                lane0_pending = false;
+                try client.recvMoe(0, rows, y_h);
+
+                // Segment 3: H2D routed output + fused sigmoid-gated shared add
+                {
+                    const CombineBody = struct {
+                        moe_self: *Self,
+                        y_rt: Tensor,
+                        y_sh: Tensor,
+                        sh_g: Tensor,
+                        y_o: Tensor,
+                        y_host: []u16,
+                        x_b: usize,
+                        n_rows: usize,
+                        n_h: usize,
+                        pub fn run(b: @This()) !void {
+                            try b.moe_self.backend.driver.check(
+                                b.moe_self.backend.driver.api.cuMemcpyHtoDAsync_v2(b.y_rt.buffer.ptr + b.y_rt.offset, std.mem.sliceAsBytes(b.y_host).ptr, b.x_b, b.moe_self.backend.stream.handle),
+                                "qwen4_moe seg y h2d",
+                            );
+                            var ca: C.Args = .{};
+                            ca.add(b.y_rt.buffer.ptr + b.y_rt.offset);
+                            ca.add(b.y_sh.buffer.ptr + b.y_sh.offset);
+                            ca.add(b.sh_g.buffer.ptr + b.sh_g.offset);
+                            ca.add(b.y_o.buffer.ptr + b.y_o.offset);
+                            ca.add(@as(c_int, @intCast(b.n_rows)));
+                            ca.add(@as(c_int, @intCast(b.n_h)));
+                            try C.launch.launch(b.moe_self.add_shared_fn, .{ .grid = .{ .x = @intCast((b.n_h + 255) / 256), .y = @intCast(b.n_rows) }, .block = .{ .x = 256 } }, b.moe_self.backend.stream, &ca);
+                        }
+                    };
+                    const key3: seg_graph.SegmentKey = .{
+                        .layer_id = @intCast(layer),
+                        .seg_kind = .combine_post,
+                        .batch_bucket = bucket,
+                        .lane_id = 0,
+                    };
+                    const sig3 = seg_graph.PointerSignature.fromPtrs(
+                        y_routed.buffer.ptr + y_routed.offset,
+                        y_shared.buffer.ptr + y_shared.offset,
+                        sh_gate.buffer.ptr + sh_gate.offset,
+                        y_out.buffer.ptr + y_out.offset,
+                        @intFromPtr(y_h.ptr),
+                    );
+                    _ = try gpu.seg_graphs.runOrCapture(key3, sig3, 0, &sb, CombineBody{
+                        .moe_self = self,
+                        .y_rt = y_routed,
+                        .y_sh = y_shared,
+                        .sh_g = sh_gate,
+                        .y_o = y_out,
+                        .y_host = y_h,
+                        .x_b = x_bytes,
+                        .n_rows = rows,
+                        .n_h = H,
+                    });
+                }
+                _ = mark;
+                return y_out;
+            }
             const dec_r_idx: usize = if (rows == 1) 0 else if (rows == 2) 1 else if (rows <= 4) 2 else if (rows <= 8) 3 else 4;
             const fused_router_sh = (local_ll != null and !gpu.in_prefill and rows <= 16 and (H & 7) == 0 and
                 self.router_sh_dec_r[dec_r_idx] != null and
@@ -968,10 +1212,12 @@ pub fn Moe(comptime C: type) type {
                     try C.launch.launch(self.combine_fn, .{ .grid = .{ .x = @intCast((H + 255) / 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, self.backend.stream, &a);
                 }
             } else {
-                // REMOTE Mac Metal 4 path with pinned D2H + GPU shared_expert overlap + direct pinned H2D!
+                // REMOTE Mac Metal 4 path using shared H5 two-lane pipeline (`afd_pipeline.zig`)
+                // with per-lane pinned D2H/H2D overlap and GPU shared_expert overlap!
                 // Sub-chunks automatically if `rows > max_remote_rows` so large prefill passes work at any K < 40.
                 const client = self.client orelse return error.AfdWorkerRequired;
                 if (self.max_remote_rows == 0) return error.Qwen4MoeRemoteRowOverflow;
+                const pipe_cfg = client.pipelineConfig();
                 var shared_done = false;
                 var r0: usize = 0;
                 while (r0 < rows) {
@@ -983,67 +1229,189 @@ pub fn Moe(comptime C: type) type {
                     const total_pack = ids_bytes + wts_bytes + x_bytes;
                     if (total_pack > self.host_pack_bytes.len or chunk_rows * H > self.host_y.len) return error.Qwen4MoeRemoteRowOverflow;
 
-                    const ids_h: []u32 = @as([*]u32, @ptrCast(@alignCast(self.host_pack_bytes.ptr)))[0..chunk_pairs];
-                    const wts_h: []f32 = @as([*]f32, @ptrCast(@alignCast(self.host_pack_bytes.ptr + ids_bytes)))[0..chunk_pairs];
-                    const x_h: []u16 = @as([*]u16, @ptrCast(@alignCast(self.host_pack_bytes.ptr + ids_bytes + wts_bytes)))[0 .. chunk_rows * H];
-                    const y_h = self.host_y[0 .. chunk_rows * H];
+                    const ids_all: []u32 = @as([*]u32, @ptrCast(@alignCast(self.host_pack_bytes.ptr)))[0..chunk_pairs];
+                    const wts_all: []f32 = @as([*]f32, @ptrCast(@alignCast(self.host_pack_bytes.ptr + ids_bytes)))[0..chunk_pairs];
+                    const x_all: []u16 = @as([*]u16, @ptrCast(@alignCast(self.host_pack_bytes.ptr + ids_bytes + wts_bytes)))[0 .. chunk_rows * H];
+                    const y_all = self.host_y[0 .. chunk_rows * H];
 
-                    const ids_dev_off = ids_t.offset + r0 * K * 4;
-                    const wts_dev_off = wts_t.offset + r0 * K * 4;
-                    const x_dev_off = x.offset + r0 * H * 2;
-                    const y_dev_off = y_routed.offset + r0 * H * 2;
+                    const can_pp = pipe_cfg.canInterleave(chunk_rows, gpu.in_prefill, false);
+                    const ranges = afd_pipe.splitRows(chunk_rows, pipe_cfg.min_rows, can_pp);
+                    var pipe = afd_pipe.TwoLanePipeline(usize).init(can_pp);
 
-                    const t_d2h0 = if (gpu.prof.active) prof.nowNs() else 0;
-                    if (self.pack_remote_fn != null and self.dev_pack != null) {
-                        const dp = self.dev_pack.?;
-                        var a: C.Args = .{};
-                        a.add(ids_t.buffer.ptr + ids_dev_off);
-                        a.add(wts_t.buffer.ptr + wts_dev_off);
-                        a.add(x.buffer.ptr + x_dev_off);
-                        a.add(dp.ptr);
-                        a.add(@as(c_int, @intCast(chunk_pairs)));
-                        a.add(@as(c_int, @intCast(chunk_rows * H)));
-                        const tot_u32 = (total_pack + 3) / 4;
-                        try C.launch.launch(self.pack_remote_fn.?, .{ .grid = .{ .x = @intCast((tot_u32 + 255) / 256) }, .block = .{ .x = 256 } }, self.backend.stream, &a);
-                        try self.backend.driver.check(
-                            self.backend.driver.api.cuMemcpyDtoHAsync_v2(self.host_pack_bytes.ptr, dp.ptr, total_pack, self.backend.stream.handle),
-                            "qwen4_moe pack d2h",
-                        );
-                    } else {
-                        try self.backend.driver.check(
-                            self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(ids_h).ptr, ids_t.buffer.ptr + ids_dev_off, ids_bytes, self.backend.stream.handle),
-                            "qwen4_moe ids d2h",
-                        );
-                        try self.backend.driver.check(
-                            self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(wts_h).ptr, wts_t.buffer.ptr + wts_dev_off, wts_bytes, self.backend.stream.handle),
-                            "qwen4_moe wts d2h",
-                        );
-                        try self.backend.driver.check(
-                            self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(x_h).ptr, x.buffer.ptr + x_dev_off, x_bytes, self.backend.stream.handle),
-                            "qwen4_moe x d2h",
-                        );
-                    }
-                    try self.backend.stream.synchronize();
-                    if (gpu.prof.active) gpu.prof.addHostOnly(.moe_remote_d2h, (prof.nowNs() -| t_d2h0) / 1000);
+                    const Hooks = struct {
+                        moe_self: *Self,
+                        g: @TypeOf(gpu),
+                        sc: *Scratch,
+                        mw: @TypeOf(moe_w),
+                        x_t: Tensor,
+                        ids_dev: Tensor,
+                        wts_dev: Tensor,
+                        y_rt: Tensor,
+                        y_sh: Tensor,
+                        sh_g: Tensor,
+                        ids_h: []u32,
+                        wts_h: []f32,
+                        x_h: []u16,
+                        y_h: []u16,
+                        client_ptr: *afd.Client,
+                        shared_flag: *bool,
+                        chunk_r0: usize,
+                        n_h: usize,
+                        n_k: usize,
+                        use_single_pack: bool,
 
-                    // 1. Fire non-blocking TCP request to Apple Silicon Metal 4 worker (phase-keyed AFD_FLAG_PREFILL)
-                    const t_net0 = if (gpu.prof.active) prof.nowNs() else 0;
-                    try client.sendMoe(layer, 0, chunk_rows, gpu.in_prefill, ids_h, wts_h, x_h);
-                    // 2. Overlap GPU shared_expert compute on first chunk while Mac computes 256-expert routed MoE!
-                    if (!shared_done) {
-                        try runSharedExpert(gpu, scratch, moe_w, x, y_shared, sh_gate);
-                        shared_done = true;
-                    }
-                    // 3. Receive BF16 routed output from Mac into pinned host memory and async H2D directly to GPU
-                    try client.recvMoe(0, chunk_rows, y_h);
-                    if (gpu.prof.active) gpu.prof.addHostOnly(.moe_remote_net_sh, (prof.nowNs() -| t_net0) / 1000);
+                        pub fn gpuPrepLane(hk: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                            const t_d2h0 = if (hk.g.prof.active) prof.nowNs() else 0;
+                            const abs_r0 = hk.chunk_r0 + lane.row0;
+                            const l_pairs = lane.rows * hk.n_k;
+                            const l_ids_b = l_pairs * 4;
+                            const l_wts_b = l_pairs * 4;
+                            const l_x_b = lane.rows * hk.n_h * 2;
+                            const l_ids_dev_off = hk.ids_dev.offset + abs_r0 * hk.n_k * 4;
+                            const l_wts_dev_off = hk.wts_dev.offset + abs_r0 * hk.n_k * 4;
+                            const l_x_dev_off = hk.x_t.offset + abs_r0 * hk.n_h * 2;
 
-                    const t_h2d0 = if (gpu.prof.active) prof.nowNs() else 0;
-                    try self.backend.driver.check(
-                        self.backend.driver.api.cuMemcpyHtoDAsync_v2(y_routed.buffer.ptr + y_dev_off, std.mem.sliceAsBytes(y_h).ptr, x_bytes, self.backend.stream.handle),
-                        "qwen4_moe y h2d",
-                    );
-                    if (gpu.prof.active) gpu.prof.addHostOnly(.moe_remote_h2d, (prof.nowNs() -| t_h2d0) / 1000);
+                            if (hk.use_single_pack and hk.moe_self.pack_remote_fn != null and hk.moe_self.dev_pack != null) {
+                                const dp = hk.moe_self.dev_pack.?;
+                                const l_total = l_ids_b + l_wts_b + l_x_b;
+                                var a: C.Args = .{};
+                                a.add(hk.ids_dev.buffer.ptr + l_ids_dev_off);
+                                a.add(hk.wts_dev.buffer.ptr + l_wts_dev_off);
+                                a.add(hk.x_t.buffer.ptr + l_x_dev_off);
+                                a.add(dp.ptr);
+                                a.add(@as(c_int, @intCast(l_pairs)));
+                                a.add(@as(c_int, @intCast(lane.rows * hk.n_h)));
+                                const tot_u32 = (l_total + 3) / 4;
+                                try C.launch.launch(hk.moe_self.pack_remote_fn.?, .{ .grid = .{ .x = @intCast((tot_u32 + 255) / 256) }, .block = .{ .x = 256 } }, hk.moe_self.backend.stream, &a);
+                                try hk.moe_self.backend.driver.check(
+                                    hk.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(hk.moe_self.host_pack_bytes.ptr, dp.ptr, l_total, hk.moe_self.backend.stream.handle),
+                                    "qwen4_moe pack d2h",
+                                );
+                            } else {
+                                const ids_slice = hk.ids_h[lane.row0 * hk.n_k ..][0..l_pairs];
+                                const wts_slice = hk.wts_h[lane.row0 * hk.n_k ..][0..l_pairs];
+                                const x_slice = hk.x_h[lane.row0 * hk.n_h ..][0 .. lane.rows * hk.n_h];
+                                try hk.moe_self.backend.driver.check(
+                                    hk.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(ids_slice).ptr, hk.ids_dev.buffer.ptr + l_ids_dev_off, l_ids_b, hk.moe_self.backend.stream.handle),
+                                    "qwen4_moe ids d2h",
+                                );
+                                try hk.moe_self.backend.driver.check(
+                                    hk.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(wts_slice).ptr, hk.wts_dev.buffer.ptr + l_wts_dev_off, l_wts_b, hk.moe_self.backend.stream.handle),
+                                    "qwen4_moe wts d2h",
+                                );
+                                try hk.moe_self.backend.driver.check(
+                                    hk.moe_self.backend.driver.api.cuMemcpyDtoHAsync_v2(std.mem.sliceAsBytes(x_slice).ptr, hk.x_t.buffer.ptr + l_x_dev_off, l_x_b, hk.moe_self.backend.stream.handle),
+                                    "qwen4_moe x d2h",
+                                );
+                            }
+                            try hk.moe_self.backend.stream.synchronize();
+                            if (hk.g.prof.active) hk.g.prof.addHostOnly(.moe_remote_d2h, (prof.nowNs() -| t_d2h0) / 1000);
+                        }
+
+                        pub fn sendMoe(hk: *@This(), lid: usize, lane: afd_pipe.LaneRange) !usize {
+                            const l_pairs = lane.rows * hk.n_k;
+                            const ids_slice = hk.ids_h[lane.row0 * hk.n_k ..][0..l_pairs];
+                            const wts_slice = hk.wts_h[lane.row0 * hk.n_k ..][0..l_pairs];
+                            const x_slice = hk.x_h[lane.row0 * hk.n_h ..][0 .. lane.rows * hk.n_h];
+                            try hk.client_ptr.sendMoe(lid, lane.lane, lane.rows, hk.g.in_prefill, ids_slice, wts_slice, x_slice);
+                            return lane.rows;
+                        }
+
+                        pub fn gpuShared(hk: *@This(), lid: usize, _: afd_pipe.LaneRange) !void {
+                            if (hk.shared_flag.*) return;
+                            hk.shared_flag.* = true;
+                            const sh_i: usize = @intCast(hk.mw.shared_gate_proj.params.n);
+                            const sg_t = try hk.sc.take(hk.x_t.rows, sh_i, .bf16);
+                            const su_t = try hk.sc.take(hk.x_t.rows, sh_i, .bf16);
+                            const sa_t = try hk.sc.take(hk.x_t.rows, sh_i, .bf16);
+                            if (!hk.g.in_prefill and hk.x_t.rows <= 16 and !hk.g.prof.active and
+                                (@hasDecl(@TypeOf(hk.g.*), "canCaptureHybridSegmentGraphs") and hk.g.canCaptureHybridSegmentGraphs(hk.moe_self.c)))
+                            {
+                                var sb = hk.g.segGraphBackend();
+                                const ShBody = struct {
+                                    g_ref: @TypeOf(hk.g),
+                                    mw_ref: @TypeOf(hk.mw),
+                                    x_ref: Tensor,
+                                    y_ref: Tensor,
+                                    sg_ref: Tensor,
+                                    g0: Tensor,
+                                    u0: Tensor,
+                                    a0: Tensor,
+                                    pub fn run(b: @This()) !void {
+                                        try runSharedExpertPrealloc(b.g_ref, b.mw_ref, b.x_ref, b.y_ref, b.sg_ref, b.g0, b.u0, b.a0);
+                                    }
+                                };
+                                const skey: seg_graph.SegmentKey = .{
+                                    .layer_id = @intCast(lid),
+                                    .seg_kind = .shared_expert,
+                                    .batch_bucket = seg_graph.batchBucket(hk.x_t.rows),
+                                    .lane_id = 0,
+                                };
+                                const psig = seg_graph.PointerSignature.fromPtrs(
+                                    hk.x_t.buffer.ptr + hk.x_t.offset,
+                                    hk.y_sh.buffer.ptr + hk.y_sh.offset,
+                                    hk.sh_g.buffer.ptr + hk.sh_g.offset,
+                                    sg_t.buffer.ptr + sg_t.offset,
+                                    hk.mw.shared_gate.weight.ptr,
+                                );
+                                _ = try hk.g.seg_graphs.runOrCapture(skey, psig, 0, &sb, ShBody{
+                                    .g_ref = hk.g,
+                                    .mw_ref = hk.mw,
+                                    .x_ref = hk.x_t,
+                                    .y_ref = hk.y_sh,
+                                    .sg_ref = hk.sh_g,
+                                    .g0 = sg_t,
+                                    .u0 = su_t,
+                                    .a0 = sa_t,
+                                });
+                            } else {
+                                try runSharedExpertPrealloc(hk.g, hk.mw, hk.x_t, hk.y_sh, hk.sh_g, sg_t, su_t, sa_t);
+                            }
+                        }
+
+                        pub fn recvMoe(hk: *@This(), _: usize, lane: afd_pipe.LaneRange, n_rows: usize) !void {
+                            const t_net0 = if (hk.g.prof.active) prof.nowNs() else 0;
+                            const y_slice = hk.y_h[lane.row0 * hk.n_h ..][0 .. n_rows * hk.n_h];
+                            try hk.client_ptr.recvMoe(lane.lane, n_rows, y_slice);
+                            if (hk.g.prof.active) hk.g.prof.addHostOnly(.moe_remote_net_sh, (prof.nowNs() -| t_net0) / 1000);
+                        }
+
+                        pub fn gpuFinishLane(hk: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                            const t_h2d0 = if (hk.g.prof.active) prof.nowNs() else 0;
+                            const abs_r0 = hk.chunk_r0 + lane.row0;
+                            const l_y_dev_off = hk.y_rt.offset + abs_r0 * hk.n_h * 2;
+                            const y_slice = hk.y_h[lane.row0 * hk.n_h ..][0 .. lane.rows * hk.n_h];
+                            try hk.moe_self.backend.driver.check(
+                                hk.moe_self.backend.driver.api.cuMemcpyHtoDAsync_v2(hk.y_rt.buffer.ptr + l_y_dev_off, std.mem.sliceAsBytes(y_slice).ptr, lane.rows * hk.n_h * 2, hk.moe_self.backend.stream.handle),
+                                "qwen4_moe y h2d",
+                            );
+                            if (hk.g.prof.active) hk.g.prof.addHostOnly(.moe_remote_h2d, (prof.nowNs() -| t_h2d0) / 1000);
+                        }
+                    };
+
+                    var hooks: Hooks = .{
+                        .moe_self = self,
+                        .g = gpu,
+                        .sc = scratch,
+                        .mw = moe_w,
+                        .x_t = x,
+                        .ids_dev = ids_t,
+                        .wts_dev = wts_t,
+                        .y_rt = y_routed,
+                        .y_sh = y_shared,
+                        .sh_g = sh_gate,
+                        .ids_h = ids_all,
+                        .wts_h = wts_all,
+                        .x_h = x_all,
+                        .y_h = y_all,
+                        .client_ptr = client,
+                        .shared_flag = &shared_done,
+                        .chunk_r0 = r0,
+                        .n_h = H,
+                        .n_k = K,
+                        .use_single_pack = !can_pp,
+                    };
+                    _ = try pipe.stepLayerTwoLane(layer, ranges, &hooks, &afd.global_stats);
                     r0 += chunk_rows;
                 }
             }
@@ -1066,17 +1434,21 @@ pub fn Moe(comptime C: type) type {
             return y_out;
         }
 
+        fn runSharedExpertPrealloc(gpu: anytype, moe_w: anytype, x: Tensor, y_shared: Tensor, sh_gate: Tensor, sg: Tensor, su: Tensor, sa: Tensor) !void {
+            try gpu.project(moe_w.shared_gate, x, sh_gate);
+            try gpu.project(moe_w.shared_gate_proj, x, sg);
+            try gpu.project(moe_w.shared_up_proj, x, su);
+            try gpu.swiglu(sg, su, sa);
+            try gpu.project(moe_w.shared_down_proj, sa, y_shared);
+        }
+
         fn runSharedExpert(gpu: anytype, scratch: *Scratch, moe_w: anytype, x: Tensor, y_shared: Tensor, sh_gate: Tensor) !void {
             const rows = x.rows;
             const sh_inter: usize = @intCast(moe_w.shared_gate_proj.params.n);
             const sg = try scratch.take(rows, sh_inter, .bf16);
             const su = try scratch.take(rows, sh_inter, .bf16);
             const sa = try scratch.take(rows, sh_inter, .bf16);
-            try gpu.project(moe_w.shared_gate, x, sh_gate);
-            try gpu.project(moe_w.shared_gate_proj, x, sg);
-            try gpu.project(moe_w.shared_up_proj, x, su);
-            try gpu.swiglu(sg, su, sa);
-            try gpu.project(moe_w.shared_down_proj, sa, y_shared);
+            try runSharedExpertPrealloc(gpu, moe_w, x, y_shared, sh_gate, sg, su, sa);
         }
     };
 }

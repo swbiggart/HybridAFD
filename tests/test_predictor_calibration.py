@@ -10,6 +10,7 @@ median memory, and pooled 3-tier coverage gate.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -63,10 +64,25 @@ def _resolve_json_path(doc: Any, path: str) -> Any:
     return cur
 
 
+def _hydrate_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """D24: transparently hydrate deduplicated cluster/fabric lookup tables in exported manifests."""
+    clusters_tbl = manifest.get("clusters") or {}
+    fabrics_tbl = manifest.get("fabrics") or {}
+    if clusters_tbl or fabrics_tbl:
+        for entry in manifest.get("entries") or []:
+            for snap in (entry.get("frozen_snapshots") or {}).values():
+                if isinstance(snap, dict):
+                    if "cluster" not in snap and snap.get("cluster_ref") in clusters_tbl:
+                        snap["cluster"] = copy.deepcopy(clusters_tbl[snap["cluster_ref"]])
+                    if "fabric" not in snap and snap.get("fabric_ref") in fabrics_tbl:
+                        snap["fabric"] = copy.deepcopy(fabrics_tbl[snap["fabric_ref"]])
+    return manifest
+
+
 class TestPredictorCalibrationGate(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        cls.manifest = _hydrate_manifest(json.loads(MANIFEST_PATH.read_text(encoding="utf-8")))
         cls.catalog = Catalog.load()
         cls.adapter = AfdTopologyAdapter()
         cls.digests = cls.manifest.get("tuning_digests") or {}
@@ -1061,14 +1077,14 @@ class TestPredictorCalibrationGate(unittest.TestCase):
 
         self.assertEqual(
             checked_presets,
-            12,
-            f"Expected all 12 active receipt-backed presets checked (got {checked_presets})",
+            14,
+            f"Expected all 14 active receipt-backed presets checked (got {checked_presets})",
         )
         self.assertGreater(manifest_presets, 0)
         self.assertEqual(
             mem_total,
-            26,
-            f"Expected 26 memory checks across all 12 active presets (got {mem_total})",
+            30,
+            f"Expected 30 memory checks across all 14 active presets (got {mem_total})",
         )
         self.assertGreater(disp_total, 0)
         self.assertGreaterEqual(
@@ -1093,6 +1109,38 @@ class TestPredictorCalibrationGate(unittest.TestCase):
             88.0,
             f"User-facing preset full displayed-interval coverage (incl. C=2/C=16; pred ± p%) fell below 88%: {all_hits}/{all_total} ({all_cov_pct:.1f}%)",
         )
+
+    def test_d24_dedup_manifest_roundtrip_hydration(self) -> None:
+        """Verify D24 exported cluster/fabric lookup deduplication hydrates losslessly."""
+        deduped = copy.deepcopy(self.manifest)
+        clusters_tbl: dict[str, Any] = {}
+        fabrics_tbl: dict[str, Any] = {}
+        ck_map: dict[str, str] = {}
+        fk_map: dict[str, str] = {}
+        for entry in deduped.get("entries") or []:
+            for snap in (entry.get("frozen_snapshots") or {}).values():
+                if not isinstance(snap, dict):
+                    continue
+                if "cluster" in snap:
+                    ck = json.dumps(snap["cluster"], sort_keys=True, separators=(",", ":"))
+                    cid = ck_map.setdefault(ck, f"c{len(ck_map)}")
+                    clusters_tbl[cid] = snap.pop("cluster")
+                    snap["cluster_ref"] = cid
+                if "fabric" in snap:
+                    fk = json.dumps(snap["fabric"], sort_keys=True, separators=(",", ":"))
+                    fid = fk_map.setdefault(fk, f"f{len(fk_map)}")
+                    fabrics_tbl[fid] = snap.pop("fabric")
+                    snap["fabric_ref"] = fid
+        deduped["clusters"] = clusters_tbl
+        deduped["fabrics"] = fabrics_tbl
+        self.assertGreater(len(clusters_tbl), 0)
+        self.assertGreater(len(fabrics_tbl), 0)
+        hydrated = _hydrate_manifest(deduped)
+        for orig_e, hyd_e in zip(self.manifest["entries"], hydrated["entries"]):
+            for tier_k, orig_s in (orig_e.get("frozen_snapshots") or {}).items():
+                hyd_s = hyd_e["frozen_snapshots"][tier_k]
+                self.assertEqual(hyd_s["cluster"], orig_s["cluster"])
+                self.assertEqual(hyd_s["fabric"], orig_s["fabric"])
 
 
 if __name__ == "__main__":

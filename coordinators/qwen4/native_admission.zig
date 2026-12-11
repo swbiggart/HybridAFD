@@ -84,11 +84,60 @@ pub const Plan = struct {
     rows: usize,
     prefill_rows: usize = 128,
     scratch: usize,
+    /// Per-slot O(1) recurrent/conv/PLE state bytes (or full legacy state bytes when `kv_pool_pages == 0`).
     state: usize,
     last_logits: usize,
     auxiliary: usize,
     weights: u64,
     device: u64,
+    /// D26 startup-allocated shared growing KV page pool parameters (`0` if model has no indexed_attention layers).
+    kv_pool_pages: usize = 0,
+    kv_page_tokens: u32 = 256,
+    kv_page_bytes: usize = 0,
+    kv_pool_bytes: u64 = 0,
+    kv_table_bytes: u64 = 0,
+
+    fn align256(n: usize) !usize {
+        return (try std.math.add(usize, n, 255)) & ~@as(usize, 255);
+    }
+
+    pub fn pagedKvGeometry(c: *const cfg.Config, capacity: usize, streams: usize) !struct {
+        page_tokens: u32,
+        page_bytes: usize,
+        pages_per_window: usize,
+        max_pages_all: usize,
+        table_bytes: u64,
+    } {
+        const pt_usize: usize = if (@as(usize, 256) >= c.index_ratio and @as(usize, 256) % c.index_ratio == 0) 256 else c.index_ratio;
+        const pooled_per_page = pt_usize / c.index_ratio;
+        const key_row_bytes = try std.math.mul(usize, try std.math.mul(usize, c.kv_heads, c.head_dim), 2);
+        const index_row_bytes = try std.math.mul(usize, c.index_dim, 2);
+        var cursor: usize = 0;
+        for (0..c.layers) |i| {
+            if (c.kinds[i] != .indexed_attention) continue;
+            const k_bytes = try std.math.mul(usize, pt_usize, key_row_bytes);
+            const i_bytes = try std.math.mul(usize, pt_usize, index_row_bytes);
+            const p_bytes = try std.math.mul(usize, pooled_per_page, index_row_bytes);
+            cursor = try std.math.add(usize, try align256(cursor), k_bytes);
+            cursor = try std.math.add(usize, try align256(cursor), k_bytes);
+            cursor = try std.math.add(usize, try align256(cursor), i_bytes);
+            cursor = try std.math.add(usize, try align256(cursor), p_bytes);
+        }
+        const page_bytes = if (cursor > 0) try align256(cursor) else 0;
+        const pages_per_window = if (page_bytes > 0) (capacity + pt_usize - 1) / pt_usize else 0;
+        const max_pages_all = try std.math.mul(usize, streams, pages_per_window);
+        const table_bytes: u64 = if (page_bytes > 0)
+            try std.math.mul(u64, max_pages_all, @sizeOf(u32))
+        else
+            0;
+        return .{
+            .page_tokens = @intCast(pt_usize),
+            .page_bytes = page_bytes,
+            .pages_per_window = pages_per_window,
+            .max_pages_all = max_pages_all,
+            .table_bytes = table_bytes,
+        };
+    }
     fn metalScratchBytesFor(c: *const cfg.Config, g: qsa.Geometry, o: Options, rows: usize) !usize {
         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
         // Prefill computes lm_head on the final row only (1 x vocab), while decode/verify stays <= 128 rows.
@@ -137,9 +186,19 @@ pub const Plan = struct {
         if (o.window == 0 or o.window > 16) return p.reject("--window");
         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
         const layout = try @import("state_layout.zig").Layout.of(c, o.capacity);
-        const state = try layout.deviceBytes(o.window);
+        const kv_geom = try pagedKvGeometry(c, o.capacity, o.streams);
+        const use_paged_kv = kv_geom.page_bytes > 0;
+        // D26: Each slot holds ONLY its O(1) recurrent/conv/PLE frames; attention KV is pooled across slots.
+        const state = if (use_paged_kv)
+            @max(@as(usize, 16), try std.math.mul(usize, o.window + 2, layout.state_bytes))
+        else
+            try layout.deviceBytes(o.window);
         const logits = try std.math.mul(usize, c.vocab, 2);
-        const slots = try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits));
+        const slots = try std.math.add(u64, try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits)), kv_geom.table_bytes);
+        const min_kv_pool_bytes: u64 = if (use_paged_kv)
+            try std.math.mul(u64, kv_geom.pages_per_window, kv_geom.page_bytes)
+        else
+            0;
         const indexed = for (c.kinds[0..c.layers]) |kind| {
             if (kind == .indexed_attention) break true;
         } else false;
@@ -151,15 +210,34 @@ pub const Plan = struct {
             var rows: usize = @max(min_prefill_rows, (raw_rows / 64) * 64);
             var auxiliary: usize = try std.math.add(usize, rope_aux, try gdnWyScratchBytesFor(c, backend, o, rows));
             var scratch = try metalScratchBytesFor(c, g, o, rows);
-            var total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
-            while (total > o.budget and rows > min_prefill_rows) {
+            var fixed_total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
+            while (fixed_total +| min_kv_pool_bytes > o.budget and rows > min_prefill_rows) {
                 rows = @max(min_prefill_rows, ((rows / 2) / 64) * 64);
                 auxiliary = try std.math.add(usize, rope_aux, try gdnWyScratchBytesFor(c, backend, o, rows));
                 scratch = try metalScratchBytesFor(c, g, o, rows);
-                total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
+                fixed_total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
             }
-            if (total > o.budget) return error.Qwen4PathDoesNotFit;
-            return .{ .rows = rows, .prefill_rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total };
+            if (fixed_total > o.budget or o.budget - fixed_total < min_kv_pool_bytes) return error.Qwen4PathDoesNotFit;
+            const pool_pages: usize = if (use_paged_kv)
+                @min(kv_geom.max_pages_all, @as(usize, @intCast((o.budget - fixed_total) / kv_geom.page_bytes)))
+            else
+                0;
+            const pool_bytes: u64 = @as(u64, pool_pages) * kv_geom.page_bytes;
+            return .{
+                .rows = rows,
+                .prefill_rows = rows,
+                .scratch = scratch,
+                .state = state,
+                .last_logits = logits,
+                .auxiliary = auxiliary,
+                .weights = weights,
+                .device = fixed_total + pool_bytes,
+                .kv_pool_pages = pool_pages,
+                .kv_page_tokens = kv_geom.page_tokens,
+                .kv_page_bytes = kv_geom.page_bytes,
+                .kv_pool_bytes = pool_bytes,
+                .kv_table_bytes = kv_geom.table_bytes,
+            };
         }
 
         // CUDA: support large prefill passes (default 4096 via AFD_PREFILL_PASS_ROWS) with tight per-layer scratch
@@ -242,9 +320,28 @@ pub const Plan = struct {
             const pf_qsa = @max(qsa_scratch, try std.math.add(usize, qsa_fast_tile_scratch, qsa_all_q_union));
             const pf_scratch = try std.math.add(usize, try std.math.add(usize, @max(pf_layer_bytes, mtp_pf_bytes), vocab_bytes), try std.math.add(usize, ple_tail_bytes, try std.math.add(usize, pf_qsa, 16 * 1024 * 1024)));
             const scratch = @max(base_total_scratch, pf_scratch);
-            const total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
-            if (total <= o.budget) {
-                return .{ .rows = rows, .prefill_rows = pf_rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total };
+            const fixed_total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
+            if (fixed_total <= o.budget and o.budget - fixed_total >= min_kv_pool_bytes) {
+                const pool_pages: usize = if (use_paged_kv)
+                    @min(kv_geom.max_pages_all, @as(usize, @intCast((o.budget - fixed_total) / kv_geom.page_bytes)))
+                else
+                    0;
+                const pool_bytes: u64 = @as(u64, pool_pages) * kv_geom.page_bytes;
+                return .{
+                    .rows = rows,
+                    .prefill_rows = pf_rows,
+                    .scratch = scratch,
+                    .state = state,
+                    .last_logits = logits,
+                    .auxiliary = auxiliary,
+                    .weights = weights,
+                    .device = fixed_total + pool_bytes,
+                    .kv_pool_pages = pool_pages,
+                    .kv_page_tokens = kv_geom.page_tokens,
+                    .kv_page_bytes = kv_geom.page_bytes,
+                    .kv_pool_bytes = pool_bytes,
+                    .kv_table_bytes = kv_geom.table_bytes,
+                };
             }
             if (pf_rows <= min_pf_rows) return error.Qwen4PathDoesNotFit;
             pf_rows = stepDownCudaPrefillPassRows(pf_rows, align_64);

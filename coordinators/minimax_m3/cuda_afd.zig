@@ -3,6 +3,7 @@
 const std = @import("std");
 const common = @import("afd_common");
 const wire = common.afd_client;
+pub const pipeline = common.afd_pipeline;
 const stats_http = common.stats_http;
 
 pub const AFD_WIRE_MAGIC: u32 = wire.AFD3_WIRE_MAGIC;
@@ -114,18 +115,32 @@ pub const Client = struct {
     total_layers: usize,
     pingpong: bool,
     pingpong_min_rows: usize,
+    worker_cap_flags: u32,
     overlap_shared: bool,
     prefill_compress: bool,
     fp8_wire: bool,
     compress_min_rows: usize,
+
+    pub fn pipelineConfig(c: *const Client) pipeline.PipelineConfig {
+        return .{
+            .enabled = c.pingpong,
+            .min_rows = c.pingpong_min_rows,
+            .worker_cap_flags = c.worker_cap_flags,
+        };
+    }
 
     pub fn initFromEnv(a: std.mem.Allocator, total_layers: usize, hidden: usize, topk: usize) !?*Client {
         const remote_c = std.c.getenv("TF_AFD_REMOTE") orelse return null;
         const hp = try wire.parseHostPort(std.mem.span(remote_c), 29951);
         const local_mask = configuredLocalMask() orelse return null;
 
-        const pingpong = envBool("TF_AFD_PINGPONG", true);
-        const pingpong_min_rows: usize = envU32("TF_AFD_PINGPONG_MIN_ROWS", 2);
+        const pingpong = pipeline.envPingPongEnabled();
+        // Default min_rows=16 on MiniMax-M3 so C=1 6L DSpark (M<=8) keeps single-lane
+        // full H2 spin-wait/prearm (49-55 tok/s) while C=4/C=8 & prefill (M>=16) interleave.
+        const pingpong_min_rows: usize = if (std.c.getenv("TF_AFD_PINGPONG_MIN_ROWS") != null)
+            pipeline.envMinRows()
+        else
+            16;
         const overlap_shared = envBool("TF_AFD_OVERLAP_SHARED", true);
         const prefill_compress = envBool("TF_AFD_PREFILL_COMPRESS", false);
         const fp8_wire = envBool("TF_AFD_FP8_WIRE", envBool("AFD_FP8_WIRE", false));
@@ -156,8 +171,10 @@ pub const Client = struct {
         errdefer inner.deinit();
 
         const hr = try inner.queryHealthAfd3();
+        var worker_caps: u32 = wire.AFD_CAP_PINGPONG;
         if (inner.queryModelInfo()) |mi| {
             inner.has_worker_info = (mi.cap_flags & wire.AFD_CAP_WORKER_INFO) != 0;
+            if (mi.cap_flags != 0) worker_caps = mi.cap_flags;
         } else |_| {
             inner.has_worker_info = false;
         }
@@ -186,6 +203,7 @@ pub const Client = struct {
             .total_layers = total_layers,
             .pingpong = pingpong,
             .pingpong_min_rows = pingpong_min_rows,
+            .worker_cap_flags = worker_caps,
             .overlap_shared = overlap_shared,
             .prefill_compress = prefill_compress,
             .fp8_wire = fp8_wire,

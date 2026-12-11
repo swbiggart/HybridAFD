@@ -61,11 +61,15 @@ fn buildStatsRegistry(
     minimax_mod: *std.Build.Module,
     nemotron_mod: *std.Build.Module,
     qwen35_mod: *std.Build.Module,
+    hy4_mod: *std.Build.Module,
+    glm_mod: *std.Build.Module,
     inkling2_mod: *std.Build.Module,
     has_qwen4: bool,
     has_minimax: bool,
     has_nemotron: bool,
     has_qwen35: bool,
+    has_hy4: bool,
+    has_glm: bool,
     has_inkling2: bool,
 ) *std.Build.Module {
     var buf: std.ArrayList(u8) = .empty;
@@ -75,12 +79,16 @@ fn buildStatsRegistry(
     if (has_minimax) buf.appendSlice(alloc, "const minimax_afd = @import(\"minimax_m3_cuda\").afd;\n") catch @panic("OOM");
     if (has_nemotron) buf.appendSlice(alloc, "const nemotron_afd = @import(\"nemotron\").afd;\n") catch @panic("OOM");
     if (has_qwen4) buf.appendSlice(alloc, "const qwen4_afd = @import(\"qwen4\").family.cuda_afd;\n") catch @panic("OOM");
+    if (has_hy4) buf.appendSlice(alloc, "const hy4_afd = @import(\"hy4_flash_fp8\").fp8.afd;\n") catch @panic("OOM");
+    if (has_glm) buf.appendSlice(alloc, "const glm_afd = @import(\"glm_cuda\").afd;\n") catch @panic("OOM");
     if (has_qwen35) buf.appendSlice(alloc, "const qwen35_afd = @import(\"qwen35\").afd;\n") catch @panic("OOM");
     if (has_inkling2) buf.appendSlice(alloc, "const inkling2_afd = @import(\"inkling2\").afd;\n") catch @panic("OOM");
     buf.appendSlice(alloc, "pub fn formatStatsJson(a: Allocator) ![]u8 {\n") catch @panic("OOM");
     if (has_minimax) buf.appendSlice(alloc, "    if (minimax_afd.global_stats.active.load(.acquire)) return minimax_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_nemotron) buf.appendSlice(alloc, "    if (nemotron_afd.global_stats.active.load(.acquire)) return nemotron_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_qwen4) buf.appendSlice(alloc, "    if (qwen4_afd.global_stats.active.load(.acquire)) return qwen4_afd.formatStatsJson(a);\n") catch @panic("OOM");
+    if (has_hy4) buf.appendSlice(alloc, "    if (hy4_afd.global_stats.active.load(.acquire)) return hy4_afd.formatStatsJson(a);\n") catch @panic("OOM");
+    if (has_glm) buf.appendSlice(alloc, "    if (glm_afd.global_stats.active.load(.acquire)) return glm_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_inkling2) buf.appendSlice(alloc, "    if (inkling2_afd.global_stats.active.load(.acquire)) return inkling2_afd.formatStatsJson(a);\n") catch @panic("OOM");
     if (has_qwen35) {
         buf.appendSlice(alloc, "    return qwen35_afd.formatStatsJson(a);\n") catch @panic("OOM");
@@ -91,6 +99,8 @@ fn buildStatsRegistry(
     if (has_minimax) buf.appendSlice(alloc, "    minimax_afd.resetStats();\n") catch @panic("OOM");
     if (has_nemotron) buf.appendSlice(alloc, "    nemotron_afd.resetStats();\n") catch @panic("OOM");
     if (has_qwen4) buf.appendSlice(alloc, "    qwen4_afd.resetStats();\n") catch @panic("OOM");
+    if (has_hy4) buf.appendSlice(alloc, "    hy4_afd.resetStats();\n") catch @panic("OOM");
+    if (has_glm) buf.appendSlice(alloc, "    glm_afd.resetStats();\n") catch @panic("OOM");
     if (has_qwen35) buf.appendSlice(alloc, "    qwen35_afd.resetStats();\n") catch @panic("OOM");
     if (has_inkling2) buf.appendSlice(alloc, "    inkling2_afd.resetStats();\n") catch @panic("OOM");
     buf.appendSlice(alloc, "}\n") catch @panic("OOM");
@@ -105,6 +115,8 @@ fn buildStatsRegistry(
     if (has_minimax) m.addImport("minimax_m3_cuda", minimax_mod);
     if (has_nemotron) m.addImport("nemotron", nemotron_mod);
     if (has_qwen4) m.addImport("qwen4", qwen4_mod);
+    if (has_hy4) m.addImport("hy4_flash_fp8", hy4_mod);
+    if (has_glm) m.addImport("glm_cuda", glm_mod);
     if (has_qwen35) m.addImport("qwen35", qwen35_mod);
     if (has_inkling2) m.addImport("inkling2", inkling2_mod);
     return m;
@@ -146,9 +158,18 @@ pub fn build(b: *std.Build) void {
         "metal/common/hf_direct_loader.zig",
         "metal/common/pso_spec.zig",
         "metal/common/hop_opt.zig",
+        "metal/tuning_loader.zig",
         "metal/wire_safety.zig",
     }) |tf_path| {
         const tm = b.createModule(.{ .root_source_file = b.path(tf_path), .target = target, .optimize = .Debug, .link_libc = true });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tm })).step);
+    }
+    if (dirExists(b, "coordinators/hy4_flash")) {
+        const tm = b.createModule(.{ .root_source_file = b.path("coordinators/hy4_flash/fp8/afd_policy.zig"), .target = target, .optimize = .Debug, .link_libc = true });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tm })).step);
+    }
+    if (dirExists(b, "coordinators/glm53_flash")) {
+        const tm = b.createModule(.{ .root_source_file = b.path("coordinators/glm53_flash/afd_policy.zig"), .target = target, .optimize = .Debug, .link_libc = true });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tm })).step);
     }
     if (dirExists(b, "coordinators/qwen4")) {
@@ -192,6 +213,95 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "qwen4_admission", .module = q4_adm }},
         });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = adm_test_mod })).step);
+
+        // D26 Shared Growing Paged KV Pool + Qwen4 State/Snapshot unit tests
+        const kv_pool_mod = b.createModule(.{
+            .root_source_file = b.path("third_party/tensorfold/zig/src/core/kv_pool.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        const core_stub_wf = b.addWriteFiles();
+        const core_stub_mod = b.createModule(.{
+            .root_source_file = core_stub_wf.add("core_stub.zig", "pub const kv_pool = @import(\"kv_pool\");\n"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kv_pool", .module = kv_pool_mod }},
+        });
+        const q4_wf = b.addWriteFiles();
+        _ = q4_wf.addCopyFile(b.path("coordinators/qwen4/config.zig"), "config.zig");
+        _ = q4_wf.addCopyFile(b.path("third_party/tensorfold/zig/src/families/qwen4/fields.zig"), "fields.zig");
+        _ = q4_wf.add("quant.zig", "pub const Format = enum { bf16, mlx4, mlx8, fp8, nvfp4 }; pub const Recipe = struct { format: Format = .bf16, group: usize = 0 }; pub const Config = struct {};\n");
+        _ = q4_wf.add("native_admission.zig", "pub const max_prefill_rows: usize = 4096;\n");
+        _ = q4_wf.addCopyFile(b.path("third_party/tensorfold/zig/src/families/qwen4/state_layout.zig"), "state_layout.zig");
+        _ = q4_wf.addCopyFile(b.path("coordinators/qwen4/state.zig"), "state.zig");
+        _ = q4_wf.addCopyFile(b.path("coordinators/qwen4/snapshot.zig"), "snapshot.zig");
+        const q4_pkg_root = q4_wf.add("pkg.zig",
+            \\pub const config = @import("config.zig");
+            \\pub const state = @import("state.zig");
+            \\pub const snapshot = @import("snapshot.zig");
+            \\
+        );
+        const q4_pkg_mod = b.createModule(.{
+            .root_source_file = q4_pkg_root,
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "core", .module = core_stub_mod },
+                .{ .name = "afd_common", .module = afd_common },
+            },
+        });
+        const mm3_cuda_stub_wf = b.addWriteFiles();
+        const mm3_cuda_stub_mod = b.createModule(.{
+            .root_source_file = mm3_cuda_stub_wf.add("cuda_stub.zig",
+                \\pub const Driver = struct { api: struct { cuMemcpyDtoDAsync_v2: *const fn (u64, u64, usize, ?*anyopaque) callconv(.c) c_int = undefined } = .{}, pub fn check(_: *const Driver, _: c_int, _: []const u8) !void {} };
+                \\pub const Stream = struct { handle: ?*anyopaque = null };
+                \\pub const DeviceBuffer = struct { ptr: u64 = 0, len: usize = 0, pub fn alloc(_: *const Driver, n: usize) !DeviceBuffer { return .{ .ptr = 0, .len = n }; } pub fn fill8(_: *DeviceBuffer, _: u8, _: ?*anyopaque) !void {} pub fn free(_: *DeviceBuffer) void {} };
+                \\pub const copy_source = struct { pub fn enqueue(_: *const Driver, _: u64, _: []const u8, _: Stream) !void {} };
+                \\pub const qmmf = struct { pub const Lane = struct { pub fn partBytes(_: *const Lane, _: usize, _: anytype) usize { return 0; } }; };
+                \\pub const grouped = struct { pub const Plan = struct { members: u64, items: u64, counts: u64, rank: u64, hist: u64 }; pub fn maxItems(_: usize, _: usize, _: usize) usize { return 0; } };
+                \\
+            ),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        const mm3_wf = b.addWriteFiles();
+        _ = mm3_wf.addCopyFile(b.path("coordinators/minimax_m3/config.zig"), "config.zig");
+        _ = mm3_wf.addCopyFile(b.path("coordinators/minimax_m3/cuda_state.zig"), "cuda_state.zig");
+        _ = mm3_wf.add("cuda_weights.zig", "pub const Weights = struct {}; pub const Mx = struct {};\n");
+        _ = mm3_wf.add("cuda_afd_helpers.zig", "pub fn partBytes(_: anytype, _: usize, _: anytype) usize { return 0; }\n");
+        const mm3_pkg_root = mm3_wf.add("pkg.zig",
+            \\pub const config = @import("config.zig");
+            \\pub const state = @import("cuda_state.zig");
+            \\
+        );
+        const mm3_pkg_mod = b.createModule(.{
+            .root_source_file = mm3_pkg_root,
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "cuda", .module = mm3_cuda_stub_mod },
+                .{ .name = "core", .module = core_stub_mod },
+                .{ .name = "afd_common", .module = afd_common },
+            },
+        });
+        const d26_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/d26_paged_kv_test.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "afd_common", .module = afd_common },
+                .{ .name = "kv_pool", .module = kv_pool_mod },
+                .{ .name = "qwen4_pkg", .module = q4_pkg_mod },
+                .{ .name = "minimax_pkg", .module = mm3_pkg_mod },
+            },
+        });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = d26_test_mod })).step);
     }
 
     if (std.mem.eql(u8, mode, "test")) return;
@@ -269,8 +379,9 @@ pub fn build(b: *std.Build) void {
         qwen4_mod.addImport("afd_common", afd_common);
         const empty_fb = b.addWriteFiles();
         _ = empty_fb.addCopyFile(b.path("metal/kernels/common/nax_frag.metal"), "nax_frag.metal");
+        _ = empty_fb.addCopyFile(tf_dep.path("zig/kernels/metal/core/kv_pages.h"), "kv_pages.h");
         qwen4_mod.addImport("qwen4_fatbins", b.createModule(.{
-            .root_source_file = empty_fb.add("empty_qwen4_fb.zig", "pub const qwen4_afd: []const u8 = &.{};\npub const qwen4_bf16_experts_swiglu: []const u8 = &.{};\npub const nax_frag_metal: []const u8 = @embedFile(\"nax_frag.metal\");\n"),
+            .root_source_file = empty_fb.add("empty_qwen4_fb.zig", "pub const qwen4_afd: []const u8 = &.{};\npub const qwen4_bf16_experts_swiglu: []const u8 = &.{};\npub const nax_frag_metal: []const u8 = @embedFile(\"nax_frag.metal\");\npub const kv_pages_h: []const u8 = @embedFile(\"kv_pages.h\");\n"),
         }));
 
         const dispatch = b.createModule(.{
@@ -381,19 +492,24 @@ pub fn build(b: *std.Build) void {
         const ver = ver_run.captureStdOut(.{});
         const tf_cuda_inc = tf_dep.path("zig/kernels/cuda");
 
-        const afd_ops_fb = compileFatbin(b, nvcc, ver, tf_cuda_inc, b.path("cuda/afd_moe_ops.cu"), "afd_moe_ops", sm, &.{"-O3"});
+        const afd_ops_flags: []const []const u8 = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" };
+        const afd_ops_fb = compileFatbin(b, nvcc, ver, tf_cuda_inc, b.path("cuda/afd_moe_ops.cu"), "afd_moe_ops", sm, afd_ops_flags);
         const afd_ops_mod = embedFatbinModule(b, "afd_moe_ops.fatbin", afd_ops_fb);
 
         const qwen4_mod = tf_dep.module("qwen4");
         const minimax_mod = tf_dep.module("minimax_m3_cuda");
         const nemotron_mod = tf_dep.module("nemotron");
         const qwen35_mod = tf_dep.module("qwen35");
+        const hy4_mod = tf_dep.module("hy4_flash_fp8");
+        const glm_mod = tf_dep.module("glm_cuda");
         const inkling2_mod = tf_dep.module("inkling2");
 
         const has_qwen4 = dirExists(b, "coordinators/qwen4");
         const has_minimax = dirExists(b, "coordinators/minimax_m3");
         const has_nemotron = dirExists(b, "coordinators/nemotron");
         const has_qwen35 = dirExists(b, "coordinators/qwen3_5");
+        const has_hy4 = dirExists(b, "coordinators/hy4_flash");
+        const has_glm = dirExists(b, "coordinators/glm53_flash");
         const has_inkling2 = dirExists(b, "coordinators/inkling2");
 
         if (has_qwen4) {
@@ -411,7 +527,7 @@ pub fn build(b: *std.Build) void {
             qwen4_mod.addImport("qwen4_fatbins", b.createModule(.{
                 .root_source_file = wf.add(
                     "qwen4_fatbins.zig",
-                    "const q4_afd_aligned align(8) = @embedFile(\"qwen4_afd.fatbin\").*;\npub const qwen4_afd: []const u8 = &q4_afd_aligned;\nconst q4_bf16_aligned align(8) = @embedFile(\"qwen4_bf16_experts_swiglu.fatbin\").*;\npub const qwen4_bf16_experts_swiglu: []const u8 = &q4_bf16_aligned;\npub const nax_frag_metal: []const u8 = &.{};\n",
+                    "const q4_afd_aligned align(8) = @embedFile(\"qwen4_afd.fatbin\").*;\npub const qwen4_afd: []const u8 = &q4_afd_aligned;\nconst q4_bf16_aligned align(8) = @embedFile(\"qwen4_bf16_experts_swiglu.fatbin\").*;\npub const qwen4_bf16_experts_swiglu: []const u8 = &q4_bf16_aligned;\npub const nax_frag_metal: []const u8 = &.{};\npub const kv_pages_h: []const u8 = &.{};\n",
                 ),
             }));
             qwen4_mod.addImport("afd_common", afd_common);
@@ -433,11 +549,18 @@ pub fn build(b: *std.Build) void {
             qwen35_mod.addImport("afd_moe_fatbin", afd_ops_mod);
             qwen35_mod.addImport("afd_common", afd_common);
         }
+        if (has_hy4) {
+            hy4_mod.addImport("afd_common", afd_common);
+        }
+        if (has_glm) {
+            glm_mod.addImport("afd_moe_fatbin", afd_ops_mod);
+            glm_mod.addImport("afd_common", afd_common);
+        }
         if (has_inkling2) {
             inkling2_mod.addImport("afd_common", afd_common);
         }
 
-        const stats_reg = buildStatsRegistry(b, target, optimize, qwen4_mod, minimax_mod, nemotron_mod, qwen35_mod, inkling2_mod, has_qwen4, has_minimax, has_nemotron, has_qwen35, has_inkling2);
+        const stats_reg = buildStatsRegistry(b, target, optimize, qwen4_mod, minimax_mod, nemotron_mod, qwen35_mod, hy4_mod, glm_mod, inkling2_mod, has_qwen4, has_minimax, has_nemotron, has_qwen35, has_hy4, has_glm, has_inkling2);
         const dispatch = b.createModule(.{
             .root_source_file = b.path("coordinators/native_cuda_dispatch.zig"),
             .target = target,

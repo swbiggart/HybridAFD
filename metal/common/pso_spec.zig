@@ -821,3 +821,34 @@ test "MoE dispatch launch geometry, pointer alignment, and grouped tile builder"
     try std.testing.expectEqual(@as(u32, 1), tiles[3].count);
     try std.testing.expectEqualSlices(u32, &.{ 1, 4, 0, 2, 3 }, &slots);
 }
+
+test "FP8-B128 clamped SwiGLU (Hy4-flash & GLM-5.3-Flash) validates on ptrs_dec and rejects fused" {
+    const EmptyTuning = struct {
+        const Bkt = struct {
+            sg_per_tg: u32 = 4,
+            rps: u32 = 2,
+            k_unroll: u32 = 1,
+            stage_x: u32 = 0,
+        };
+        gu_len: usize = 0,
+        dc_len: usize = 0,
+        gu_buckets: [1]Bkt = .{.{}},
+        dc_buckets: [1]Bkt = .{.{}},
+        pub fn bucketForOrDefault(_: @This(), _: bool, _: u32) Bkt {
+            return .{};
+        }
+    };
+    const empty_tuning: EmptyTuning = .{};
+    // Hy4-flash-FP8: LatentMoE H_lat=1536, I=1536, topk=16, clamped SwiGLU
+    try validateTuningBuckets(.fp8b128, .ptrs_dec, .ptrs_dec, .clamped_swiglu, true, 1536, 1536, 16, empty_tuning);
+    try std.testing.expectError(
+        error.UnsupportedCombination,
+        validateTuningBuckets(.fp8b128, .fused, .fused, .clamped_swiglu, true, 1536, 1536, 16, empty_tuning),
+    );
+    // GLM-5.3-Flash: H=4096, I=2048, topk=8, clamped SwiGLU
+    try validateTuningBuckets(.fp8b128, .ptrs_dec, .ptrs_dec, .clamped_swiglu, true, 4096, 2048, 8, empty_tuning);
+    try std.testing.expectError(
+        error.UnsupportedCombination,
+        validateTuningBuckets(.fp8b128, .fused, .fused, .clamped_swiglu, true, 4096, 2048, 8, empty_tuning),
+    );
+}

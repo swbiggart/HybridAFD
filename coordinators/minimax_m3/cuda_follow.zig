@@ -9,15 +9,15 @@ const kern = @import("cuda_kernels.zig");
 const sampler = @import("cuda_sampler.zig");
 const Engine = engine.Engine;
 
-pub const Kind = enum(u32) { begin = 1, chunk, verify, shared, keep, release, idle, end, block, save, drop, image, redraw };
+pub const Kind = enum(u32) { begin = 1, chunk, verify, shared, keep, release, idle, end, block, save, drop, image, redraw, pool };
 
 /// One step as it crosses: 64 bytes, then `n` u32 ids.
 pub const Header = extern struct {
     kind: u32,
     n: u32 = 0, // ids that follow
-    depth: u32 = 0, // shared: its parts; chunk: where it starts
+    depth: u32 = 0, // shared: its parts; chunk: where it starts; pool: streams
     flags: u32 = 0, // begin: 1 sampled
-    a: u64 = 0, // keep: rows; chunk: the prompt's length; save: the state's id
+    a: u64 = 0, // keep: rows; chunk: the prompt's length; save: the state's id; pool: pages
     seed: u64 = 0, // chunk: a kept state's id to resume from (0: none); save: its position
     temperature: f64 = 0,
     top_p: f64 = 0,
@@ -108,7 +108,7 @@ pub const Leader = struct {
 
     fn send(x: Leader, h: Header, ids: []const u32) !void {
         const l = x.link orelse return;
-        if (h.kind != @backingInt(Kind.drop)) try x.flush();
+        if (h.kind != @backingInt(Kind.drop) and h.kind != @backingInt(Kind.pool)) try x.flush();
         var hh = h;
         hh.slot = x.e.slot;
         if (l.asleep) {
@@ -118,6 +118,11 @@ pub const Leader = struct {
         try l.send(x.e.m.k.put_words, hh, ids);
     }
 
+    /// Startup D26 shared paged KV pool attachment across all TP ranks.
+    pub fn pool(x: Leader, streams: usize, pages: usize) !void {
+        try x.send(.{ .kind = @backingInt(Kind.pool), .depth = @intCast(streams), .a = @intCast(pages) }, &.{});
+        try x.e.attachPool(streams, pages);
+    }
     /// States rank 0 dropped since the last step, so the other ranks free theirs too.
     fn flush(x: Leader) anyerror!void {
         const d = &x.e.dropped;
@@ -197,22 +202,21 @@ pub const Leader = struct {
         x.e.begin(c);
     }
 
-    /// A prompt chunk on every rank, `from`'s state restored first; the first token once it ends the prompt.
-    pub fn chunk(x: Leader, ids: []const u32, start: usize, from: ?engine.Resume, cancel: ?engine.Cancel) !?u32 {
-        return x.chunkSpan(ids, start, engine.prompt_rows, from, cancel);
-    }
-
-    /// A prompt chunk of at most `max_rows` (aligned to `snap_grid` unless ending the prompt) on every rank.
-    pub fn chunkSpan(x: Leader, ids: []const u32, start: usize, max_rows: usize, from: ?engine.Resume, cancel: ?engine.Cancel) !?u32 {
-        if (start >= ids.len or max_rows == 0 or max_rows > engine.prompt_rows) return error.BadChunk;
-        const part = ids[start..@min(ids.len, start + max_rows)];
-        if (start + part.len < ids.len and (start + part.len) % engine.snap_grid != 0) return error.BadChunk;
+    /// A prompt chunk `[start, stop)` aligned to `snap_grid = 64` on every rank, `from`'s state restored first.
+    pub fn chunkSpan(x: Leader, ids: []const u32, start: usize, stop: usize, from: ?engine.Resume, cancel: ?engine.Cancel) !?u32 {
+        if (start >= ids.len or stop <= start or stop > ids.len or stop - start > engine.prompt_rows) return error.BadChunk;
+        const part = ids[start..stop];
         // rank 0's cancel decides before the step goes out: every rank runs a chunk it is sent
         if (cancel) |c| if (c.check(c.ptr)) return error.Cancelled;
-        if (start % engine.snap_grid != 0 or (from == null and start != x.e.pos()) or (from != null and (from.?.at != start or x.e.keptAt(from.?.id) != start))) return error.BadChunk;
+        if (start % engine.snap_grid != 0 or (stop < ids.len and stop % engine.snap_grid != 0) or (from == null and start != x.e.pos()) or (from != null and (from.?.at != start or x.e.keptAt(from.?.id) != start))) return error.BadChunk;
         try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = if (from) |r| r.id else 0 }, part);
         if (from) |r| try x.e.restoreState(r.id);
-        return x.e.prefillChunkSpan(ids, start, part.len, null);
+        return x.e.prefillChunkSpan(ids, start, stop, null);
+    }
+
+    /// A prompt chunk on every rank, `from`'s state restored first; the first token once it ends the prompt.
+    pub fn chunk(x: Leader, ids: []const u32, start: usize, from: ?engine.Resume, cancel: ?engine.Cancel) !?u32 {
+        return x.chunkSpan(ids, start, @min(ids.len, start + engine.prompt_rows), from, cancel);
     }
 
     /// `bits`: the rows' grammar words (structured output, with Engine.structured), else 0.
@@ -274,8 +278,9 @@ pub fn follow(e: *Engine, link: *Link) !void {
         const h = step.h;
         const kind: Kind = @fromBackingInt(@intCast(h.kind));
         e.structured = (kind == .verify or kind == .shared) and h.flags & 1 != 0; // rank 0 alone masks
-        if (kind != .end and kind != .shared and kind != .idle and kind != .block and kind != .drop) try e.bind(h.slot);
+        if (kind != .end and kind != .shared and kind != .idle and kind != .block and kind != .drop and kind != .pool) try e.bind(h.slot);
         switch (kind) {
+            .pool => try e.attachPool(@intCast(h.depth), @intCast(h.a)),
             .begin => e.begin(if (h.flags & 1 != 0) .{ .seed = h.seed, .temperature = h.temperature, .top_p = h.top_p, .min_p = h.min_p, .top_k = h.top_k } else null),
             .chunk => {
                 // the prompt's ids past this chunk are not needed here: the chunk's own rows carry its positions
@@ -283,7 +288,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
                 defer e.gpa.free(ids);
                 @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
                 if (h.seed != 0) try e.restoreState(h.seed);
-                _ = try e.prefillChunkSpan(ids, h.depth, step.ids.len, null);
+                _ = try e.prefillChunkSpan(ids, h.depth, h.depth + step.ids.len, null);
             },
             .verify => try e.verify(step.ids, sampled[0..step.ids.len], 0),
             .redraw => _ = try e.redrawFirst(@intCast(h.a), 0),

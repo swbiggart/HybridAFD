@@ -48,6 +48,7 @@
 #include "kernels_sm120_tc.cuh"
 #include "prefix_cache_match.h"
 #include "safetensors.h"
+#include "segment_graph.cuh"
 
 #define CUDA_CHECK(x) do { \
     cudaError_t err__ = (x); \
@@ -225,6 +226,7 @@ struct RankContext {
     int dev_id = 0;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
+    hybridafd::SegmentGraphCache<1024> seg_graphs;
 #ifndef HYBRIDAFD_NO_NCCL
     ncclComm_t comm = nullptr;
 #else
@@ -946,6 +948,12 @@ public:
             tp2_ctrl.close_conn();
         }
         stop_workers();
+        for (int r = 0; r < (int)TP_WORLD; ++r) {
+            if (rc[r].stream != nullptr) {
+                (void)cudaSetDevice(rc[r].dev_id);
+                rc[r].seg_graphs.clear();
+            }
+        }
         if (!multi_host || my_rank == 0) mac.disconnect();
     }
 
@@ -1096,6 +1104,12 @@ public:
             CUDA_CHECK(cudaSetDevice(dev_of((int)r)));
             rc[r].rank = (int)r;
             rc[r].dev_id = dev_of((int)r);
+            int cc_major = 0;
+            CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, rc[r].dev_id));
+            rc[r].seg_graphs.configure(
+                hybridafd::env_segment_graphs_enabled(),
+                hybridafd::env_pdl_enabled() && (cc_major >= 9)
+            );
             rc[r].comm = comms[r];
             rc[r].layers.resize(NUM_LAYERS);
             rc[r].dspark_stages.resize(DSPARK_LAYERS);
@@ -3385,9 +3399,11 @@ public:
         float*    p_in = u.d_pres[cur];
         float*    p_out = u.d_pres[1 - cur];
         const float* rope_tbl = (compress_ratio(l) > 0) ? ctx.rope_comp : ctx.rope_win;
-
-        // 0. Engram (L1, L14 when K < 15)
         const int ei = engram_idx(l);
+        const int kidx = kv_source_idx(l);
+
+        auto body = [&]() {
+        // 0. Engram (L1, L14 when K < 15)
         if (has_engram && ei >= 0) {
             const uint16_t* eng_src = ((ei == 0) ? ctx.d_engram_in_l1 : ctx.d_engram_in_l14) + (size_t)mb_row_off * ENGRAM_ROW_W;
             uint32_t nblks = (Rm * ENGRAM_ROW_W) >> 5;
@@ -3426,7 +3442,6 @@ public:
         sm120::rope_last64_kernel<<<dim3(HEADS_LOCAL, Rm), 32, 0, st>>>(ctx.d_q, u.d_pos, rope_tbl, Rm, HEADS_LOCAL, HEAD_DIM);
 
         // 4. KV Source Compressor (L2, L8, L14 ratio=2 when K < 20; L20 ratio=1)
-        const int kidx = kv_source_idx(l);
         if (kidx >= 0) {
             if (compress_ratio(l) == 2u) {
                 sm120::launch_bf16_linear(st, u.d_hn, lw.comp_wkv,   nullptr, ctx.d_cf, Rm, HEAD_DIM, H_DIM, Rm > 32, Rm <= 32 ? ctx.d_bf16_sk : nullptr);
@@ -3512,9 +3527,29 @@ public:
 
         // Rank 0 D2H of (ids, wts, hn) so host fires Mac MoE RPC immediately!
         if (r == 0) {
-            CUDA_CHECK(cudaMemcpyAsync(h_mb_ids[m], u.d_picks, (size_t)Rm * TOPK * 4, cudaMemcpyDeviceToHost, st));
-            CUDA_CHECK(cudaMemcpyAsync(h_mb_wts[m], u.d_wts,   (size_t)Rm * TOPK * 4, cudaMemcpyDeviceToHost, st));
-            CUDA_CHECK(cudaMemcpyAsync(h_mb_hn[m],  u.d_hn,    (size_t)Rm * H_DIM * 2, cudaMemcpyDeviceToHost, st));
+            void* dsts[3] = { h_mb_ids[m], h_mb_wts[m], h_mb_hn[m] };
+            const void* srcs[3] = { u.d_picks, u.d_wts, u.d_hn };
+            const size_t sizes[3] = { (size_t)Rm * TOPK * 4, (size_t)Rm * TOPK * 4, (size_t)Rm * H_DIM * 2 };
+            CUDA_CHECK(hybridafd::memcpy_batch_or_async(dsts, srcs, sizes, 3, cudaMemcpyDeviceToHost, st));
+        }
+        };
+
+        // H4 Inter-RPC Segment Graph capture/replay when all kernel args have fixed addresses (TP=1 decode).
+        const bool can_seg_graph = ctx.seg_graphs.enabled() && (TP_WORLD == 1u) && !p2p_enabled &&
+                                   (Rm <= 32u) && !(has_engram && ei >= 0) && !(kidx >= 0 && compress_ratio(l) == 2u);
+        if (can_seg_graph) {
+            hybridafd::SegmentKey skey{
+                static_cast<uint16_t>(l),
+                hybridafd::SegmentKind::ATTN_ROUTER,
+                hybridafd::segment_batch_bucket(Rm),
+                static_cast<uint8_t>(m & 1u),
+                static_cast<uint32_t>(Rm),
+            };
+            auto psig = hybridafd::PointerSignature::from_ptrs(
+                ctx.d_win_ptrs[l], u.d_streams[cur], u.d_hn, h_mb_hn[m], u.d_x1);
+            ctx.seg_graphs.capture_or_replay(st, skey, psig, body);
+        } else {
+            body();
         }
     }
 
@@ -3526,18 +3561,35 @@ public:
         auto st = ctx.stream;
         const auto& lw = ctx.layers[l];
 
-        // Re-quant u.d_hn to FP8 cleanly (safe even if another MB ran between Attn and Shared!)
-        uint32_t nblks = (Rm * H_DIM) >> 5;
-        sm120::act_quant_fp8<<<(nblks + 63) / 64, 256, 0, st>>>(u.d_hn, ctx.d_q_fp8, ctx.d_s_fp8, Rm, H_DIM);
-        if (Rm <= 32) {
-            sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, EXP_W_LOCAL, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, EXP_W_LOCAL, Rm, H_DIM);
+        auto shared_body = [&]() {
+            // Re-quant u.d_hn to FP8 cleanly (safe even if another MB ran between Attn and Shared!)
+            uint32_t nblks = (Rm * H_DIM) >> 5;
+            sm120::act_quant_fp8<<<(nblks + 63) / 64, 256, 0, st>>>(u.d_hn, ctx.d_q_fp8, ctx.d_s_fp8, Rm, H_DIM);
+            if (Rm <= 32) {
+                sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, EXP_W_LOCAL, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, EXP_W_LOCAL, Rm, H_DIM);
+            } else {
+                sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, nullptr, Rm, EXP_W_LOCAL, H_DIM, 1, true);
+                sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, nullptr, Rm, EXP_W_LOCAL, H_DIM, 1, true);
+            }
+            uint32_t sblks = (Rm * EXP_W_LOCAL) >> 5;
+            sm120::swiglu_quant_fp8_kernel<<<(sblks + 7) / 8, 256, 0, st>>>(ctx.d_sg, ctx.d_su, ctx.d_qr_q, ctx.d_qr_s, Rm, EXP_W_LOCAL, 10.0f);
+            sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.shared_w2.w, lw.shared_w2.s, nullptr, u.d_sout_f32, Rm, H_DIM, EXP_W_LOCAL, 1, Rm > 32);
+        };
+
+        if (ctx.seg_graphs.enabled() && Rm <= 32u) {
+            hybridafd::SegmentKey skey{
+                static_cast<uint16_t>(l),
+                hybridafd::SegmentKind::SHARED_EXPERT,
+                hybridafd::segment_batch_bucket(Rm),
+                static_cast<uint8_t>(m & 1u),
+                static_cast<uint32_t>(Rm),
+            };
+            auto psig = hybridafd::PointerSignature::from_ptrs(
+                u.d_hn, ctx.d_q_fp8, ctx.d_sg, u.d_sout_f32, lw.shared_w1.w);
+            ctx.seg_graphs.capture_or_replay(st, skey, psig, shared_body);
         } else {
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, nullptr, Rm, EXP_W_LOCAL, H_DIM, 1, true);
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, nullptr, Rm, EXP_W_LOCAL, H_DIM, 1, true);
+            shared_body();
         }
-        uint32_t sblks = (Rm * EXP_W_LOCAL) >> 5;
-        sm120::swiglu_quant_fp8_kernel<<<(sblks + 7) / 8, 256, 0, st>>>(ctx.d_sg, ctx.d_su, ctx.d_qr_q, ctx.d_qr_s, Rm, EXP_W_LOCAL, 10.0f);
-        sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.shared_w2.w, lw.shared_w2.s, nullptr, u.d_sout_f32, Rm, H_DIM, EXP_W_LOCAL, 1, Rm > 32);
 
         if (TP_WORLD <= 1u) return;
         if (p2p_enabled) {
@@ -3559,16 +3611,33 @@ public:
         auto& u = ctx.mb[m];
         auto st = ctx.stream;
         const int cur = l & 1;
-        bcast_routed(r, u.d_routed_bf16, h_mb_routed[m], Rm, st);
+        auto combine_single_body = [&]() {
+            bcast_routed(r, u.d_routed_bf16, h_mb_routed[m], Rm, st);
+            sm120::f32_to_bf16_kernel<<<((size_t)Rm * H_DIM + 255) / 256, 256, 0, st>>>(u.d_sout_f32, ctx.d_mout, (size_t)Rm * H_DIM);
+            CUDA_CHECK(hybridafd::launch_with_pdl(
+                st, dim3((H_DIM + 255) / 256, Rm), dim3(256), 0, ctx.seg_graphs.pdl_enabled(),
+                k_afd::afd_add_routed_hc_post_kernel,
+                ctx.d_mout, u.d_routed_bf16, u.d_x1, u.d_mix_f_post, u.d_mix_f_comb, u.d_streams[1 - cur], Rm, H_DIM));
+        };
         if (p2p_enabled) {
+            bcast_routed(r, u.d_routed_bf16, h_mb_routed[m], Rm, st);
             k_afd::p2p_wait_afd_shared_routed_hc_post_kernel<<<dim3(10, Rm), 128, 0, st>>>(
                 u.d_sout_f32, u.d_sout_peer_rx, u.d_routed_bf16,
                 u.d_x1, u.d_mix_f_post, u.d_mix_f_comb, u.d_streams[1 - cur],
                 ctx.d_p2p_flags + 90 + m, gen_s, r, Rm);
+        } else if (ctx.seg_graphs.enabled() && TP_WORLD == 1u && Rm <= 32u) {
+            hybridafd::SegmentKey skey{
+                static_cast<uint16_t>(l),
+                hybridafd::SegmentKind::COMBINE_POST,
+                hybridafd::segment_batch_bucket(Rm),
+                static_cast<uint8_t>(m & 1u),
+                static_cast<uint32_t>(Rm),
+            };
+            auto psig = hybridafd::PointerSignature::from_ptrs(
+                u.d_sout_f32, u.d_routed_bf16, u.d_x1, u.d_streams[1 - cur], h_mb_routed[m]);
+            ctx.seg_graphs.capture_or_replay(st, skey, psig, combine_single_body);
         } else {
-            sm120::f32_to_bf16_kernel<<<((size_t)Rm * H_DIM + 255) / 256, 256, 0, st>>>(u.d_sout_f32, ctx.d_mout, (size_t)Rm * H_DIM);
-            k_afd::afd_add_routed_hc_post_kernel<<<dim3((H_DIM + 255) / 256, Rm), 256, 0, st>>>(
-                ctx.d_mout, u.d_routed_bf16, u.d_x1, u.d_mix_f_post, u.d_mix_f_comb, u.d_streams[1 - cur], Rm, H_DIM);
+            combine_single_body();
         }
     }
 

@@ -252,7 +252,7 @@ pub const ConnReader = struct {
                 if (err == @backingInt(std.c.E.AGAIN)) {
                     iter +%= 1;
                     if ((iter & 31) == 0 and nowNs() >= spin_deadline) break;
-                    std.atomic.spinLoopHint();
+                    inline for (0..8) |_| std.atomic.spinLoopHint();
                     continue;
                 }
                 return error.SocketReadFailed;

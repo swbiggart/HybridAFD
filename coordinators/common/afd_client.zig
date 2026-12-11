@@ -1814,6 +1814,266 @@ pub const Client = struct {
 };
 
 // ============================================================================
+// High-Level AFD3 Session & Registry (Shared by AFD3 Family Coordinators)
+// ============================================================================
+
+pub const Afd3SessionConfig = struct {
+    tag: []const u8,
+    hidden: usize,
+    topk: usize,
+    total_layers: usize,
+    local_mask: u64,
+    remote_mask: u64,
+    wts_prescaled: bool = true,
+    default_port: u16 = AFD_DEFAULT_PORT,
+    max_prefill_buf_rows: usize = 4096,
+};
+
+fn buildAfd3ClientConfig(hp: HostPort, cfg: Afd3SessionConfig) ClientConfig {
+    return .{
+        .host = hp.host,
+        .port = hp.port,
+        .magic = AFD3_WIRE_MAGIC,
+        .hidden = cfg.hidden,
+        .topk = cfg.topk,
+        .wts_prescaled = cfg.wts_prescaled,
+        .pingpong = envBool("TF_AFD_PINGPONG", true),
+        .pingpong_min_rows = envU32("TF_AFD_PINGPONG_MIN_ROWS", 16),
+        .overlap_shared = envBool("TF_AFD_OVERLAP_SHARED", true),
+        .prefill_compress = envBool("TF_AFD_PREFILL_COMPRESS", false),
+        .fp8_wire = envBool("TF_AFD_FP8_WIRE", envBool("AFD_FP8_WIRE", false)),
+        .compress_min_rows = envU32("TF_AFD_COMPRESS_MIN_ROWS", 128),
+        .max_prefill_buf_rows = cfg.max_prefill_buf_rows,
+        .io_timeout_sec = 30,
+        .load_codec = true,
+    };
+}
+
+fn publishAfd3HandshakeStats(
+    stats: *stats_http.GlobalStats,
+    hp: HostPort,
+    local_mask: u64,
+    n_local: u32,
+    n_remote: u32,
+    open_cfg: ClientConfig,
+    hr: Afd3HealthResp,
+) void {
+    stats.setHost(hp.host, hp.port);
+    stats.local_mask.store(local_mask, .monotonic);
+    stats.local_layers.store(n_local, .monotonic);
+    stats.remote_layers.store(n_remote, .monotonic);
+    stats.pingpong_enabled.store(open_cfg.pingpong, .monotonic);
+    stats.overlap_shared_enabled.store(open_cfg.overlap_shared, .monotonic);
+    stats.prefill_compress_enabled.store(open_cfg.prefill_compress, .monotonic);
+    stats.fp8_wire_enabled.store(open_cfg.fp8_wire, .monotonic);
+    stats.mac_metal_active_bytes.store(hr.metal_active_bytes, .monotonic);
+    stats.mac_metal_peak_bytes.store(hr.metal_peak_bytes, .monotonic);
+    stats.mac_phys_cur_bytes.store(hr.phys_cur_bytes, .monotonic);
+    stats.mac_phys_peak_bytes.store(hr.phys_peak_bytes, .monotonic);
+    stats.mac_reserve_overflows.store(hr.reserve_overflows, .monotonic);
+    stats.mac_max_mid_pass_growth.store(hr.max_mid_pass_growth, .monotonic);
+}
+
+pub const Afd3Session = struct {
+    a: std.mem.Allocator,
+    inner: *Client,
+    local_mask: u64,
+    total_layers: usize,
+    hidden: usize,
+    topk: usize,
+    pingpong: bool,
+    pingpong_min_rows: usize,
+    overlap_shared: bool,
+    fp8_wire: bool,
+
+    pub fn openFromEnv(
+        a: std.mem.Allocator,
+        cfg: Afd3SessionConfig,
+        stats: *stats_http.GlobalStats,
+    ) !?*Afd3Session {
+        if (cfg.remote_mask == 0) return null;
+        const remote_c = std.c.getenv("TF_AFD_REMOTE") orelse return null;
+        const hp = try parseHostPort(std.mem.span(remote_c), cfg.default_port);
+        const open_cfg = buildAfd3ClientConfig(hp, cfg);
+
+        const inner = try Client.open(a, open_cfg);
+        errdefer inner.deinit();
+
+        const mi = inner.queryModelInfo() catch |err| {
+            std.log.err("[{s}] Mac worker AFD_OP_MODEL_INFO handshake failed: {s}", .{ cfg.tag, @errorName(err) });
+            return error.AfdModelMismatch;
+        };
+        if (mi.hidden_dim != cfg.hidden or mi.topk != cfg.topk or mi.total_layers != cfg.total_layers) {
+            std.log.err("[{s}] Mac worker model mismatch: worker(H={d},K={d},L={d}) != local(H={d},K={d},L={d})", .{
+                cfg.tag, mi.hidden_dim, mi.topk, mi.total_layers, cfg.hidden, cfg.topk, cfg.total_layers,
+            });
+            return error.AfdModelMismatch;
+        }
+        inner.has_worker_info = (mi.cap_flags & AFD_CAP_WORKER_INFO) != 0;
+
+        const hr = try inner.queryHealthAfd3();
+        if (hr.status != 0 or (hr.remote_mask & cfg.remote_mask) != cfg.remote_mask) {
+            std.log.err("[{s}] Mac worker mask mismatch: worker=0x{x}, needed=0x{x}", .{ cfg.tag, hr.remote_mask, cfg.remote_mask });
+            return error.AfdLayerMismatch;
+        }
+
+        const n_remote: u32 = @popCount(cfg.remote_mask);
+        const n_local: u32 = @intCast(cfg.total_layers - n_remote);
+        const sess = try a.create(Afd3Session);
+        sess.* = .{
+            .a = a,
+            .inner = inner,
+            .local_mask = cfg.local_mask,
+            .total_layers = cfg.total_layers,
+            .hidden = cfg.hidden,
+            .topk = cfg.topk,
+            .pingpong = open_cfg.pingpong,
+            .pingpong_min_rows = open_cfg.pingpong_min_rows,
+            .overlap_shared = open_cfg.overlap_shared,
+            .fp8_wire = open_cfg.fp8_wire,
+        };
+
+        publishAfd3HandshakeStats(stats, hp, cfg.local_mask, n_local, n_remote, open_cfg, hr);
+        if (inner.has_worker_info) inner.refreshWorkerInfo(stats);
+        stats.active.store(true, .release);
+
+        std.log.info("[{s}] Connected to Mac Metal worker {s}:{d} (local={d}, remote={d}, mask=0x{x}, H={d}, topk={d}, mac_metal={d:.2} GiB, fp8_wire={}, pingpong={}@{d})", .{
+            cfg.tag,
+            hp.host,
+            hp.port,
+            n_local,
+            n_remote,
+            cfg.local_mask,
+            cfg.hidden,
+            cfg.topk,
+            @as(f64, @floatFromInt(hr.metal_active_bytes)) / @as(f64, 1 << 30),
+            open_cfg.fp8_wire,
+            open_cfg.pingpong,
+            open_cfg.pingpong_min_rows,
+        });
+        return sess;
+    }
+
+    pub fn deinit(s: *Afd3Session, stats: *stats_http.GlobalStats) void {
+        stats.active.store(false, .release);
+        s.inner.deinit();
+        s.a.destroy(s);
+    }
+
+    pub fn refreshTelemetry(s: *Afd3Session, stats: *stats_http.GlobalStats) void {
+        s.inner.refreshTelemetry(stats);
+    }
+
+    /// Execute remote MoE over up to 2048-row chunks with optional 2-microbatch ping-pong
+    /// and GPU shared-expert overlap. Casts `[*]const i32` expert IDs to wire bytes safely.
+    pub fn runChunkedMoe(
+        s: *Afd3Session,
+        stats: *stats_http.GlobalStats,
+        layer_id: u16,
+        rows: usize,
+        prompt: bool,
+        ids_ptr: [*]const i32,
+        wts_ptr: [*]const f32,
+        x_ptr: [*]const u16,
+        y_ptr: [*]u16,
+        shared_ctx: anytype,
+        comptime runSharedFn: fn (@TypeOf(shared_ctx)) anyerror!void,
+    ) !void {
+        const h = s.hidden;
+        const tk = s.topk;
+        const max_chunk: usize = 2048;
+        var shared_launched = false;
+        var off: usize = 0;
+        while (off < rows) {
+            const chunk = @min(max_chunk, rows - off);
+            const is_pf = prompt or (chunk > 128);
+            const min_pp_rows = @max(@as(usize, 2), s.pingpong_min_rows);
+            const can_pp = s.pingpong and chunk >= min_pp_rows and (!is_pf or !s.fp8_wire or chunk >= 2 * AFD_FP8_WIRE_MIN_ROWS);
+            if (can_pp) {
+                const half = chunk / 2;
+                const rem = chunk - half;
+                const t_pp0 = nowNs();
+                const ids0: [*]const u8 = @ptrCast(ids_ptr + off * tk);
+                const ids1: [*]const u8 = @ptrCast(ids_ptr + (off + half) * tk);
+                var p0_live: ?PendingRpc = try s.inner.sendMoe(0, layer_id, @intCast(half), ids0, wts_ptr + off * tk, x_ptr + off * h, is_pf, stats);
+                errdefer if (p0_live) |p| {
+                    _ = s.inner.recvMoe(p, y_ptr + off * h, null) catch {};
+                };
+                var p1_live: ?PendingRpc = try s.inner.sendMoe(1, layer_id, @intCast(rem), ids1, wts_ptr + (off + half) * tk, x_ptr + (off + half) * h, is_pf, stats);
+                errdefer if (p1_live) |p| {
+                    _ = s.inner.recvMoe(p, y_ptr + (off + half) * h, null) catch {};
+                };
+                if (!shared_launched and s.overlap_shared) {
+                    try runSharedFn(shared_ctx);
+                    shared_launched = true;
+                }
+                const p0 = p0_live.?;
+                p0_live = null;
+                const m0 = try s.inner.recvMoe(p0, y_ptr + off * h, stats);
+                const p1 = p1_live.?;
+                p1_live = null;
+                const m1 = try s.inner.recvMoe(p1, y_ptr + (off + half) * h, stats);
+                const pp_wall_us = (nowNs() - t_pp0) / 1000;
+                const serial_est_us: u64 = @as(u64, m0.mac_wall_us) + @as(u64, m1.mac_wall_us) + 480;
+                if (serial_est_us > pp_wall_us) {
+                    _ = stats.total_overlap_saved_us.fetchAdd(serial_est_us - pp_wall_us, .monotonic);
+                }
+                _ = stats.pingpong_calls.fetchAdd(1, .monotonic);
+            } else {
+                const ids0: [*]const u8 = @ptrCast(ids_ptr + off * tk);
+                var p0_live: ?PendingRpc = try s.inner.sendMoe(0, layer_id, @intCast(chunk), ids0, wts_ptr + off * tk, x_ptr + off * h, is_pf, stats);
+                errdefer if (p0_live) |p| {
+                    _ = s.inner.recvMoe(p, y_ptr + off * h, null) catch {};
+                };
+                if (!shared_launched and s.overlap_shared) {
+                    try runSharedFn(shared_ctx);
+                    shared_launched = true;
+                }
+                const p0 = p0_live.?;
+                p0_live = null;
+                _ = try s.inner.recvMoe(p0, y_ptr + off * h, stats);
+            }
+            off += chunk;
+        }
+        if (!shared_launched) try runSharedFn(shared_ctx);
+    }
+};
+
+/// Thread-safe active-session holder + `/afd_stats` helper shared across AFD3 coordinators.
+pub const Afd3SessionSlot = struct {
+    mu: std.atomic.Mutex = .unlocked,
+    session: ?*Afd3Session = null,
+
+    fn lock(self: *Afd3SessionSlot) void {
+        while (!self.mu.tryLock()) std.Thread.yield() catch {};
+    }
+
+    pub fn bind(self: *Afd3SessionSlot, sess: *Afd3Session) void {
+        self.lock();
+        self.session = sess;
+        self.mu.unlock();
+    }
+
+    pub fn unbind(self: *Afd3SessionSlot, sess: *Afd3Session) void {
+        self.lock();
+        if (self.session == sess) self.session = null;
+        self.mu.unlock();
+    }
+
+    pub fn formatStatsJson(
+        self: *Afd3SessionSlot,
+        a: std.mem.Allocator,
+        stats: *stats_http.GlobalStats,
+        spec: stats_http.StatsFormatSpec,
+    ) ![]u8 {
+        self.lock();
+        if (self.session) |sess| sess.refreshTelemetry(stats);
+        self.mu.unlock();
+        return stats_http.formatStatsJson(a, stats, spec, null);
+    }
+};
+
+// ============================================================================
 // Unit Tests (`zig test -lc coordinators/common/afd_client.zig`)
 // ============================================================================
 
@@ -1874,6 +2134,56 @@ test "parseWorkerInfoJson handles valid, null, and extreme fields safely" {
     try std.testing.expectEqual(@as(?i64, 0), snap.wired_limit_mb);
     try std.testing.expectEqual(@as(?i32, 0), snap.low_power_mode);
     try std.testing.expectEqualStrings("deadbeef01234567", snap.tuning_sha_buf[0..snap.tuning_sha_len]);
+}
+
+test "Afd3Session openFromEnv returns null when remote_mask is empty and runChunkedMoe compiles" {
+    var st = stats_http.GlobalStats.initWithDefaults(.{});
+    const res = try Afd3Session.openFromEnv(std.testing.allocator, .{
+        .tag = "test-afd",
+        .hidden = 16,
+        .topk = 2,
+        .total_layers = 4,
+        .local_mask = 0xF,
+        .remote_mask = 0,
+    }, &st);
+    try std.testing.expect(res == null);
+
+    var slot: Afd3SessionSlot = .{};
+    const json = try slot.formatStatsJson(std.testing.allocator, &st, .{
+        .style = .standard,
+        .model_name = "test-model",
+        .drafter_label = "none",
+        .include_local_mask = true,
+    });
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"active\":false") != null);
+
+    // Force semantic analysis of `Afd3Session.runChunkedMoe` (including i32->u8 wire pointer cast).
+    const Dummy = struct {
+        called: bool = false,
+        fn run(self: *@This()) !void {
+            self.called = true;
+        }
+    };
+    var dummy: Dummy = .{};
+    var fake_sess: Afd3Session = .{
+        .a = std.testing.allocator,
+        .inner = undefined,
+        .local_mask = 0,
+        .total_layers = 1,
+        .hidden = 4,
+        .topk = 2,
+        .pingpong = false,
+        .pingpong_min_rows = 2,
+        .overlap_shared = false,
+        .fp8_wire = false,
+    };
+    var ids = [_]i32{ 0, 1 };
+    var wts = [_]f32{ 0.5, 0.5 };
+    var x = [_]u16{ 0, 0, 0, 0 };
+    var y = [_]u16{ 0, 0, 0, 0 };
+    try fake_sess.runChunkedMoe(&st, 0, 0, false, &ids, &wts, &x, &y, &dummy, Dummy.run);
+    try std.testing.expect(dummy.called);
 }
 
 test "parseLayerMask supports hex, ranges, and rejects out-of-range or malformed specs" {

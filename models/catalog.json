@@ -3,12 +3,10 @@
   "anchor_receipts": {
     "deepseek_v41": [
       "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
-      "benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json",
       "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json"
     ],
     "qwen4_fp8": [
-      "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
-      "benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json"
+      "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json"
     ],
     "qwen4_bf16": [
       "benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json"
@@ -21,10 +19,6 @@
       "benchmarks/receipts/nemotron3_super_nvfp4_sim5090_m5ultra96.json",
       "benchmarks/receipts/nemotron3_super_nvfp4_sim2x5090_m5ultra96.json"
     ],
-    "inkling2_mini": [
-      "benchmarks/receipts/inkling2_mini_nvfp4_sim5090_m5ultra96.json",
-      "benchmarks/receipts/inkling2_mini_nvfp4_1x6000_m5ultra96_1m.json"
-    ],
     "inkling2_small": [
       "benchmarks/receipts/inkling2_small_nvfp4_sim5090_m5ultra512.json",
       "benchmarks/receipts/inkling2_small_nvfp4_2x6000_2xm5ultra256_rdma.json"
@@ -32,6 +26,14 @@
     "ergo_1_1t": [
       "benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json",
       "benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json"
+    ],
+    "hy4_flash": [
+      "benchmarks/receipts/hy4_flash_fp8_sim5090_m5ultra256.json",
+      "benchmarks/receipts/hy4_flash_fp8_1x6000_m5max128.json"
+    ],
+    "glm53_flash": [
+      "benchmarks/receipts/glm53_flash_fp8_sim5090_m5ultra512.json",
+      "benchmarks/receipts/glm53_flash_fp8_1x6000_m5ultra512.json"
     ]
   },
   "release": {
@@ -131,9 +133,12 @@
       "coordinators/common/common.zig",
       "coordinators/common/adaptive_draft.zig",
       "coordinators/common/afd_client.zig",
+      "coordinators/common/afd_pipeline.zig",
+      "coordinators/common/cuda_segment_graph.zig",
       "coordinators/common/stats_http.zig",
       "cuda/afd_client.h",
       "cuda/afd_model_spec.h",
+      "cuda/segment_graph.cuh",
       "cuda/zstd_wire.h",
       "metal/wire_safety.zig",
       "metal/tuning_loader.zig",
@@ -142,7 +147,9 @@
       "metal/common/tuning.zig",
       "cuda/tuning_table.cuh",
       "third_party/TENSORFOLD_PIN",
-      "patches/0001-tensorfold-afd-core.patch"
+      "patches/0001-tensorfold-afd-core.patch",
+      "coordinators/common/kv_paged.zig",
+      "cuda/kv_paged_batch.cuh"
     ],
     "mxfp4": [
       "build.zig",
@@ -335,6 +342,29 @@
       "coordinators/qwen4/snapshot.zig",
       "coordinators/qwen4/state.zig",
       "coordinators/qwen4/weights.zig",
+      "coordinators/hy4_flash/fp8/afd_policy.zig",
+      "coordinators/hy4_flash/fp8/cuda_afd.zig",
+      "coordinators/hy4_flash/fp8/forward.zig",
+      "coordinators/hy4_flash/fp8/layer.zig",
+      "coordinators/hy4_flash/fp8/mlp.zig",
+      "coordinators/hy4_flash/fp8/model.zig",
+      "coordinators/hy4_flash/fp8/native.zig",
+      "coordinators/hy4_flash/fp8/root.zig",
+      "coordinators/hy4_flash/fp8/weights.zig",
+      "coordinators/glm53_flash/afd_policy.zig",
+      "coordinators/glm53_flash/cuda.zig",
+      "coordinators/glm53_flash/cuda_afd.zig",
+      "coordinators/glm53_flash/cuda_engine.zig",
+      "coordinators/glm53_flash/cuda_experts.zig",
+      "coordinators/glm53_flash/cuda_formats.zig",
+      "coordinators/glm53_flash/cuda_forward.zig",
+      "coordinators/glm53_flash/cuda_fp8pb.zig",
+      "coordinators/glm53_flash/cuda_mlp.zig",
+      "coordinators/glm53_flash/cuda_moe.zig",
+      "coordinators/glm53_flash/cuda_native.zig",
+      "coordinators/glm53_flash/cuda_native_place.zig",
+      "coordinators/glm53_flash/cuda_weights.zig",
+      "cuda/afd_moe_ops.cu",
       "coordinators/native_cuda_dispatch.zig",
       "coordinators/native_metal_dispatch.zig"
     ],
@@ -400,12 +430,35 @@
     "numerics": [
       "build.zig",
       "coordinators/common/afd_client.zig",
+      "coordinators/common/kv_paged.zig",
       "coordinators/deepseek_v41/backend.zig",
       "coordinators/deepseek_v41/c_abi.zig",
       "coordinators/ergo/backend.zig",
       "coordinators/ergo/c_abi.zig",
       "coordinators/ergo/cuda_afd.zig",
       "coordinators/ergo/dspark_adaptive.zig",
+      "coordinators/glm53_flash/afd_policy.zig",
+      "coordinators/glm53_flash/cuda.zig",
+      "coordinators/glm53_flash/cuda_afd.zig",
+      "coordinators/glm53_flash/cuda_engine.zig",
+      "coordinators/glm53_flash/cuda_experts.zig",
+      "coordinators/glm53_flash/cuda_formats.zig",
+      "coordinators/glm53_flash/cuda_forward.zig",
+      "coordinators/glm53_flash/cuda_fp8pb.zig",
+      "coordinators/glm53_flash/cuda_mlp.zig",
+      "coordinators/glm53_flash/cuda_moe.zig",
+      "coordinators/glm53_flash/cuda_native.zig",
+      "coordinators/glm53_flash/cuda_native_place.zig",
+      "coordinators/glm53_flash/cuda_weights.zig",
+      "coordinators/hy4_flash/fp8/afd_policy.zig",
+      "coordinators/hy4_flash/fp8/cuda_afd.zig",
+      "coordinators/hy4_flash/fp8/forward.zig",
+      "coordinators/hy4_flash/fp8/layer.zig",
+      "coordinators/hy4_flash/fp8/mlp.zig",
+      "coordinators/hy4_flash/fp8/model.zig",
+      "coordinators/hy4_flash/fp8/native.zig",
+      "coordinators/hy4_flash/fp8/root.zig",
+      "coordinators/hy4_flash/fp8/weights.zig",
       "coordinators/inkling2/cuda_afd.zig",
       "coordinators/inkling2/cuda_afd_helpers.zig",
       "coordinators/inkling2/cuda_disk.zig",
@@ -551,12 +604,16 @@
     ],
     "performance": [
       "coordinators/common/adaptive_draft.zig",
+      "coordinators/common/afd_pipeline.zig",
       "coordinators/common/common.zig",
+      "coordinators/common/cuda_segment_graph.zig",
       "coordinators/common/stats_http.zig",
       "coordinators/deepseek_v41/cuda_afd.zig",
       "coordinators/deepseek_v41/dspark_adaptive.zig",
       "coordinators/qwen4/cuda_prof.zig",
       "coordinators/qwen4/qwen4_tuning_host.cpp",
+      "cuda/kv_paged_batch.cuh",
+      "cuda/segment_graph.cuh",
       "cuda/zstd_wire.h",
       "metal/common/auth.zig",
       "metal/common/hop_opt.zig",
@@ -613,7 +670,7 @@
         "mode": "dspark",
         "block": 7,
         "verify_width": 5,
-        "expected_accept": 3.6,
+        "expected_accept": 3.85,
         "accept_band_pct": 15.0,
         "batch_speculative": true,
         "gib": 3.45,
@@ -645,8 +702,7 @@
       "default_wire_format": "bf16",
       "measured_receipts": [
         "benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
-        "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
-        "benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json"
+        "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json"
       ]
     },
     {
@@ -799,7 +855,7 @@
         "mode": "mtp",
         "block": 4,
         "verify_width": 5,
-        "expected_accept": 3.8,
+        "expected_accept": 3.9,
         "accept_band_pct": 15.0,
         "batch_speculative": true,
         "gib": 1.5,
@@ -1009,8 +1065,7 @@
       "public_release": "0.2.0",
       "default_wire_format": "bf16",
       "measured_receipts": [
-        "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
-        "benchmarks/receipts/qwen4_35b_fp8_sim5090_m5max128.json"
+        "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json"
       ]
     },
     {
@@ -1122,7 +1177,7 @@
     },
     {
       "slug": "inkling2-mini-nvfp4",
-      "name": "Inkling-2-Mini (NVFP4 3-Pass Looped + 3L MTP, 1M Context)",
+      "name": "Inkling-2-Mini (NVFP4 3-Pass Looped + 3L DSpark, 1M Context)",
       "upstream_repo": "thinkingmachines/Inkling-2-Mini",
       "quant": "NVFP4",
       "quant_family": "nvfp4",
@@ -1151,7 +1206,7 @@
       "standalone_gpu_min_gib": 24.0,
       "standalone_mac_min_gib": 32.0,
       "drafter": {
-        "name": "MTP-3L",
+        "name": "3L DSpark",
         "repo": "thinkingmachines/Inkling-2-Mini",
         "block": 8,
         "gib": 0.62,
@@ -1233,7 +1288,7 @@
     },
     {
       "slug": "inkling2-small-nvfp4",
-      "name": "Inkling-2-Small (NVFP4 + 8L MXFP8 + 5L MTP, 1M Context)",
+      "name": "Inkling-2-Small (NVFP4 + 8L MXFP8 + 5L DSpark, 1M Context)",
       "upstream_repo": "thinkingmachines/Inkling-2-Small",
       "quant": "NVFP4",
       "quant_family": "nvfp4",
@@ -1257,7 +1312,7 @@
       "default_local_layers": 22,
       "supports_local_layer_mask": true,
       "drafter": {
-        "name": "MTP-5L",
+        "name": "5L DSpark",
         "repo": "thinkingmachines/Inkling-2-Small",
         "block": 8,
         "gib": 3.19,
@@ -1414,6 +1469,248 @@
         "benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json",
         "benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json"
       ]
+    },
+    {
+      "slug": "hy4-flash-fp8",
+      "name": "Tencent/Hy4-flash (Official FP8 Block-128 + NVMe Engram + DFly2)",
+      "upstream_repo": "tencent/Hy4-flash-FP8",
+      "quant": "FP8-B128",
+      "quant_family": "fp8",
+      "fp4_mode": "fp8",
+      "metal_worker": "hybridafd-metal-mxfp4",
+      "cuda_targets": [
+        "sm_120",
+        "sm_121"
+      ],
+      "hardware_tiers": [
+        "creator",
+        "workstation"
+      ],
+      "layers": 42,
+      "total_gib": 267.4,
+      "per_layer_gib": 3.38,
+      "base_coord_gib": 17.5,
+      "engram_gib": 118.0,
+      "supports_mac_engram": false,
+      "min_local_layers": 1,
+      "max_local_layers": 41,
+      "default_local_layers": 8,
+      "drafter": null,
+      "bundled_drafter": {
+        "name": "DFly2",
+        "repo": "tencent/Hy4-flash-FP8",
+        "mode": "dfly2",
+        "block": 5,
+        "verify_width": 6,
+        "expected_accept": 3.4,
+        "accept_band_pct": 15.0,
+        "batch_speculative": true,
+        "gib": 1.8,
+        "bundled": true
+      },
+      "optional_drafters": [
+        {
+          "id": "dfly2-b6",
+          "name": "DFly2-B6",
+          "hf_repo": "AngelSlim/Hy4-flash-DFly2-B6",
+          "hf_revision": "91d837cf0f63738415139af749ae3e6b5dc7f3b6",
+          "allow_patterns": [
+            "config.json",
+            "model.safetensors"
+          ],
+          "vram_gib": 1.6,
+          "base_vram_gib": 1.2,
+          "per_slot_vram_gib": 0.02,
+          "default_depth": 6,
+          "third_party": false
+        }
+      ],
+      "placement_policy": "prefix",
+      "bitwidth_profile": {
+        "dense_prefix": [
+          0
+        ],
+        "low_bit_layers": [],
+        "low_bit_gib": 0.0,
+        "high_bit_gib": 3.38
+      },
+      "shard_layout": "per_layer",
+      "min_rtx_gib": 32.0,
+      "min_mac_gib": 128.0,
+      "min_host_ram_gib": 32.0,
+      "min_link_gbps": 10.0,
+      "default_context": 32768,
+      "default_slots": 4,
+      "kv_gib_per_131k_slot": 1.93,
+      "architecture": {
+        "model_type": "hy_v4_flash",
+        "total_backbone_layers": 42,
+        "dense_layers": 1,
+        "moe_layers": 41,
+        "hidden_size": 3072,
+        "routed_expert_hidden_size": 1536,
+        "moe_latent_size": 1536,
+        "moe_intermediate_size": 1536,
+        "shared_intermediate_size": 1536,
+        "intermediate_size": 13824,
+        "num_experts": 512,
+        "num_experts_per_tok": 16,
+        "num_attention_heads": 32,
+        "kv_lora_rank": 512,
+        "q_lora_rank": 1024,
+        "vocab_size": 120832,
+        "hc_streams": 4,
+        "engram_layer_ids": [
+          2,
+          12,
+          22,
+          32
+        ],
+        "max_context_tokens": 1048576
+      },
+      "mac_512gb": {
+        "mac_wired_cap_gib": 440.0,
+        "min_rtx_gib": 32.0,
+        "min_local_layers": 1,
+        "max_context_tokens": 524288,
+        "max_slots": 32
+      },
+      "golden_shas": {
+        "quicksort-raw": "fd66800858c19fad",
+        "rust-reverse-words": "6fc075e2672c4836",
+        "multiply-17-23": "e4c88f2d7a8e42a9",
+        "js-debounce-raw": "2eeb11b0ecf666cf",
+        "linear-equation": "7a2409a9f8176070",
+        "sql-left-join": "88f770afa7cfeae0",
+        "fishing-village": "50317fde222a3ba9"
+      },
+      "lab_only": false,
+      "public_release": "0.3.0",
+      "default_wire_format": "bf16",
+      "measured_receipts": [
+        "benchmarks/receipts/hy4_flash_fp8_sim5090_m5ultra256.json",
+        "benchmarks/receipts/hy4_flash_fp8_1x6000_m5max128.json"
+      ],
+      "paged_kv": true
+    },
+    {
+      "slug": "glm-5.3-flash-fp8",
+      "name": "zai-org/GLM-5.3-Flash (Official FP8 Block-128 + DFlash2/MTP-1)",
+      "upstream_repo": "zai-org/GLM-5.3-Flash",
+      "quant": "FP8-B128",
+      "quant_family": "fp8",
+      "fp4_mode": "fp8",
+      "metal_worker": "hybridafd-metal-mxfp4",
+      "cuda_targets": [
+        "sm_120",
+        "sm_121"
+      ],
+      "hardware_tiers": [
+        "creator",
+        "workstation"
+      ],
+      "layers": 45,
+      "total_gib": 305.8,
+      "per_layer_gib": 6.75,
+      "base_coord_gib": 27.9,
+      "engram_gib": 0.0,
+      "min_local_layers": 3,
+      "max_local_layers": 44,
+      "default_local_layers": 10,
+      "drafter": null,
+      "bundled_drafter": {
+        "name": "5L DFlash2 / MTP-1",
+        "repo": "zai-org/GLM-5.3-Flash",
+        "mode": "mtp1",
+        "block": 1,
+        "verify_width": 2,
+        "expected_accept": 1.75,
+        "accept_band_pct": 12.0,
+        "batch_speculative": false,
+        "gib": 0.0,
+        "bundled": true
+      },
+      "optional_drafters": [
+        {
+          "id": "dflash2",
+          "name": "5L DFlash2 (block=8)",
+          "hf_repo": "AngelSlim/GLM-5.3-Flash-DFly2-B6",
+          "hf_revision": "041cb51a83c589b6aa5bf2c5052f91ee7d60240e",
+          "allow_patterns": [
+            "config.json",
+            "model.safetensors.index.json",
+            "*.safetensors"
+          ],
+          "vram_gib": 0.93,
+          "base_vram_gib": 0.93,
+          "per_slot_vram_gib": 0.02,
+          "default_depth": 8,
+          "third_party": false
+        }
+      ],
+      "placement_policy": "prefix",
+      "bitwidth_profile": {
+        "dense_prefix": [
+          0,
+          1,
+          2
+        ],
+        "low_bit_layers": [],
+        "low_bit_gib": 0.0,
+        "high_bit_gib": 6.75
+      },
+      "shard_layout": "per_layer",
+      "min_rtx_gib": 32.0,
+      "min_mac_gib": 256.0,
+      "min_host_ram_gib": 32.0,
+      "min_link_gbps": 10.0,
+      "default_context": 32768,
+      "default_slots": 4,
+      "kv_gib_per_131k_slot": 1.83,
+      "architecture": {
+        "model_type": "glm5_next",
+        "total_backbone_layers": 45,
+        "dense_layers": 3,
+        "moe_layers": 42,
+        "kda_layers": 34,
+        "attention_layers": 11,
+        "hidden_size": 4096,
+        "moe_intermediate_size": 2048,
+        "shared_intermediate_size": 2048,
+        "intermediate_size": 12288,
+        "num_experts": 288,
+        "num_experts_per_tok": 8,
+        "num_attention_heads": 64,
+        "kv_lora_rank": 512,
+        "q_lora_rank": 1536,
+        "vocab_size": 154880,
+        "hc_streams": 4,
+        "max_context_tokens": 1048576
+      },
+      "mac_512gb": {
+        "mac_wired_cap_gib": 440.0,
+        "min_rtx_gib": 32.0,
+        "min_local_layers": 3,
+        "max_context_tokens": 524288,
+        "max_slots": 32
+      },
+      "golden_shas": {
+        "quicksort-raw": "8bc4ecf509912da1",
+        "rust-reverse-words": "1f9b5f8c0860d464",
+        "multiply-17-23": "cdb3915e9132bfd7",
+        "js-debounce-raw": "5561f4e9047a7ca3",
+        "linear-equation": "b99d5066e4da5c4c",
+        "sql-left-join": "edd36a23a3a249d5",
+        "fishing-village": "d362847b70cb5726"
+      },
+      "lab_only": false,
+      "public_release": "0.3.0",
+      "default_wire_format": "bf16",
+      "measured_receipts": [
+        "benchmarks/receipts/glm53_flash_fp8_sim5090_m5ultra512.json",
+        "benchmarks/receipts/glm53_flash_fp8_1x6000_m5ultra512.json"
+      ],
+      "paged_kv": true
     }
   ]
 }
