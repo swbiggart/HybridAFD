@@ -45,7 +45,7 @@ sudo sysctl iogpu.wired_limit_mb=0
 
 ```bash
 # Prebuilt binaries:
-python3 scripts/fetch_binaries.py --version v0.2.1
+python3 scripts/fetch_binaries.py --version v0.3.0
 
 # Or build from source (requires git clone --recurse-submodules):
 bash scripts/build_mac.sh
@@ -69,7 +69,7 @@ bash scripts/build_mac.sh
 
 ## 3. Linux GPU Coordinator Setup
 
-### 3.1 Supported GPUs (`v0.2.1`)
+### 3.1 Supported GPUs (`v0.3.0`)
 
 - **`x86_64` NVIDIA Blackwell (`sm_120`):** `1×` or `2×` RTX PRO 6000 Blackwell (`96 GiB` each), `1×` RTX 5090 (`32 GiB`, verified via `31.8 GiB` SIM cap).
 - **`aarch64` NVIDIA Blackwell (`sm_121`):** `2×` DGX Spark GB10 (`243.4 GiB` usable / `256 GB` nominal combined unified memory over 400G RoCEv2 TP=2).
@@ -78,7 +78,7 @@ bash scripts/build_mac.sh
 
 - **Prebuilt Linux release tarballs (`scripts/fetch_binaries.py`):** Require **Ubuntu `24.04+` (`glibc >= 2.38`)**, **NVIDIA Blackwell driver**, **CUDA `13.3` runtime**, and **`libnccl2`**, plus Python `3.9+` and `hf` CLI.
 - **Native source build (`scripts/build_cuda.sh`):** Requires `git clone --recurse-submodules`, CUDA `13.3` (or CUDA `13.0+` on DGX Spark `aarch64`), Zig `0.17.0`, Python `3.9+`, and `hf` CLI. **`libnccl2` / `libnccl-dev` is optional for source builds** — `scripts/build_cuda.sh` auto-detects and compiles with `-DHYBRIDAFD_NO_NCCL` when absent.
-- **Prebuilt multi-arch Docker image:** Pull `ghcr.io/swbiggart/hybridafd:0.2.1` (`linux/amd64` RTX `sm_120` + `linux/arm64` DGX Spark `sm_121`) via Docker + NVIDIA Container Toolkit, or build locally from `docker/Dockerfile` and `docker/docker-compose.yml` (`--recurse-submodules` checkout).
+- **Prebuilt multi-arch Docker image:** Pull `ghcr.io/swbiggart/hybridafd:0.3.0` (`linux/amd64` RTX `sm_120` + `linux/arm64` DGX Spark `sm_121`) via Docker + NVIDIA Container Toolkit, or build locally from `docker/Dockerfile` and `docker/docker-compose.yml` (`--recurse-submodules` checkout).
 
 ### 3.3 Host RAM & Engram Offload (`--engram-offload`)
 
