@@ -28,7 +28,7 @@ pub fn Engine(comptime G: type) type {
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
         pub const Slot = struct { state: State, last: B.Buffer, mtp: ?MtpType.Slot = null, dflash2: ?DFlash2Type.Slot = null, leased: bool = false, has_logits: bool = false };
-        const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
+        const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, kv_pool, slots };
         a: std.mem.Allocator,
         backend: *B,
         o: admission.Options,
@@ -43,10 +43,18 @@ pub fn Engine(comptime G: type) type {
         dflash2: ?DFlash2Type = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         scratch: Scratch = undefined,
+        kv_pool: ?*State.KvPoolType = null,
         plan: admission.Plan = undefined,
         slots: []Slot = undefined,
         created: usize = 0,
         failed: std.atomic.Value(bool) = .init(false),
+
+        pub fn syncKvTelemetry(e: *const Self) void {
+            if (e.kv_pool) |kp| {
+                const t = kp.telemetry();
+                @import("cuda_afd.zig").global_stats.setKvPoolStats(t.pages_used, t.pages_total, t.prefix_shared_pages);
+            }
+        }
         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
             try b.drain();
@@ -136,10 +144,54 @@ pub fn Engine(comptime G: type) type {
             if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             e.scratch = try Scratch.open(b, e.plan.scratch, e.plan.scratch);
             e.stage = .scratch;
+            // Build fused pack projections BEFORE allocating the greedy D26 KV page pool so
+            // `--no-drafts`, MTP-1, and DFlash2 all share the exact same fused projection state
+            // (preserving 1M-context ON == OFF bit-exact parity) without starving fused packs.
+            var packed_bytes: u64 = 0;
+            if (comptime @hasDecl(G, "prepareFusedPack")) {
+                var draft_reserve: u64 = 0;
+                if (comptime HasMtp) {
+                    const mtp_mod = @import("cuda_mtp.zig");
+                    if (!load_mtp and mtp_mod.hasWeights(&e.reader, &e.c)) {
+                        const mtp_extra = mtp_mod.totalExtraBytes(&e.c, o.capacity, o.streams);
+                        const loaded_extra: u64 = if (load_dflash2) @import("cuda_dflash2.zig").totalExtraBytesFor(G.kind, o.streams) else 0;
+                        draft_reserve = mtp_extra -| loaded_extra;
+                    }
+                }
+                e.gpu.prepareFusedPack(&e.model, draft_reserve);
+                if (comptime @hasDecl(G, "packedProjBytes")) {
+                    packed_bytes = e.gpu.packedProjBytes();
+                }
+            }
+            // D26: Allocate ONE shared growing KV page pool + ONE fixed page-table buffer at startup.
+            if (e.plan.kv_pool_pages > 0) {
+                const page_b: u64 = @max(@as(u64, 1), @as(u64, e.plan.kv_page_bytes));
+                const trim_pages: usize = @intCast((packed_bytes + page_b - 1) / page_b);
+                const min_pages: usize = @max(@as(usize, 1), (o.capacity + e.plan.kv_page_tokens - 1) / e.plan.kv_page_tokens);
+                const pool_pages: usize = if (e.plan.kv_pool_pages > trim_pages + min_pages)
+                    e.plan.kv_pool_pages - trim_pages
+                else
+                    @max(@min(e.plan.kv_pool_pages, min_pages), e.plan.kv_pool_pages -| trim_pages);
+                e.plan.kv_pool_pages = pool_pages;
+                e.plan.kv_pool_bytes = @as(u64, pool_pages) * e.plan.kv_page_bytes;
+                e.kv_pool = try State.KvPoolType.init(a, b, &e.c, o.streams, o.capacity, pool_pages);
+                e.stage = .kv_pool;
+                std.log.info("qwen4_kv_pool: startup pool pages={d} ({d} tok/page, {d:.2} GiB backing, {d:.1} KiB tables, {d} slots, fixed base pointers)", .{
+                    e.plan.kv_pool_pages,
+                    e.plan.kv_page_tokens,
+                    @as(f64, @floatFromInt(e.plan.kv_pool_bytes)) / 1073741824.0,
+                    @as(f64, @floatFromInt(e.plan.kv_table_bytes)) / 1024.0,
+                    o.streams,
+                });
+                e.syncKvTelemetry();
+            }
             e.slots = try a.alloc(Slot, o.streams);
             e.stage = .slots;
-            for (e.slots) |*slot| {
-                var state = try State.open(a, b, &e.c, o.capacity, o.window, e.plan.state);
+            for (e.slots, 0..) |*slot, slot_idx| {
+                var state = if (e.kv_pool) |kp|
+                    try State.openPaged(a, b, &e.c, kp, slot_idx, o.capacity, o.window, e.plan.state)
+                else
+                    try State.open(a, b, &e.c, o.capacity, o.window, e.plan.state);
                 const last = b.allocate(e.plan.last_logits) catch |err| {
                     state.deinitDrained();
                     return err;
@@ -170,18 +222,6 @@ pub fn Engine(comptime G: type) type {
                 slot.* = .{ .state = state, .last = last, .mtp = mtp_slot, .dflash2 = df_slot };
                 e.created += 1;
             }
-            if (comptime @hasDecl(G, "prepareFusedPack")) {
-                var draft_reserve: u64 = 0;
-                if (comptime HasMtp) {
-                    const mtp_mod = @import("cuda_mtp.zig");
-                    if (!load_mtp and mtp_mod.hasWeights(&e.reader, &e.c)) {
-                        const mtp_extra = mtp_mod.totalExtraBytes(&e.c, o.capacity, o.streams);
-                        const loaded_extra: u64 = if (load_dflash2) @import("cuda_dflash2.zig").totalExtraBytesFor(G.kind, o.streams) else 0;
-                        draft_reserve = mtp_extra -| loaded_extra;
-                    }
-                }
-                e.gpu.prepareFusedPack(&e.model, draft_reserve);
-            }
             return e;
         }
         fn atLeast(e: *const Self, stage: Stage) bool {
@@ -201,6 +241,10 @@ pub fn Engine(comptime G: type) type {
                     slot.state.deinitDrained();
                 }
                 e.a.free(e.slots);
+            }
+            if (e.kv_pool) |kp| {
+                kp.deinit();
+                e.kv_pool = null;
             }
             if (comptime HasDFlash2) {
                 if (e.dflash2) |*df| df.deinit();
@@ -301,6 +345,13 @@ pub fn Engine(comptime G: type) type {
                     try e.gpu.ensureGdnWyScratch(count);
                 }
             }
+            // D26: reserve/CoW paged KV before entering the fatal GPU command-buffer boundary so
+            // `error.LaneMemory` returns cleanly to the caller without failing the engine.
+            for (items) |item| {
+                if (item.state.paged) |pb| {
+                    try pb.pool.ensureWritable(pb.slot, item.state.pos, item.state.pos + item.tokens.len);
+                }
+            }
             e.gpu.begin() catch |err| {
                 e.fail();
                 return err;
@@ -320,6 +371,7 @@ pub fn Engine(comptime G: type) type {
             if (comptime @hasField(G, "prof")) e.gpu.prof.beginStep(count, prefill);
             try e.scratch.rewind(0);
             if (prefill) try batch.beginPrefill() else try batch.begin();
+            e.syncKvTelemetry();
             const OpsType = @import("gpu_ops.zig").Ops(G);
             if (comptime G.kind == .cuda and @hasDecl(G, "ensureGraphBuffers") and @hasDecl(G, "canCaptureDecodeGraph") and @hasDecl(G, "CudaApi")) {
                 const can_graph = !prefill and e.trace == null and !e.gpu.prof.active and
@@ -722,12 +774,14 @@ pub fn Engine(comptime G: type) type {
                 e.fail();
                 return err;
             };
+            e.syncKvTelemetry();
             if (!all) slot.has_logits = false;
         }
         /// Releasing a stream retains its stable allocation for another request; teardown alone frees device storage.
         pub fn release(e: *Self, slot: *Slot) !void {
             _ = try e.own(&slot.state);
             if (slot.state.rows != 0) try e.keep(slot, 0);
+            if (slot.state.paged) |pb| pb.pool.releaseSlot(pb.slot);
             if (comptime HasDFlash2) {
                 if (e.dflash2) |*df| {
                     if (comptime @hasField(@TypeOf(df.*), "ctrl")) {
@@ -737,6 +791,7 @@ pub fn Engine(comptime G: type) type {
             }
             slot.leased = false;
             slot.has_logits = false;
+            e.syncKvTelemetry();
         }
         pub const NoDraw = struct {
             pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}

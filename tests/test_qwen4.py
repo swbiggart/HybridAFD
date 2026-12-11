@@ -135,7 +135,6 @@ class TestQwen4Support(unittest.TestCase):
         parser = build_parser()
         for preset_name in (
             "1x-rtx5090-48g-qwen4-fp8",
-            "1x-rtx5090-128g-qwen4-fp8",
             "1x-rtx6000-512g-qwen4-bf16-2x1m",
         ):
             args = parser.parse_args(["plan", "--preset", preset_name])

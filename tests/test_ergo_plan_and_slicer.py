@@ -342,7 +342,7 @@ class TestErgoCatalogAndPlanner(unittest.TestCase):
         self.assertEqual(s1["split"]["remote_layers"], 48)
         self.assertEqual(s1["split"]["engram_host_ram_gib"], 0.0)
         self.assertEqual(s1["performance"]["source"], "measured")
-        self.assertAlmostEqual(s1["performance"]["tok_s"], 32.4, places=2)
+        self.assertAlmostEqual(s1["performance"]["tok_s"], 33.5, places=2)
         self.assertEqual(
             s1["performance"]["receipt"],
             "benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json",

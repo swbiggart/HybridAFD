@@ -439,12 +439,33 @@ pub const GlobalStats = struct {
     cuda_tuning_loaded: std.atomic.Value(bool) = .init(false),
     cuda_gemv_bf16_nw: std.atomic.Value(u32) = .init(4),
 
+    // Shared Inter-RPC CUDA Segment Graph counters (H4 / D28)
+    seg_graph_enabled: std.atomic.Value(bool) = .init(false),
+    seg_graph_pdl_enabled: std.atomic.Value(bool) = .init(false),
+    seg_graph_captures: std.atomic.Value(u64) = .init(0),
+    seg_graph_hits: std.atomic.Value(u64) = .init(0),
+    seg_graph_misses: std.atomic.Value(u64) = .init(0),
+    seg_graph_replays: std.atomic.Value(u64) = .init(0),
+    seg_graph_invalidations: std.atomic.Value(u64) = .init(0),
+    seg_graph_evictions: std.atomic.Value(u64) = .init(0),
+    seg_graph_capture_failures: std.atomic.Value(u64) = .init(0),
+
     worker_swap_used_mb_x100: std.atomic.Value(i64) = .init(-1),
     worker_mac_wired_gib_x1000: std.atomic.Value(i64) = .init(-1),
     worker_wired_limit_mb: std.atomic.Value(i64) = .init(-1),
     worker_low_power_mode: std.atomic.Value(i32) = .init(-1),
     worker_tuning_sha_buf: [64]u8 = @splat(0),
     worker_tuning_sha_len: std.atomic.Value(usize) = .init(0),
+
+    kv_pages_used: std.atomic.Value(u64) = .init(0),
+    kv_pages_total: std.atomic.Value(u64) = .init(0),
+    kv_prefix_shared_pages: std.atomic.Value(u64) = .init(0),
+
+    pub fn setKvPoolStats(self: *GlobalStats, used: u64, total: u64, prefix_shared: u64) void {
+        self.kv_pages_used.store(used, .release);
+        self.kv_pages_total.store(total, .release);
+        self.kv_prefix_shared_pages.store(prefix_shared, .release);
+    }
 
     pub fn initWithDefaults(defaults: GlobalStatsDefaults) GlobalStats {
         return .{
@@ -505,6 +526,39 @@ pub const GlobalStats = struct {
         self.cuda_gemv_bf16_nw.store(gemv_bf16_nw, .release);
     }
 
+    pub fn setSegmentGraphState(self: *GlobalStats, enabled: bool, pdl_enabled: bool) void {
+        self.seg_graph_enabled.store(enabled, .release);
+        self.seg_graph_pdl_enabled.store(pdl_enabled, .release);
+    }
+
+    pub fn recordSegmentGraphCapture(self: *GlobalStats) void {
+        _ = self.seg_graph_captures.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordSegmentGraphHit(self: *GlobalStats) void {
+        _ = self.seg_graph_hits.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordSegmentGraphMiss(self: *GlobalStats) void {
+        _ = self.seg_graph_misses.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordSegmentGraphReplay(self: *GlobalStats) void {
+        _ = self.seg_graph_replays.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordSegmentGraphInvalidation(self: *GlobalStats) void {
+        _ = self.seg_graph_invalidations.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordSegmentGraphEviction(self: *GlobalStats) void {
+        _ = self.seg_graph_evictions.fetchAdd(1, .monotonic);
+    }
+
+    pub fn recordSegmentGraphCaptureFailure(self: *GlobalStats) void {
+        _ = self.seg_graph_capture_failures.fetchAdd(1, .monotonic);
+    }
+
     pub fn recordRpc(
         self: *GlobalStats,
         n_rows: usize,
@@ -559,6 +613,13 @@ pub const GlobalStats = struct {
         self.dflash_sum_k.store(0, .release);
         self.dflash_last_k.store(0, .release);
         self.dflash_rounds.store(0, .release);
+        self.seg_graph_captures.store(0, .release);
+        self.seg_graph_hits.store(0, .release);
+        self.seg_graph_misses.store(0, .release);
+        self.seg_graph_replays.store(0, .release);
+        self.seg_graph_invalidations.store(0, .release);
+        self.seg_graph_evictions.store(0, .release);
+        self.seg_graph_capture_failures.store(0, .release);
         for (&self.buckets) |*bk| {
             bk.calls.store(0, .release);
             bk.rows.store(0, .release);
@@ -614,6 +675,25 @@ pub fn formatWorkerInfoJson(
         buf,
         "{{\"mac_wired_gib\":{d:.3},\"swap_used_mb\":{s},\"low_power_mode\":{s},\"wired_limit_mb\":{s},\"tuning_sha256\":\"{s}\"}}",
         .{ mac_wired_gib, swap_json, lpm_json, wl_json, tuning_sha },
+    ) catch "{}";
+}
+
+/// Format the canonical `cuda_segment_graphs` JSON object for `/afd_stats`.
+pub fn formatSegmentGraphJson(buf: []u8, s: *const GlobalStats) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "{{\"enabled\":{},\"pdl_enabled\":{},\"captures\":{d},\"hits\":{d},\"misses\":{d},\"replays\":{d},\"invalidations\":{d},\"evictions\":{d},\"capture_failures\":{d}}}",
+        .{
+            s.seg_graph_enabled.load(.acquire),
+            s.seg_graph_pdl_enabled.load(.acquire),
+            s.seg_graph_captures.load(.acquire),
+            s.seg_graph_hits.load(.acquire),
+            s.seg_graph_misses.load(.acquire),
+            s.seg_graph_replays.load(.acquire),
+            s.seg_graph_invalidations.load(.acquire),
+            s.seg_graph_evictions.load(.acquire),
+            s.seg_graph_capture_failures.load(.acquire),
+        },
     ) catch "{}";
 }
 
@@ -726,9 +806,22 @@ pub fn formatStatsJson(
         );
         defer a.free(health_json);
 
+        var seg_graph_buf: [256]u8 = undefined;
+        const seg_graph_json = formatSegmentGraphJson(&seg_graph_buf, s);
+        var kv_part_buf: [128]u8 = undefined;
+        const kv_part = std.fmt.bufPrint(
+            &kv_part_buf,
+            "\"kv_pages_used\":{d},\"kv_pages_total\":{d},\"kv_prefix_shared_pages\":{d},",
+            .{
+                s.kv_pages_used.load(.acquire),
+                s.kv_pages_total.load(.acquire),
+                s.kv_prefix_shared_pages.load(.acquire),
+            },
+        ) catch "";
+
         return std.fmt.allocPrint(
             a,
-            "{{\"stats_schema\":1,\"active\":{},\"family\":\"{s}\",\"execution_topology\":\"{s}\",\"active_drafter\":\"{s}\",\"draft_tokens_proposed\":{d},\"draft_tokens_accepted\":{d},\"dflash_policy\":\"{s}\",\"dflash_avg_k\":{d:.2},\"dflash_last_k\":{d},\"dflash_rounds\":{d},\"quant\":\"{s}\",\"local_layers\":{d},\"remote_layers\":{d},\"local_layer_mask\":\"0x{x}\",\"ple_offload\":\"{s}\",\"ple_bytes\":{d},\"gpu_vram_peak_bytes\":{d},\"host_rss_bytes\":{d},\"gpu_power_w\":null,\"gpu_throttle_reasons\":null,\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"cuda_tuning_loaded\":{},\"cuda_gemv_bf16_nw\":{d},\"calls\":{d},\"rows\":{d},\"avg_net_us\":{d:.2},\"avg_mac_gpu_us\":{d:.2},\"avg_mac_wall_us\":{d:.2},\"row_buckets\":{s},\"worker_info\":{s},\"mac_health\":{s}}}",
+            "{{\"stats_schema\":1,\"active\":{},\"family\":\"{s}\",\"execution_topology\":\"{s}\",\"active_drafter\":\"{s}\",\"draft_tokens_proposed\":{d},\"draft_tokens_accepted\":{d},\"dflash_policy\":\"{s}\",\"dflash_avg_k\":{d:.2},\"dflash_last_k\":{d},\"dflash_rounds\":{d},\"quant\":\"{s}\",\"local_layers\":{d},\"remote_layers\":{d},\"local_layer_mask\":\"0x{x}\",\"ple_offload\":\"{s}\",\"ple_bytes\":{d},\"gpu_vram_peak_bytes\":{d},\"host_rss_bytes\":{d},\"gpu_power_w\":null,\"gpu_throttle_reasons\":null,\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"cuda_tuning_loaded\":{},\"cuda_gemv_bf16_nw\":{d},\"cuda_segment_graphs\":{s},{s}\"calls\":{d},\"rows\":{d},\"avg_net_us\":{d:.2},\"avg_mac_gpu_us\":{d:.2},\"avg_mac_wall_us\":{d:.2},\"row_buckets\":{s},\"worker_info\":{s},\"mac_health\":{s}}}",
             .{
                 s.active.load(.acquire),
                 spec.family_name,
@@ -752,6 +845,8 @@ pub fn formatStatsJson(
                 acc_json,
                 s.cuda_tuning_loaded.load(.acquire),
                 s.cuda_gemv_bf16_nw.load(.acquire),
+                seg_graph_json,
+                kv_part,
                 calls,
                 rows,
                 bucketAvg(net_us, calls),
@@ -830,9 +925,22 @@ pub fn formatStatsJson(
         break :blk std.fmt.bufPrint(&worker_suffix_buf, ",\"worker_info\":{s}", .{wi}) catch "";
     } else "";
 
+    var seg_graph_std_buf: [256]u8 = undefined;
+    const seg_graph_std_json = formatSegmentGraphJson(&seg_graph_std_buf, s);
+    var kv_part_buf: [128]u8 = undefined;
+    const kv_part = std.fmt.bufPrint(
+        &kv_part_buf,
+        "\"kv_pages_used\":{d},\"kv_pages_total\":{d},\"kv_prefix_shared_pages\":{d},",
+        .{
+            s.kv_pages_used.load(.acquire),
+            s.kv_pages_total.load(.acquire),
+            s.kv_prefix_shared_pages.load(.acquire),
+        },
+    ) catch "";
+
     return std.fmt.allocPrint(
         a,
-        "{{\"stats_schema\":1,\"active\":{},\"model\":\"{s}\",{s}\"local_layers\":{d},\"remote_layers\":{d},\"remote_host\":\"{s}\",\"remote_port\":{d},{s}\"pingpong_enabled\":{},\"overlap_shared_enabled\":{},{s}\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},{s}\"rpc_calls\":{d},\"decode_rpc_calls\":{d},\"prefill_rpc_calls\":{d},\"pingpong_calls\":{d},\"rpc_rows\":{d},\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1},\"avg_decode_mac_wall_us\":{d:.1},\"tx_bytes\":{d},\"rx_bytes\":{d},\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_phys_cur_bytes\":{d},\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d}{s}}}",
+        "{{\"stats_schema\":1,\"active\":{},\"model\":\"{s}\",{s}\"local_layers\":{d},\"remote_layers\":{d},\"remote_host\":\"{s}\",\"remote_port\":{d},{s}\"pingpong_enabled\":{},\"overlap_shared_enabled\":{},{s}\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},{s}\"cuda_segment_graphs\":{s},{s}\"rpc_calls\":{d},\"decode_rpc_calls\":{d},\"prefill_rpc_calls\":{d},\"pingpong_calls\":{d},\"rpc_rows\":{d},\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1},\"avg_decode_mac_wall_us\":{d:.1},\"tx_bytes\":{d},\"rx_bytes\":{d},\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_phys_cur_bytes\":{d},\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d}{s}}}",
         .{
             s.active.load(.acquire),
             spec.model_name,
@@ -848,6 +956,8 @@ pub fn formatStatsJson(
             s.fp8_wire_enabled.load(.monotonic),
             s.fp8_wire_calls.load(.monotonic),
             sim32_part,
+            seg_graph_std_json,
+            kv_part,
             calls,
             dec_calls,
             s.prefill_rpc_calls.load(.monotonic),
@@ -971,6 +1081,7 @@ test "formatStatsJson emits valid JSON across standard and bucketed specs" {
     st.setHost("127.0.0.1", 29950);
     st.setDrafterEnabled(true);
     st.recordDraftRound(10, 7);
+    st.setKvPoolStats(18, 64, 6);
     st.recordRpc(1, false, 420, 120, 210, 300);
 
     const s_mask = try formatStatsJson(a, &st, .{
@@ -985,6 +1096,9 @@ test "formatStatsJson emits valid JSON across standard and bucketed specs" {
     defer p1.deinit();
     try std.testing.expectEqual(@as(i64, 1), p1.value.object.get("stats_schema").?.integer);
     try std.testing.expectEqualStrings("0x7", p1.value.object.get("local_mask").?.string);
+    try std.testing.expectEqual(@as(i64, 18), p1.value.object.get("kv_pages_used").?.integer);
+    try std.testing.expectEqual(@as(i64, 64), p1.value.object.get("kv_pages_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), p1.value.object.get("kv_prefix_shared_pages").?.integer);
 
     const s_bucket = try formatStatsJson(a, &st, .{
         .style = .bucketed,
@@ -996,6 +1110,9 @@ test "formatStatsJson emits valid JSON across standard and bucketed specs" {
     try std.testing.expectEqualStrings("synthetic_moe", p2.value.object.get("family").?.string);
     try std.testing.expect(p2.value.object.get("row_buckets") != null);
     try std.testing.expect(p2.value.object.get("mac_health") != null);
+    try std.testing.expectEqual(@as(i64, 18), p2.value.object.get("kv_pages_used").?.integer);
+    try std.testing.expectEqual(@as(i64, 64), p2.value.object.get("kv_pages_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), p2.value.object.get("kv_prefix_shared_pages").?.integer);
 }
 
 test "GlobalStats.initWithDefaults preserves never-initialized /afd_stats fields" {

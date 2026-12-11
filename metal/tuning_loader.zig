@@ -315,8 +315,12 @@ pub const RuntimeModelDims = struct {
             TuningConfig.parseTopLevelJsonUint(text, "num_hidden_layers") orelse 0;
         const latent_sz = TuningConfig.parseTopLevelJsonUint(sub, "moe_latent_size") orelse
             TuningConfig.parseTopLevelJsonUint(text, "moe_latent_size") orelse 0;
+        const routed_hid_sz = TuningConfig.parseTopLevelJsonUint(sub, "routed_expert_hidden_size") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "routed_expert_hidden_size") orelse 0;
         d.hidden = if (latent_sz > 0)
             latent_sz
+        else if (routed_hid_sz > 0)
+            routed_hid_sz
         else
             (TuningConfig.parseTopLevelJsonUint(sub, "hidden_size") orelse
                 TuningConfig.parseTopLevelJsonUint(text, "hidden_size") orelse 0);
@@ -354,8 +358,10 @@ pub const RuntimeModelDims = struct {
         if (parseTopLevelF32(sub, "swiglu_alpha") orelse parseTopLevelF32(text, "swiglu_alpha")) |sa| {
             d.swiglu_alpha = sa;
         }
+        var has_swiglu_limit = false;
         if (parseTopLevelF32(sub, "swiglu_limit") orelse parseTopLevelF32(text, "swiglu_limit")) |sl| {
             d.swiglu_limit = sl;
+            has_swiglu_limit = sl > 0.0;
         }
         if (parseTopLevelF32(sub, "mlp_gate_softcap") orelse parseTopLevelF32(text, "mlp_gate_softcap")) |gc| {
             d.mlp_gate_softcap = gc;
@@ -374,6 +380,18 @@ pub const RuntimeModelDims = struct {
                 var mask: u128 = 0;
                 for (pat, 0..) |ch, idx| {
                     if (idx < 128 and ch == 'E') mask |= (@as(u128, 1) << @intCast(idx));
+                }
+                d.moe_layer_mask = mask;
+            }
+        } else if (TuningConfig.parseTopLevelJsonUint(sub, "first_k_dense_replace") orelse
+            TuningConfig.parseTopLevelJsonUint(text, "first_k_dense_replace")) |dense_k|
+        {
+            if (dense_k > 0 and d.num_layers > dense_k and d.num_layers <= 128) {
+                d.has_layer_pattern = true;
+                var mask: u128 = 0;
+                var li: u32 = dense_k;
+                while (li < d.num_layers) : (li += 1) {
+                    mask |= (@as(u128, 1) << @intCast(li));
                 }
                 d.moe_layer_mask = mask;
             }
@@ -409,14 +427,17 @@ pub const RuntimeModelDims = struct {
             d.act_mode = 4;
             if (d.mlp_gate_softcap <= 0.0) d.mlp_gate_softcap = 4.0;
             if (d.mlp_up_softcap <= 0.0) d.mlp_up_softcap = 25.0;
-        } else if (std.mem.indexOf(u8, mtype, "deepseek") != null and
-            (std.mem.indexOf(u8, text, "engram") != null or std.mem.indexOf(u8, mtype, "v4") != null))
-        {
-            d.act_mode = 1;
-            d.act_limit = if (d.swiglu_limit > 0.0) d.swiglu_limit else 10.0;
         } else if (std.mem.indexOf(u8, mtype, "minimax") != null) {
             d.act_mode = 2;
             d.act_limit = d.swiglu_limit;
+        } else if ((std.mem.indexOf(u8, mtype, "deepseek") != null and
+            (std.mem.indexOf(u8, text, "engram") != null or std.mem.indexOf(u8, mtype, "v4") != null)) or
+            (has_swiglu_limit and (std.mem.indexOf(u8, mtype, "hy_v4") != null or
+                std.mem.indexOf(u8, mtype, "glm5_next") != null or
+                std.mem.indexOf(u8, mtype, "glm_moe_dsa") != null)))
+        {
+            d.act_mode = 1;
+            d.act_limit = if (d.swiglu_limit > 0.0) d.swiglu_limit else 10.0;
         }
         return d;
     }
@@ -528,6 +549,70 @@ test "tuning_loader: RuntimeModelDims depth-scoping ignores nested vision_config
     try std.testing.expectEqual(@as(u32, 248320), dims.vocab_size);
     try std.testing.expect(!dims.no_gate);
     try std.testing.expectEqual(@as(u32, 0), dims.act_mode);
+}
+
+test "tuning_loader: RuntimeModelDims parses Hy4-flash-FP8 LatentMoE and GLM-5.3-Flash configs" {
+    const hy4_cfg =
+        \\{
+        \\  "model_type": "hy_v4_flash",
+        \\  "text_config": {
+        \\    "model_type": "hy_v4_flash",
+        \\    "num_hidden_layers": 42,
+        \\    "first_k_dense_replace": 1,
+        \\    "hidden_size": 3072,
+        \\    "routed_expert_hidden_size": 1536,
+        \\    "moe_intermediate_size": 1536,
+        \\    "n_routed_experts": 512,
+        \\    "num_experts_per_tok": 16,
+        \\    "vocab_size": 120832,
+        \\    "routed_scaling_factor": 3.998,
+        \\    "swiglu_limit": 10.0
+        \\  }
+        \\}
+    ;
+    const h = RuntimeModelDims.parseFromJson(hy4_cfg);
+    try std.testing.expectEqual(@as(u32, 42), h.num_layers);
+    try std.testing.expectEqual(@as(u32, 1536), h.hidden);
+    try std.testing.expectEqual(@as(u32, 1536), h.inter);
+    try std.testing.expectEqual(@as(u32, 512), h.experts);
+    try std.testing.expectEqual(@as(u32, 16), h.topk);
+    try std.testing.expectEqual(@as(u32, 1), h.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), h.act_limit, 1e-6);
+    try std.testing.expect(h.has_layer_pattern);
+    try std.testing.expect(!h.isMoeLayer(0));
+    try std.testing.expect(h.isMoeLayer(1));
+    try std.testing.expect(h.isMoeLayer(41));
+
+    const glm_cfg =
+        \\{
+        \\  "model_type": "glm5_next",
+        \\  "text_config": {
+        \\    "model_type": "glm5_next_text",
+        \\    "num_hidden_layers": 45,
+        \\    "first_k_dense_replace": 3,
+        \\    "hidden_size": 4096,
+        \\    "moe_intermediate_size": 2048,
+        \\    "n_routed_experts": 288,
+        \\    "num_experts_per_tok": 8,
+        \\    "vocab_size": 154880,
+        \\    "routed_scaling_factor": 2.5,
+        \\    "swiglu_limit": 10.0
+        \\  }
+        \\}
+    ;
+    const g = RuntimeModelDims.parseFromJson(glm_cfg);
+    try std.testing.expectEqual(@as(u32, 45), g.num_layers);
+    try std.testing.expectEqual(@as(u32, 4096), g.hidden);
+    try std.testing.expectEqual(@as(u32, 2048), g.inter);
+    try std.testing.expectEqual(@as(u32, 288), g.experts);
+    try std.testing.expectEqual(@as(u32, 8), g.topk);
+    try std.testing.expectEqual(@as(u32, 1), g.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), g.act_limit, 1e-6);
+    try std.testing.expect(g.has_layer_pattern);
+    try std.testing.expect(!g.isMoeLayer(0));
+    try std.testing.expect(!g.isMoeLayer(2));
+    try std.testing.expect(g.isMoeLayer(3));
+    try std.testing.expect(g.isMoeLayer(44));
 }
 
 test "tuning_loader: RuntimeModelDims parses Ergo RMSNorm/ReLU2 and Inkling-2 SoftcappedSwiGLU" {

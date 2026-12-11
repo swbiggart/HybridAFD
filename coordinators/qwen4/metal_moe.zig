@@ -87,6 +87,48 @@ pub fn Moe(comptime M: type) type {
             pad: u32 = 0,
         };
 
+        pub const QsaStorePagedArgs = extern struct {
+            rows: u32,
+            start: u32,
+            proj_width: u32,
+            kv_width: u32,
+            val_col_off: u32,
+            idx_col_off: u32,
+            idx_dim: u32,
+            pad: u32 = 0,
+            page_bytes: u64,
+        };
+
+        pub const QsaPoolPagedArgs = extern struct {
+            first_pool: u32,
+            pool_count: u32,
+            idx_dim: u32,
+            ratio: u32,
+            rotary: u32,
+            eps: f32,
+            page_bytes: u64,
+        };
+
+        pub const QsaScoresPagedArgs = extern struct {
+            rows: u32,
+            nb: u32,
+            hi: u32,
+            ratio: u32,
+            top: u32,
+            pad: u32 = 0,
+            page_bytes: u64,
+        };
+
+        pub const QsaPartsPagedArgs = extern struct {
+            rows: u32,
+            heads: u32,
+            kvh: u32,
+            ids_stride: u32,
+            parts: u32,
+            scale: f32,
+            page_bytes: u64,
+        };
+
         pub const QsaFlashArgs = extern struct {
             rows: u32,
             heads: u32,
@@ -155,6 +197,10 @@ pub fn Moe(comptime M: type) type {
         shared_dn_add_dec: M.Pipeline,
         copy_u4: M.Pipeline,
         qsa_store_kv: M.Pipeline,
+        qsa_store_kv_paged: M.Pipeline,
+        qsa_idx_pool_paged: M.Pipeline,
+        qsa_idx_scores_paged: M.Pipeline,
+        qsa_attn_parts_paged: M.Pipeline,
         moe_route: M.Pipeline,
         moe_build_tiles_bm: M.Pipeline,
         moe_build_tiles_g8: M.Pipeline,
@@ -215,6 +261,8 @@ pub fn Moe(comptime M: type) type {
             const full_src = try std.mem.concat(a, u8, &.{
                 if (use_nax) "#define HYBRIDAFD_USE_NAX 1\n" else "",
                 qwen4_fatbins.nax_frag_metal,
+                "\n",
+                qwen4_fatbins.kv_pages_h,
                 "\n",
                 @embedFile("qwen4_metal_kernels.metal"),
             });
@@ -300,6 +348,10 @@ pub fn Moe(comptime M: type) type {
                 .shared_dn_add_dec = try M.Pipeline.init(b.device, lib, "q4_metal_shared_dn_add_dec", false),
                 .copy_u4 = try M.Pipeline.init(b.device, lib, "q4_metal_copy_u4", false),
                 .qsa_store_kv = try M.Pipeline.init(b.device, lib, "q4_metal_qsa_store_kv", false),
+                .qsa_store_kv_paged = try M.Pipeline.init(b.device, lib, "q4_metal_qsa_store_kv_paged", false),
+                .qsa_idx_pool_paged = try M.Pipeline.init(b.device, lib, "q4_metal_qsa_idx_pool_paged", false),
+                .qsa_idx_scores_paged = try M.Pipeline.init(b.device, lib, "q4_metal_qsa_idx_scores_paged", false),
+                .qsa_attn_parts_paged = try M.Pipeline.init(b.device, lib, "q4_metal_qsa_attn_parts_paged", false),
                 .moe_route = try M.Pipeline.init(b.device, lib, "q4_metal_moe_route", false),
                 .moe_build_tiles_bm = try M.Pipeline.init(b.device, lib, "q4_metal_moe_build_tiles_bm", false),
                 .moe_build_tiles_g8 = try M.Pipeline.init(b.device, lib, "q4_metal_moe_build_tiles_g8", false),
@@ -514,6 +566,10 @@ pub fn Moe(comptime M: type) type {
             self.shared_dn_add_dec.deinit();
             self.copy_u4.deinit();
             self.qsa_store_kv.deinit();
+            self.qsa_store_kv_paged.deinit();
+            self.qsa_idx_pool_paged.deinit();
+            self.qsa_idx_scores_paged.deinit();
+            self.qsa_attn_parts_paged.deinit();
             self.moe_route.deinit();
             self.moe_build_tiles_bm.deinit();
             self.moe_build_tiles_g8.deinit();
@@ -1181,6 +1237,177 @@ pub fn Moe(comptime M: type) type {
             e.setBuffer(kv_idx_buf, kv_idx_off, 4);
             e.setValue(args, 5);
             e.dispatchGroups(M.Size.of(rows, 1, 1), M.Size.of(128, 1, 1));
+            e.barrier();
+        }
+
+        pub fn qsaStoreKvPaged(
+            self: *const Self,
+            e: M.ComputeEncoder,
+            proj_buf: M.Buffer,
+            proj_off: usize,
+            key_in_buf: M.Buffer,
+            key_in_off: usize,
+            backing_buf: M.Buffer,
+            key_off: usize,
+            val_off: usize,
+            idx_off: usize,
+            page_table_buf: M.Buffer,
+            page_table_off: usize,
+            page_bytes: usize,
+            rows: usize,
+            start: usize,
+            proj_width: usize,
+            heads: usize,
+            kv: usize,
+            index_heads: usize,
+            index_dim: usize,
+        ) void {
+            const args: QsaStorePagedArgs = .{
+                .rows = @intCast(rows),
+                .start = @intCast(start),
+                .proj_width = @intCast(proj_width),
+                .kv_width = @intCast(kv * 256),
+                .val_col_off = @intCast((2 * heads + kv) * 256),
+                .idx_col_off = @intCast(2 * (heads + kv) * 256 + index_heads * index_dim),
+                .idx_dim = @intCast(index_dim),
+                .page_bytes = @intCast(page_bytes),
+            };
+            e.setPipeline(self.qsa_store_kv_paged);
+            e.setBuffer(proj_buf, proj_off, 0);
+            e.setBuffer(key_in_buf, key_in_off, 1);
+            e.setBuffer(backing_buf, key_off, 2);
+            e.setBuffer(backing_buf, val_off, 3);
+            e.setBuffer(backing_buf, idx_off, 4);
+            e.setBuffer(page_table_buf, page_table_off, 5);
+            e.setValue(args, 6);
+            e.dispatchGroups(M.Size.of(rows, 1, 1), M.Size.of(128, 1, 1));
+            e.barrier();
+        }
+
+        pub fn qsaIdxPoolPaged(
+            self: *const Self,
+            e: M.ComputeEncoder,
+            backing_buf: M.Buffer,
+            idx_off: usize,
+            pool_off: usize,
+            ikn_buf: M.Buffer,
+            rope_buf: M.Buffer,
+            page_table_buf: M.Buffer,
+            page_table_off: usize,
+            page_bytes: usize,
+            first_pool: usize,
+            pool_count: usize,
+            idx_dim: usize,
+            ratio: usize,
+            rotary: usize,
+            eps: f32,
+        ) void {
+            if (pool_count == 0) return;
+            const args: QsaPoolPagedArgs = .{
+                .first_pool = @intCast(first_pool),
+                .pool_count = @intCast(pool_count),
+                .idx_dim = @intCast(idx_dim),
+                .ratio = @intCast(ratio),
+                .rotary = @intCast(rotary),
+                .eps = eps,
+                .page_bytes = @intCast(page_bytes),
+            };
+            e.setPipeline(self.qsa_idx_pool_paged);
+            e.setBuffer(backing_buf, idx_off, 0);
+            e.setBuffer(ikn_buf, 0, 1);
+            e.setBuffer(rope_buf, 0, 2);
+            e.setBuffer(backing_buf, pool_off, 3);
+            e.setBuffer(page_table_buf, page_table_off, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(M.Size.of(pool_count, 1, 1), M.Size.of(128, 1, 1));
+            e.barrier();
+        }
+
+        pub fn qsaIdxScoresPaged(
+            self: *const Self,
+            e: M.ComputeEncoder,
+            iq_buf: M.Buffer,
+            iq_off: usize,
+            backing_buf: M.Buffer,
+            pool_off: usize,
+            complete: []const i32,
+            sc_buf: M.Buffer,
+            sc_off: usize,
+            page_table_buf: M.Buffer,
+            page_table_off: usize,
+            page_bytes: usize,
+            rows: usize,
+            nb: usize,
+            hi: usize,
+            ratio: usize,
+            top: usize,
+        ) void {
+            const args: QsaScoresPagedArgs = .{
+                .rows = @intCast(rows),
+                .nb = @intCast(nb),
+                .hi = @intCast(hi),
+                .ratio = @intCast(ratio),
+                .top = @intCast(top),
+                .page_bytes = @intCast(page_bytes),
+            };
+            e.setPipeline(self.qsa_idx_scores_paged);
+            e.setBuffer(iq_buf, iq_off, 0);
+            e.setBuffer(backing_buf, pool_off, 1);
+            e.setBytes(std.mem.sliceAsBytes(complete), 2);
+            e.setBuffer(sc_buf, sc_off, 3);
+            e.setBuffer(page_table_buf, page_table_off, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(M.Size.of((nb + 63) / 64, rows, 1), M.Size.of(256, 1, 1));
+            e.barrier();
+        }
+
+        pub fn qsaAttnPartsPaged(
+            self: *const Self,
+            e: M.ComputeEncoder,
+            q_buf: M.Buffer,
+            q_off: usize,
+            backing_buf: M.Buffer,
+            key_off: usize,
+            val_off: usize,
+            ids_buf: M.Buffer,
+            ids_off: usize,
+            nk: []const i32,
+            sparse: []const i32,
+            po_buf: M.Buffer,
+            po_off: usize,
+            pml_buf: M.Buffer,
+            pml_off: usize,
+            page_table_buf: M.Buffer,
+            page_table_off: usize,
+            page_bytes: usize,
+            rows: usize,
+            heads: usize,
+            kvh: usize,
+            ids_stride: usize,
+            parts: usize,
+            scale: f32,
+        ) void {
+            const args: QsaPartsPagedArgs = .{
+                .rows = @intCast(rows),
+                .heads = @intCast(heads),
+                .kvh = @intCast(kvh),
+                .ids_stride = @intCast(ids_stride),
+                .parts = @intCast(parts),
+                .scale = scale,
+                .page_bytes = @intCast(page_bytes),
+            };
+            e.setPipeline(self.qsa_attn_parts_paged);
+            e.setBuffer(q_buf, q_off, 0);
+            e.setBuffer(backing_buf, key_off, 1);
+            e.setBuffer(backing_buf, val_off, 2);
+            e.setBuffer(ids_buf, ids_off, 3);
+            e.setBytes(std.mem.sliceAsBytes(nk), 4);
+            e.setBytes(std.mem.sliceAsBytes(sparse), 5);
+            e.setBuffer(po_buf, po_off, 6);
+            e.setBuffer(pml_buf, pml_off, 7);
+            e.setBuffer(page_table_buf, page_table_off, 8);
+            e.setValue(args, 9);
+            e.dispatchGroups(M.Size.of(heads, rows, parts), M.Size.of(256, 1, 1));
             e.barrier();
         }
 

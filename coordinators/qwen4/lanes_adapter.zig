@@ -224,13 +224,24 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             const s = lane.stream.?;
             try snap.admitRestore(&slot.state, l.key);
             if (!snap.last_valid or snap.at != s.reuse.at or snap.at > s.prompt_len or !std.mem.eql(u32, snap.tokens, s.prompt()[0..snap.at])) return error.Qwen4SnapshotPrefix;
-            try l.e.gpu.begin();
+            // Pin `snap`, zero-copy adopt its retained pages, and allocate ONLY its single optional tail
+            // page BEFORE entering the fatal GPU command-buffer boundary (never self-reclaiming `snap`).
+            try snap.preparePagedRestore(&slot.state);
             errdefer {
-                l.e.fail();
+                snap.paged_prepared = false;
+                if (slot.state.paged) |pb| pb.pool.releaseSlot(pb.slot);
+            }
+            try l.e.gpu.begin();
+            var keep_healthy_on_err = false;
+            errdefer {
+                if (!keep_healthy_on_err) l.e.fail();
                 slot.state.poison();
                 l.e.gpu.discard();
             }
-            try snap.restoreWithLogits(&slot.state, l.key, l.last(lane));
+            snap.restoreWithLogits(&slot.state, l.key, l.last(lane)) catch |err| {
+                if (err == error.LaneMemory or err == error.Qwen4SnapshotPhase) keep_healthy_on_err = true;
+                return err;
+            };
             try l.e.gpu.submit();
             try l.e.backend.drain();
             if (comptime E.HasDFlash2) {
@@ -248,6 +259,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 }
             }
             slot.has_logits = true;
+            l.e.syncKvTelemetry();
         }
         fn prefill(p: *anyopaque, s: *L.Stream) !void {
             while (!try step(p, s, 0)) {}

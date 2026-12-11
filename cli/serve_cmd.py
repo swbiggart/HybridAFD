@@ -1586,7 +1586,22 @@ def run_serve_cmd(
             env_vars["AFD_PLE_OFFLOAD"] = ple_offload or "auto"
             if no_drafts:
                 env_vars["AFD_NO_MTP"] = "1"
+        if slug == "hy4-flash-fp8":
+            env_vars["AFD_ENGRAM_OFFLOAD"] = engram_offload or "auto"
+            if engram_offload in ("rtx_ram", "nvme", "l14_nvme"):
+                env_vars["TF_HY4_ENGRAM_MODE"] = "resident" if engram_offload == "rtx_ram" else "nvme"
+            if no_drafts:
+                env_vars["TF_HY4_DFLY"] = "0"
+        if slug == "glm-5.3-flash-fp8":
+            env_vars["TF_GLM_HOST_CACHE"] = os.environ.get("TF_GLM_HOST_CACHE", "1")
+            env_vars["TF_KV_PAGES"] = os.environ.get("TF_KV_PAGES", "on")
         if multi_rank:
+            if slug in ("hy4-flash-fp8", "glm-5.3-flash-fp8"):
+                raise HybridAFDError(
+                    "ERR_INVALID_ARGS",
+                    f"{slug} HybridAFD split mode currently supports single-GPU (--gpus 1) only.",
+                    fix="Re-run with --gpus 1 (or without --gpus 2).",
+                )
             nccl_id = _pick_nccl_comm_id(dry_run)
             dev0, dev1 = _resolve_tp2_devices()
             rank_prefix = "TF_MINIMAX" if slug == "minimax-m3-nvfp4" else "TF_NEMOTRON"
@@ -1602,6 +1617,8 @@ def run_serve_cmd(
             ]
             if no_drafts:
                 rank1_argv.append("--no-drafts")
+            elif drafter_dir:
+                rank1_argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
             if context_val is not None:
                 rank1_argv.extend(["--context", str(int(context_val))])
             if parallel_val is not None:
@@ -1636,7 +1653,7 @@ def run_serve_cmd(
         "engine_link_topology": engine_topology,
         "dspark_block": dspark_block if dspark_block is not None else (7 if slug == "deepseek-v41-flash" else None),
         "dspark_policy": dspark_policy if dspark_policy is not None else ("adaptive" if slug == "deepseek-v41-flash" else None),
-        "engram_offload": engram_offload or ("auto" if slug == "deepseek-v41-flash" else None),
+        "engram_offload": engram_offload or ("auto" if float(model.get("engram_gib") or 0.0) > 0.0 else None),
         "wire_format": "bf16 (lossless)",
         "auth": "api_key (env: HYBRIDAFD_API_KEY)" if api_key else ("loopback" if _is_loopback(host) else "none (unsafe)"),
         "worker_probe": worker_probe,

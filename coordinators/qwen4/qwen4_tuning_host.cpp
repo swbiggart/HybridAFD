@@ -5,6 +5,7 @@
 // (`nw=4` vs `nw=8`) live from `cuda/tuning_table.cuh` + `HYBRIDAFD_TUNING_JSON`.
 
 #include "tuning_table.cuh"
+#include "kv_paged_batch.cuh"
 
 extern "C" int qwen4_afd_tuning_init(const char* explicit_path) {
   return hybridafd::cuda_tuning::init_from_env(explicit_path) ? 1 : 0;

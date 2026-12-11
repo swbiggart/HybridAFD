@@ -143,7 +143,7 @@ class TestHorizonMonitorViews(unittest.TestCase):
             label="L3 verified",
             concurrency_label="C=8",
         )
-        big = ht._big_rows("392.7")
+        big = ht._big_rows("395.6")
         expected_hero_col = 96 - 1 - len(big[0])
 
         for view in ht.VIEW_MODES:
@@ -483,7 +483,7 @@ class TestHorizonMonitorViews(unittest.TestCase):
         self.assertEqual(len(painted), 5)
         self.assertEqual(painted[0], painted[4])
         # Verify each distinct view rendered cleanly at 22 rows with pinned right hero
-        big0 = ht._big_rows("392.7")[0].rstrip()
+        big0 = ht._big_rows("395.6")[0].rstrip()
         hero_cols = {p.splitlines()[2].index(big0) for p in painted}
         self.assertEqual(len(hero_cols), 1, f"Hero jumped across v key cycling: {hero_cols}")
         self.assertIn("GPU0", painted[0])
@@ -1151,7 +1151,7 @@ class TestUX2ProgressStreamingAndP2Regressions(unittest.TestCase):
 
         # 4. Short-pane height 16..22 hero row aligns across all 4 views
         frame_r = mon.frame_from_receipt(HERO_RECEIPT)
-        big0 = ht._big_rows("392.7")[0].rstrip()
+        big0 = ht._big_rows("395.6")[0].rstrip()
         for h in range(16, 23):
             hero_rows = {
                 v: next((i for i, ln in enumerate(mon.render_monitor_text(frame_r, width=96, height=h, color_mode="none", view=v).splitlines()) if big0 in ln), None)

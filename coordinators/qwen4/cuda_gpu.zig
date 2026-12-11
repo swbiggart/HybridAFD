@@ -4,6 +4,7 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const core = @import("core");
+const seg_graph = @import("afd_common").cuda_segment_graph;
 
 extern "c" fn qwen4_afd_tuning_init(explicit_path: ?[*:0]const u8) c_int;
 extern "c" fn qwen4_afd_tuning_loaded() c_int;
@@ -57,6 +58,35 @@ pub fn Gpu(comptime C: type) type {
         pub const max_graph_items: usize = 8;
         pub const max_graph_rows: usize = 16;
         pub const graph_cache_cap: usize = 24;
+        pub const seg_graph_cache_cap: usize = 1024;
+        pub const SegGraph = seg_graph;
+        pub const SegGraphBackend = struct {
+            backend: *B,
+            pub fn beginCapture(self: *SegGraphBackend) !void {
+                try C.graph.beginCapture(self.backend.stream, .thread_local);
+            }
+            pub fn endCaptureInstantiateUpload(self: *SegGraphBackend) !C.graph.Exec {
+                var cg = try C.graph.endCapture(self.backend.stream);
+                defer cg.deinit();
+                var exec = try cg.instantiate();
+                errdefer exec.deinit();
+                try exec.upload(self.backend.stream);
+                return exec;
+            }
+            pub fn abortCapture(self: *SegGraphBackend) void {
+                if (C.graph.endCapture(self.backend.stream)) |cg_abort| {
+                    var cg_mut = cg_abort;
+                    cg_mut.deinit();
+                } else |_| {}
+            }
+            pub fn launchExec(self: *SegGraphBackend, exec: C.graph.Exec) !void {
+                try exec.launchOn(self.backend.stream);
+            }
+            pub fn destroyExec(self: *SegGraphBackend, exec: *C.graph.Exec) void {
+                self.backend.drain() catch {};
+                exec.deinit();
+            }
+        };
         pub const GraphKey = struct {
             n_items: u8 = 0,
             has_dflash2: bool = false,
@@ -119,6 +149,14 @@ pub fn Gpu(comptime C: type) type {
         qsa_build_union_fn: ?C.Function = null,
         qsa_attn_bq4_fn: ?C.Function = null,
         attn_fused_fn: ?C.Function = null,
+        // D26 Paged QSA kernels (upstream `flashnext_attn` + `qwen4_afd` `tf_common::Pg`).
+        attn_prep_paged_fn: ?C.Function = null,
+        qsa_pool_paged_fn: ?C.Function = null,
+        qsa_scores_paged_fn: ?C.Function = null,
+        qsa_scores_gen_paged_fn: ?C.Function = null,
+        attn_chunks_paged_fn: ?C.Function = null,
+        attn_fused_paged_fn: ?C.Function = null,
+        qsa_attn_fast_paged_fn: ?C.Function = null,
         pack_slice_fn: ?C.Function = null,
         save_conv_fn: ?C.Function = null,
         gdn_prefill_fn: ?C.Function = null,
@@ -157,11 +195,14 @@ pub fn Gpu(comptime C: type) type {
         use_hc_fused: bool = true,
         use_packed_proj: bool = true,
         use_cuda_graphs: bool = true,
+        use_segment_graphs: bool = true,
+        use_pdl: bool = false,
         gdn_chunk_fallback_logged: bool = false,
         in_prefill: bool = false,
         graph_pos_ptr: u64 = 0,
         graph_seg_idx: usize = 0,
         graph_cache: [graph_cache_cap]GraphEntry = @splat(.{}),
+        seg_graphs: seg_graph.SegmentGraphCache(C.graph.Exec, seg_graph_cache_cap) = .{},
         graph_lru: u64 = 0,
         graph_host_buf: ?C.HostBuffer = null,
         graph_dev_buf: ?C.DeviceBuffer = null,
@@ -197,8 +238,17 @@ pub fn Gpu(comptime C: type) type {
                 .use_hc_fused = envFlagDefaultTrue("AFD_HC_FUSED"),
                 .use_packed_proj = envFlagDefaultTrue("AFD_PACKED_PROJ"),
                 .use_cuda_graphs = envFlagDefaultTrue("AFD_CUDA_GRAPHS"),
+                .use_segment_graphs = seg_graph.envSegmentGraphsEnabled(),
                 .prof = @import("cuda_prof.zig").Profiler(C).init(b.driver, b.stream),
             };
+            const cc_major: c_int = if (b.context) |ctx| (ctx.attribute(.compute_capability_major) catch 0) else 0;
+            out.use_segment_graphs = out.use_cuda_graphs and out.use_segment_graphs;
+            out.use_pdl = seg_graph.envPdlEnabled() and cc_major >= 9;
+            out.seg_graphs = seg_graph.SegmentGraphCache(C.graph.Exec, seg_graph_cache_cap).init(
+                out.use_segment_graphs,
+                out.use_pdl,
+                &@import("cuda_afd.zig").global_stats,
+            );
             @import("cuda_afd.zig").setCudaGraphEnabled(out.use_cuda_graphs);
             errdefer out.drop();
             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
@@ -245,6 +295,14 @@ pub fn Gpu(comptime C: type) type {
                         out.qsa_attn_fast_fn = qf;
                     } else |err| {
                         std.log.warn("qwen4_afd: allowDynamicShared({d}) failed for qwen4_qsa_attn_fast ({s}); falling back", .{ qsa_fast_shared_bytes, @errorName(err) });
+                    }
+                } else |_| {}
+                out.qsa_scores_gen_paged_fn = hm.function("qwen4_qsa_scores_paged") catch null;
+                if (hm.function("qwen4_qsa_attn_fast_paged")) |qfp| {
+                    if (qfp.allowDynamicShared(qsa_fast_shared_bytes)) |_| {
+                        out.qsa_attn_fast_paged_fn = qfp;
+                    } else |err| {
+                        std.log.warn("qwen4_afd: allowDynamicShared({d}) failed for qwen4_qsa_attn_fast_paged ({s}); falling back", .{ qsa_fast_shared_bytes, @errorName(err) });
                     }
                 } else |_| {}
                 out.pack_slice_fn = hm.function("qwen4_pack_slice") catch null;
@@ -354,6 +412,20 @@ pub fn Gpu(comptime C: type) type {
                     } else |err| {
                         std.log.warn("qwen4_afd: allowDynamicShared({d}) failed for fn_attn_fused ({s}); falling back", .{ qsa_shared_bytes, @errorName(err) });
                     }
+                } else |_| {}
+                // D26: Resolve TensorFold's upstream paged QSA kernels (`flashnext_attn.cu`, `Pg`).
+                out.attn_prep_paged_fn = out.attention.?.attention.function("fn_attn_prep_paged") catch null;
+                out.qsa_pool_paged_fn = out.attention.?.attention.function("fn_qsa_pool_paged") catch null;
+                out.qsa_scores_paged_fn = out.attention.?.attention.function("fn_qsa_scores_paged") catch null;
+                if (out.attention.?.attention.function("fn_attn_chunks_one_paged")) |acp| {
+                    if (acp.allowDynamicShared(qsa_shared_bytes)) |_| {
+                        out.attn_chunks_paged_fn = acp;
+                    } else |_| {}
+                } else |_| {}
+                if (out.attention.?.attention.function("fn_attn_fused_paged")) |afp| {
+                    if (afp.allowDynamicShared(qsa_shared_bytes)) |_| {
+                        out.attn_fused_paged_fn = afp;
+                    } else |_| {}
                 } else |_| {}
                 const table = try a.alloc(f32, 3 + c.rotary / 2);
                 defer a.free(table);
@@ -499,6 +571,13 @@ pub fn Gpu(comptime C: type) type {
                 });
             }
         }
+        pub fn packedProjBytes(g: *const Self) u64 {
+            var total: u64 = 0;
+            for (g.packed_proj) |opt| {
+                if (opt) |pp| total += pp.buf.len;
+            }
+            return total;
+        }
         pub fn stashPendingWb(g: *Self, branch: Tensor, injection: Tensor) !?struct { branch: Tensor, injection: Tensor } {
             const wb = g.hc_wb_stash_buf orelse return null;
             const ib = g.hc_inj_stash_buf orelse return null;
@@ -565,6 +644,17 @@ pub fn Gpu(comptime C: type) type {
                 g.qsa_select_fast_fn != null and
                 c.index_heads <= 4 and
                 c.index_dim == 128;
+        }
+        /// Inter-RPC segment graphs for hybrid AFD layers where `allMoeLocal()` is false (H4 / D28).
+        pub fn canCaptureHybridSegmentGraphs(g: *const Self, c: *const cfg.Config) bool {
+            return g.use_cuda_graphs and
+                g.use_segment_graphs and
+                g.seg_graphs.enabled and
+                !g.allMoeLocal() and
+                (c.hidden & 7) == 0;
+        }
+        pub fn segGraphBackend(g: *Self) SegGraphBackend {
+            return .{ .backend = g.backend };
         }
         pub fn ensureGraphBuffers(g: *Self) !void {
             if (g.graph_dev_buf != null and g.graph_host_buf != null and g.graph_stage_ev != null) return;
@@ -647,6 +737,13 @@ pub fn Gpu(comptime C: type) type {
             return &g.graph_cache[victim];
         }
         fn clearGraphs(g: *Self) void {
+            const SegDestroy = struct {
+                fn destroy(b: *SegGraphBackend, e: *C.graph.Exec) void {
+                    b.destroyExec(e);
+                }
+            };
+            var sb = g.segGraphBackend();
+            g.seg_graphs.clear(&sb, SegDestroy.destroy);
             for (&g.graph_cache) |*ent| {
                 if (ent.used) {
                     ent.exec.deinit();
@@ -2080,7 +2177,34 @@ pub fn Gpu(comptime C: type) type {
         fn stateView(v: anytype) Tensor {
             return .{ .buffer = v.buffer, .offset = v.offset, .rows = 1, .width = (v.len + 3) / 4, .kind = .f32 };
         }
+        /// Upstream `flashnext_pages.cuh` `Pg` ABI struct.
+        const FnPg = extern struct {
+            pt: u64,
+            ps: i64,
+            ptok: c_int,
+            pad: c_int = 0,
+        };
+        /// Upstream `common/kv_pages.cuh` `tf_common::Pg` ABI struct.
+        const TfPg = extern struct {
+            tab: u64,
+            page: i64,
+            tok: c_int,
+            stride: c_int,
+        };
+
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
+            if (comptime @hasDecl(@TypeOf(state.*), "isPaged")) {
+                if (state.isPaged()) {
+                    const chunk_max: usize = if (!g.in_prefill) 16 else 1024;
+                    var off: usize = 0;
+                    while (off < x.rows) {
+                        const chunk = @min(chunk_max, x.rows - off);
+                        try g.indexedPaged(scratch, w, state, layer, state.base_pos + off, try x.subRows(off, chunk), try y.subRows(off, chunk));
+                        off += chunk;
+                    }
+                    return;
+                }
+            }
             if (!g.in_prefill and g.trace == null and x.rows <= 16 and g.qsa_scores_batch_fn != null and g.qsa_select_fast_fn != null and g.c.index_heads <= 4 and g.c.index_dim == 128) {
                 try g.indexedDecodeFast(scratch, w, state, layer, state.base_pos, x, y);
                 return;
@@ -2108,6 +2232,303 @@ pub fn Gpu(comptime C: type) type {
                     try g.indexedChunk(scratch, w, state, layer, state.base_pos + off, try x.subRows(off, chunk), try y.subRows(off, chunk));
                 }
                 off += chunk;
+            }
+        }
+        /// D26 Paged QSA Attention (CUDA): uses startup-allocated fixed backing pool + per-stream
+        /// page-table base pointers (`FnPg` / `tf_common::Pg`). 100% CUDA Graph capture compatible
+        /// during decode/verify (`g.graph_pos_ptr != 0`) and Tensor-Core accelerated during prefill.
+        fn indexedPaged(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, base_pos: usize, x: Tensor, y: Tensor) !void {
+            var problem: cfg.Problem = .{};
+            const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
+            const idw = try geometry.ids();
+            const lo = state.kvLayerOffsets(layer);
+            if (!lo.valid) return error.Qwen4AttentionShape;
+            const prep_fn = g.attn_prep_paged_fn orelse return error.Qwen4PagedKernelMissing;
+            const pool_fn = g.qsa_pool_paged_fn orelse return error.Qwen4PagedKernelMissing;
+
+            const is_decode = !g.in_prefill and x.rows <= 16;
+            const max_stride = @max(@as(usize, 1), state.layout.capacity / geometry.ratio);
+            const max_complete = (base_pos + x.rows) / geometry.ratio;
+            // In decode/graph mode keep score_stride position-independent for CUDA Graph capture!
+            const need_scores = is_decode or (max_complete > geometry.top);
+            const score_stride: usize = if (is_decode)
+                ((max_stride + 3) / 4) * 4
+            else if (need_scores)
+                @min(max_stride, ((max_complete + 7) / 8) * 8)
+            else
+                1;
+
+            const mark = scratch.used;
+            defer scratch.rewind(mark) catch unreachable;
+
+            const pos_buf = try scratch.take(1, 1, .f32);
+            const q_buf = try scratch.take(x.rows, geometry.heads * 256, .bf16);
+            const iq_buf = try scratch.take(x.rows, geometry.index_heads * geometry.index_dim, .bf16);
+            const sc_buf = try scratch.take(if (need_scores) x.rows else 1, score_stride, .f32);
+            const ids_buf = try scratch.take(x.rows, idw, .f32);
+            const nkr_buf = try scratch.take(1, x.rows, .f32);
+            const spr_buf = try scratch.take(1, x.rows, .f32);
+            const out_buf = try scratch.take(x.rows, geometry.heads * 256, .bf16);
+
+            const pos_ptr: C.abi.DevicePtr = if (is_decode and g.graph_pos_ptr != 0)
+                g.graph_pos_ptr + g.graph_seg_idx * 4
+            else blk: {
+                const start: i32 = @intCast(base_pos);
+                try g.backend.write(pos_buf.buffer, pos_buf.offset, std.mem.asBytes(&start));
+                break :blk try pos_buf.buffer.at(pos_buf.offset);
+            };
+
+            const backing_ptr = try state.kvBacking().at(0);
+            const tab_ptr = try state.kvTableBuffer().at(state.kvTableByteOffset());
+            const kc_ptr = backing_ptr + lo.key_off;
+            const vc_ptr = backing_ptr + lo.value_off;
+            const ikc_ptr = backing_ptr + lo.index_off;
+            const pooled_ptr = backing_ptr + lo.pooled_off;
+
+            const fn_pg: FnPg = .{
+                .pt = tab_ptr,
+                .ps = @intCast(state.kvPageElemStride()),
+                .ptok = @intCast(state.kvPageTokens()),
+            };
+            const tf_pg: TfPg = .{
+                .tab = tab_ptr,
+                .page = @intCast(state.kvPageElemStride()),
+                .tok = @intCast(state.kvPageTokens()),
+                .stride = @intCast(state.kvMaxPages()),
+            };
+
+            const p_ptr = try x.buffer.at(x.offset);
+            const q_ptr = try q_buf.buffer.at(q_buf.offset);
+            const iq_ptr = try iq_buf.buffer.at(iq_buf.offset);
+            const sc_ptr = try sc_buf.buffer.at(sc_buf.offset);
+            const ids_ptr = try ids_buf.buffer.at(ids_buf.offset);
+            const nkr_ptr = try nkr_buf.buffer.at(nkr_buf.offset);
+            const spr_ptr = try spr_buf.buffer.at(spr_buf.offset);
+            const out_ptr = try out_buf.buffer.at(out_buf.offset);
+            const attn = &g.attention.?;
+
+            // 1. fn_attn_prep_paged
+            {
+                var a: C.Args = .{};
+                a.add(p_ptr);
+                a.add(pos_ptr);
+                a.add(try w.qn.buffer.at(0));
+                a.add(try w.kn.buffer.at(0));
+                a.add(try w.iqn.buffer.at(0));
+                a.add(try g.rope.?.at(0));
+                a.add(q_ptr);
+                a.add(kc_ptr);
+                a.add(vc_ptr);
+                a.add(iq_ptr);
+                a.add(ikc_ptr);
+                a.add(g.c.eps);
+                a.add(@as(c_int, @intCast(geometry.projectionWidth())));
+                a.add(@as(c_int, @intCast(geometry.heads)));
+                a.add(@as(c_int, @intCast(geometry.kv)));
+                a.add(@as(c_int, @intCast(geometry.index_heads)));
+                a.add(@as(c_int, @intCast(geometry.index_dim)));
+                a.add(@as(c_int, @intCast(geometry.rotary / 2)));
+                a.add(fn_pg);
+                try C.launch.launch(prep_fn, .{
+                    .grid = .{ .x = @intCast(x.rows), .y = @intCast(geometry.heads + geometry.kv + geometry.index_heads + 1) },
+                    .block = .{ .x = 256 },
+                }, g.backend.stream, &a);
+            }
+            // 2. fn_qsa_pool_paged
+            {
+                var a: C.Args = .{};
+                a.add(ikc_ptr);
+                a.add(pooled_ptr);
+                a.add(pos_ptr);
+                a.add(try w.ikn.buffer.at(0));
+                a.add(try g.rope.?.at(0));
+                a.add(g.c.eps);
+                a.add(@as(c_int, @intCast(x.rows)));
+                a.add(@as(c_int, @intCast(geometry.index_dim)));
+                a.add(@as(c_int, @intCast(geometry.rotary / 2)));
+                a.add(@as(c_int, @intCast(geometry.ratio)));
+                a.add(fn_pg);
+                try C.launch.launch(pool_fn, .{
+                    .grid = .{ .x = @intCast(x.rows / geometry.ratio + 2) },
+                    .block = .{ .x = 128 },
+                }, g.backend.stream, &a);
+            }
+            // 3. Paged QSA indexer scores
+            if (need_scores) {
+                if (geometry.index_heads == 4 and g.qsa_scores_paged_fn != null) {
+                    var a: C.Args = .{};
+                    a.add(iq_ptr);
+                    a.add(pooled_ptr);
+                    a.add(pos_ptr);
+                    a.add(sc_ptr);
+                    a.add(@as(c_int, @intCast(score_stride)));
+                    a.add(@as(c_int, @intCast(geometry.ratio)));
+                    a.add(@as(c_int, @intCast(geometry.top)));
+                    a.add(@as(c_int, @intCast(x.rows)));
+                    a.add(fn_pg);
+                    try C.launch.launch(g.qsa_scores_paged_fn.?, .{
+                        .grid = .{ .x = @intCast((x.rows + 7) / 8), .y = @intCast((score_stride + 255) / 256) },
+                        .block = .{ .x = 256 },
+                    }, g.backend.stream, &a);
+                } else if (g.qsa_scores_gen_paged_fn) |gs_fn| {
+                    var a: C.Args = .{};
+                    a.add(iq_ptr);
+                    a.add(pooled_ptr);
+                    a.add(pos_ptr);
+                    a.add(sc_ptr);
+                    a.add(@as(c_int, @intCast(score_stride)));
+                    a.add(@as(c_int, @intCast(geometry.index_heads)));
+                    a.add(@as(c_int, @intCast(geometry.ratio)));
+                    a.add(@as(c_int, @intCast(geometry.top)));
+                    a.add(tf_pg);
+                    try C.launch.launch(gs_fn, .{
+                        .grid = .{ .x = @intCast(x.rows), .y = @intCast((score_stride + 63) / 64) },
+                        .block = .{ .x = 256 },
+                    }, g.backend.stream, &a);
+                } else {
+                    return error.Qwen4PagedKernelMissing;
+                }
+            }
+            // 4. Exact Top-K Selection
+            {
+                var a: C.Args = .{};
+                a.add(sc_ptr);
+                a.add(pos_ptr);
+                a.add(ids_ptr);
+                a.add(nkr_ptr);
+                a.add(spr_ptr);
+                a.add(@as(c_int, @intCast(score_stride)));
+                a.add(@as(c_int, @intCast(idw)));
+                a.add(@as(c_int, @intCast(geometry.top)));
+                a.add(@as(c_int, @intCast(geometry.ratio)));
+                if (g.qsa_select_fast_fn != null and ((score_stride & 3) == 0)) {
+                    try C.launch.launch(g.qsa_select_fast_fn.?, .{
+                        .grid = .{ .x = @intCast(x.rows) },
+                        .block = .{ .x = 256 },
+                    }, g.backend.stream, &a);
+                } else {
+                    try C.launch.launch(attn.f[3], .{
+                        .grid = .{ .x = @intCast(x.rows) },
+                        .block = .{ .x = 1024 },
+                    }, g.backend.stream, &a);
+                }
+            }
+            // 5. Paged QSA Attention
+            if (is_decode and g.attn_chunks_paged_fn != null) {
+                const limit = geometry.top * geometry.ratio + geometry.ratio - 1;
+                const dec_ch: usize = 64;
+                const dec_chunks: usize = (@min(state.layout.capacity, limit) + dec_ch - 1) / dec_ch;
+                const po_buf = try scratch.take(x.rows, geometry.heads * dec_chunks * 256, .f32);
+                const pm_buf = try scratch.take(x.rows, geometry.heads * dec_chunks, .f32);
+                const pl_buf = try scratch.take(x.rows, geometry.heads * dec_chunks, .f32);
+                const po_ptr = try po_buf.buffer.at(po_buf.offset);
+                const pm_ptr = try pm_buf.buffer.at(pm_buf.offset);
+                const pl_ptr = try pl_buf.buffer.at(pl_buf.offset);
+                {
+                    var a: C.Args = .{};
+                    a.add(q_ptr);
+                    a.add(kc_ptr);
+                    a.add(vc_ptr);
+                    a.add(pos_ptr);
+                    a.add(po_ptr);
+                    a.add(pm_ptr);
+                    a.add(pl_ptr);
+                    a.add(ids_ptr);
+                    a.add(nkr_ptr);
+                    a.add(spr_ptr);
+                    a.add(@as(c_int, @intCast(geometry.heads)));
+                    a.add(@as(c_int, @intCast(geometry.kv)));
+                    a.add(@as(c_int, @intCast(geometry.heads / geometry.kv)));
+                    a.add(@as(c_int, @intCast(dec_ch)));
+                    a.add(@as(c_int, @intCast(dec_chunks)));
+                    a.add(@as(f32, 0.0625));
+                    a.add(@as(c_int, @intCast(idw)));
+                    a.add(@as(c_int, 1));
+                    a.add(fn_pg);
+                    try C.launch.launch(g.attn_chunks_paged_fn.?, .{
+                        .grid = .{ .x = @intCast(x.rows), .y = @intCast(geometry.kv), .z = @intCast(dec_chunks) },
+                        .block = .{ .x = 128 },
+                        .shared = qsa_shared_bytes,
+                    }, g.backend.stream, &a);
+                }
+                {
+                    var a: C.Args = .{};
+                    a.add(po_ptr);
+                    a.add(pm_ptr);
+                    a.add(pl_ptr);
+                    a.add(pos_ptr);
+                    a.add(out_ptr);
+                    a.add(nkr_ptr);
+                    a.add(spr_ptr);
+                    a.add(@as(c_int, @intCast(geometry.heads)));
+                    a.add(@as(c_int, @intCast(geometry.kv)));
+                    a.add(@as(c_int, @intCast(geometry.heads / geometry.kv)));
+                    a.add(@as(c_int, @intCast(dec_ch)));
+                    a.add(@as(c_int, @intCast(dec_chunks)));
+                    a.add(@as(c_int, 1));
+                    try C.launch.launch(attn.f[5], .{
+                        .grid = .{ .x = @intCast(x.rows), .y = @intCast(geometry.heads) },
+                        .block = .{ .x = 256 },
+                    }, g.backend.stream, &a);
+                }
+            } else if (g.use_qsa_fast and g.qsa_attn_fast_paged_fn != null and geometry.heads / geometry.kv <= 8) {
+                var a: C.Args = .{};
+                a.add(q_ptr);
+                a.add(kc_ptr);
+                a.add(vc_ptr);
+                a.add(pos_ptr);
+                a.add(out_ptr);
+                a.add(ids_ptr);
+                a.add(nkr_ptr);
+                a.add(spr_ptr);
+                a.add(@as(c_int, @intCast(x.rows)));
+                a.add(@as(c_int, @intCast(geometry.heads)));
+                a.add(@as(c_int, @intCast(geometry.kv)));
+                a.add(@as(c_int, @intCast(geometry.heads / geometry.kv)));
+                a.add(@as(c_int, 512));
+                a.add(@as(f32, 0.0625));
+                a.add(@as(c_int, @intCast(idw)));
+                a.add(tf_pg);
+                try C.launch.launch(g.qsa_attn_fast_paged_fn.?, .{
+                    .grid = .{ .x = @intCast(x.rows), .y = @intCast(geometry.kv) },
+                    .block = .{ .x = 128 },
+                    .shared = qsa_fast_shared_bytes,
+                }, g.backend.stream, &a);
+            } else if (g.attn_fused_paged_fn) |afp| {
+                var a: C.Args = .{};
+                a.add(q_ptr);
+                a.add(kc_ptr);
+                a.add(vc_ptr);
+                a.add(pos_ptr);
+                a.add(out_ptr);
+                a.add(ids_ptr);
+                a.add(nkr_ptr);
+                a.add(spr_ptr);
+                a.add(@as(c_int, @intCast(geometry.heads)));
+                a.add(@as(c_int, @intCast(geometry.kv)));
+                a.add(@as(c_int, @intCast(geometry.heads / geometry.kv)));
+                a.add(@as(c_int, 512));
+                a.add(@as(f32, 0.0625));
+                a.add(@as(c_int, @intCast(idw)));
+                a.add(@as(c_int, 1));
+                a.add(fn_pg);
+                try C.launch.launch(afp, .{
+                    .grid = .{ .x = @intCast(x.rows), .y = @intCast(geometry.kv) },
+                    .block = .{ .x = 128 },
+                    .shared = qsa_shared_bytes,
+                }, g.backend.stream, &a);
+            } else {
+                return error.Qwen4PagedKernelMissing;
+            }
+            // 6. Output gate (exact 0-ULP in <=128-row slices)
+            var g0: usize = 0;
+            while (g0 < x.rows) {
+                const gc = @min(@as(usize, 128), x.rows - g0);
+                const out_slice = try out_buf.subRows(g0, gc);
+                const x_slice = try x.subRows(g0, gc);
+                const y_slice = try y.subRows(g0, gc);
+                try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(gc), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 }, .{ try view(Pointwise.View, &out_slice), try view(Pointwise.View, &x_slice), raw(Pointwise.View, &w.qn.buffer), try view(Pointwise.View, &y_slice) });
+                g0 += gc;
             }
         }
         /// Wave-2.5 Full-Pass QSA BQ=4: tiles indexer/select/union in 1024-row chunks (bounding sc_buf <= 128 MiB at 128K),

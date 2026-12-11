@@ -107,12 +107,26 @@ for coord_dir in "${REPO_ROOT}/coordinators/"*; do
   [[ -d "${coord_dir}" ]] || continue
   fam="$(basename "${coord_dir}")"
   [[ "${fam}" == "deepseek_v41" || "${fam}" == "common" ]] && continue
-  if [[ -d "${OUT_DIR}/zig/src/families/${fam}" ]]; then
+  target_fam="${fam}"
+  [[ "${fam}" == "glm53_flash" ]] && target_fam="glm"
+  if [[ -d "${OUT_DIR}/zig/src/families/${target_fam}" ]]; then
     for zf in "${coord_dir}/"*.zig; do
-      [[ -f "${zf}" ]] && cp "${zf}" "${OUT_DIR}/zig/src/families/${fam}/"
+      [[ -f "${zf}" ]] && cp "${zf}" "${OUT_DIR}/zig/src/families/${target_fam}/"
     done
     for mf in "${coord_dir}/"*.metal; do
-      [[ -f "${mf}" ]] && cp "${mf}" "${OUT_DIR}/zig/src/families/${fam}/"
+      [[ -f "${mf}" ]] && cp "${mf}" "${OUT_DIR}/zig/src/families/${target_fam}/"
+    done
+    for sub_dir in "${coord_dir}/"*; do
+      [[ -d "${sub_dir}" ]] || continue
+      sub="$(basename "${sub_dir}")"
+      if [[ -d "${OUT_DIR}/zig/src/families/${target_fam}/${sub}" ]]; then
+        for zf in "${sub_dir}/"*.zig; do
+          [[ -f "${zf}" ]] && cp "${zf}" "${OUT_DIR}/zig/src/families/${target_fam}/${sub}/"
+        done
+        for mf in "${sub_dir}/"*.metal; do
+          [[ -f "${mf}" ]] && cp "${mf}" "${OUT_DIR}/zig/src/families/${target_fam}/${sub}/"
+        done
+      fi
     done
   fi
 done

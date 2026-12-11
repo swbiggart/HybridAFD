@@ -151,7 +151,8 @@ const Fp4Mode = enum(u32) {
                 (if (dims.hidden >= 4096) "inkling2_small" else "moe_d2304_i1152_softcap")
             else
                 "minimax_m3",
-            .fp8b128, .bf16 => "qwen4_35b",
+            .fp8b128 => if (dims.act_mode == 1) (if (dims.topk >= 16) "hy4_flash" else "glm53_flash") else "qwen4_35b",
+            .bf16 => "qwen4_35b",
         };
     }
 };
@@ -1041,10 +1042,39 @@ const RoutedLayer = struct {
             const table = try device.buffer(256, mtl.ResourceOptions.shared);
             errdefer table.deinit();
             const need_scale = (fp4_mode == .fp8b128);
+            var ptrs_buf: ?mtl.Buffer = null;
+            errdefer if (ptrs_buf) |pb| pb.deinit();
+            // Clamped SwiGLU (Hy4-flash, GLM-5.3-Flash) requires the `.ptrs_dec` decode kernel
+            // (which supports `act_mode != 0` via `fp4_apply_act`) while keeping `.contig` for NAX prefill.
+            if (dims.act_mode != 0) {
+                const pb = try device.buffer(@as(usize, dims.experts) * @sizeOf(Fp4ExpertPtrs), mtl.ResourceOptions.shared);
+                const dst_ptrs = pb.slice(Fp4ExpertPtrs, dims.experts);
+                for (dst_ptrs, 0..) |*p, ei| {
+                    const e_u32: u32 = @intCast(ei);
+                    if (!ep.ownsExpert(e_u32)) {
+                        p.* = .{ .wg = 0, .sg = 0, .wu = 0, .su = 0, .wd = 0, .sd = 0, .s2_g = 1.0, .s2_u = 1.0, .s2_d = 1.0 };
+                        continue;
+                    }
+                    const le: usize = e_u32 - ep.first;
+                    p.* = .{
+                        .wg = if (dims.no_gate) 0 else arena_gpu + plan.wg_off + le * plan.gu_w_stride,
+                        .sg = if (!need_scale or dims.no_gate) 0 else arena_gpu + plan.sg_off + le * plan.gu_s_stride,
+                        .wu = arena_gpu + plan.wu_off + le * plan.gu_w_stride,
+                        .su = if (!need_scale) 0 else arena_gpu + plan.su_off + le * plan.gu_s_stride,
+                        .wd = arena_gpu + plan.wd_off + le * plan.dn_w_stride,
+                        .sd = if (!need_scale) 0 else arena_gpu + plan.sd_off + le * plan.dn_s_stride,
+                        .s2_g = 1.0,
+                        .s2_u = 1.0,
+                        .s2_d = 1.0,
+                    };
+                }
+                ptrs_buf = pb;
+            }
             var out: RoutedLayer = .{
                 .layer = layer,
                 .arena = arena,
                 .table = table,
+                .ptrs = ptrs_buf,
                 .contig = .{
                     .wg_buf = arena,
                     .wg_off = plan.wg_off,
@@ -1062,6 +1092,7 @@ const RoutedLayer = struct {
             };
             out.addBacking(arena);
             out.addBacking(table);
+            if (ptrs_buf) |pb| out.addBacking(pb);
             return out;
         }
 
@@ -1678,7 +1709,6 @@ const Mxfp8Pipes = struct {
         self.mma_pf_dn.deinit();
     }
 };
-
 const PrearmPath = enum(u8) {
     none = 0,
     ptrs_direct = 1,
@@ -1794,7 +1824,8 @@ const Worker = struct {
     spin_recv_us: u32 = 1200,
     spin_recv_window_ns: u64 = 50_000_000,
     prearm_enabled: bool = false,
-    seen_multi_mb: std.atomic.Value(bool) = .init(false),
+    last_multi_mb_ns: std.atomic.Value(u64) = .init(0),
+    last_decode_rows_global: std.atomic.Value(u32) = .init(1),
     queue_armed: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
     gate_ev: [2]mtl.SharedEvent = undefined,
     gate_tick: [2]u64 = .{ 0, 0 },
@@ -2849,13 +2880,44 @@ const Worker = struct {
         return null;
     }
 
+    const MULTI_LANE_WINDOW_NS: u64 = 250_000_000;
+
+    fn isMultiLaneActive(w: *const Worker) bool {
+        const ts = w.last_multi_mb_ns.load(.acquire);
+        return ts > 0 and (nowNs() -| ts) <= MULTI_LANE_WINDOW_NS;
+    }
+
+    /// Adaptive H2 spin-wait budget: full budget on fast single-lane hops, 0 under
+    /// concurrent multi-lane ping-pong or slow large-payload GPU buckets (> spin_wait_us + 200 us)
+    /// to avoid CPU/driver contention during high-concurrency waves.
+    fn effectiveSpinWaitUs(w: *const Worker, n_rows: u32) u32 {
+        if (w.spin_wait_us == 0) return 0;
+        if (w.isMultiLaneActive()) return 0;
+        const hw_us = w.last_hw_gpu_us[gpuBucket(n_rows)].load(.acquire);
+        if (hw_us > w.spin_wait_us + 200) return 0;
+        return w.spin_wait_us;
+    }
+
+    /// Adaptive H2 spin-recv budget: full budget on fast single-lane hops, 0 under
+    /// concurrent multi-lane ping-pong or slow GPU buckets so MSG_DONTWAIT polling never
+    /// contends with sibling socket threads moving large payloads.
+    fn effectiveSpinRecvUs(w: *const Worker) u32 {
+        if (w.spin_recv_us == 0) return 0;
+        if (w.isMultiLaneActive()) return 0;
+        const last_rows = w.last_decode_rows_global.load(.acquire);
+        const hw_us = w.last_hw_gpu_us[gpuBucket(last_rows)].load(.acquire);
+        if (w.spin_wait_us > 0 and hw_us > w.spin_wait_us + 200) return 0;
+        return w.spin_recv_us;
+    }
+
     /// Off-critical-path pre-arming: called AFTER TCP response is sent for `(layer_id, mb, n_rows)`.
     /// Pre-encodes & pre-commits the predicted next remote layer on `queues[qi]` waiting on `gate_ev[qi]`.
     fn prearmDecodeAfterReply(w: *Worker, layer_id: u32, mb: u32, n_rows: u32) void {
         if (!w.prearm_enabled) return;
         if (w.ep.world > 1 or w.dims.expert_output_rms_norm) return;
-        if (!w.dual_queue and w.seen_multi_mb.load(.acquire)) return;
+        if (!w.dual_queue and w.isMultiLaneActive()) return;
         if (n_rows == 0 or n_rows > MAX_DECODE_ROWS) return;
+        if (n_rows > 4 and w.spin_wait_us > 0 and w.last_hw_gpu_us[gpuBucket(n_rows)].load(.acquire) > w.spin_wait_us + 200) return;
         const next_l = w.nextRemoteLayer(layer_id) orelse return;
         const layer = &(w.layers[next_l] orelse return);
         if (layer.is_mxfp8) return;
@@ -3080,7 +3142,7 @@ const Worker = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cmd = try w.commitDecodeDirect(layer_id, mb, n_rows, f32_out);
-        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.effectiveSpinWaitUs(n_rows), &w.hop_stats);
         const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
@@ -3132,7 +3194,7 @@ const Worker = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cmd = try w.commitDecodeXmma(layer_id, mb, n_rows, f32_out);
-        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.effectiveSpinWaitUs(n_rows), &w.hop_stats);
         const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
@@ -3236,7 +3298,7 @@ const Worker = struct {
                 cmd.commit();
             }
         }
-        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.effectiveSpinWaitUs(n_rows), &w.hop_stats);
         const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
@@ -3548,7 +3610,7 @@ const Worker = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cmd = try w.commitDecodePtrs(layer_id, mb, n_rows, wts_prescaled, f32_out);
-        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+        const wait_ns = common_hop.waitCmdSpinThenBlock(cmd, w.effectiveSpinWaitUs(n_rows), &w.hop_stats);
         const elapsed_us: u32 = @intCast(wait_ns / 1000);
         if (cmd.status() == .@"error") {
             if (cmd.failure()) |msg| {
@@ -3680,7 +3742,7 @@ const Worker = struct {
         // Rank 1 runs concurrently and writes into pre-posted RDMA RX buffers.
         var local_gpu_us: u32 = 0;
         if (local_cmd) |cmd| {
-            _ = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+            _ = common_hop.waitCmdSpinThenBlock(cmd, w.effectiveSpinWaitUs(n_rows), &w.hop_stats);
             const wait_us: u32 = elapsedUsU32(t_gpu0);
             if (cmd.status() == .@"error") {
                 if (cmd.failure()) |msg| {
@@ -3804,6 +3866,7 @@ const Worker = struct {
         else
             (w.mma_pf_gu_pipe != null and w.mma_pf_dn_pipe != null);
         const use_mma_pf = (layer.ptrs != null) and
+            (w.fp4_mode != .bf16 and w.fp4_mode != .fp8b128) and
             has_ptrs_pf_pipes and
             (n_rows >= AFD_FP8_WIRE_MIN_ROWS) and
             (active_experts > 0) and
@@ -3893,7 +3956,33 @@ const Worker = struct {
         }
 
         if (n_tiles > 0) {
-            if (layer.ptrs) |ptrs_buf| {
+            if (use_q4_mma_pf or use_contig_nax_pf) {
+                const contig = layer.contig.?;
+                const bn_gu: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 64 else 32;
+                const bn_dn: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 128 else 32;
+                const tg_sz: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 256 else 128;
+                e.setPipeline(if (use_contig_nax_pf) w.contig_nax_gu_pipe.? else w.mma_pf_gu_pipe.?);
+                e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                e.setBuffer(contig.su_buf, contig.su_off, 4);
+                e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
+                e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
+                e.setBuffer(pa.act.buf, pa.act.off, 7);
+                e.setValue(gargs, 8);
+                e.dispatchGroups(mtl.Size.of((w.dims.inter + bn_gu - 1) / bn_gu, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+
+                e.setPipeline(if (use_contig_nax_pf) w.contig_nax_dn_pipe.? else w.mma_pf_dn_pipe.?);
+                e.setBuffer(pa.act.buf, pa.act.off, 0);
+                e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
+                e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
+                e.setBuffer(pa.eout.buf, pa.eout.off, 5);
+                e.setValue(gargs, 6);
+                e.dispatchGroups(mtl.Size.of((w.dims.hidden + bn_dn - 1) / bn_dn, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+            } else if (layer.ptrs) |ptrs_buf| {
                 if (use_mma_pf) {
                     const pf_gu = if (layer.is_mxfp8) w.mxfp8_pipes.?.mma_pf_gu else w.mma_pf_gu_pipe.?;
                     const pf_dn = if (layer.is_mxfp8) w.mxfp8_pipes.?.mma_pf_dn else w.mma_pf_dn_pipe.?;
@@ -3942,73 +4031,46 @@ const Worker = struct {
                 }
             } else {
                 const contig = layer.contig.?;
-                if (use_q4_mma_pf or use_contig_nax_pf) {
-                    const bn_gu: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 64 else 32;
-                    const bn_dn: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 128 else 32;
-                    const tg_sz: u32 = if (use_contig_nax_pf or w.q4_nax_pf) 256 else 128;
-                    e.setPipeline(if (use_contig_nax_pf) w.contig_nax_gu_pipe.? else w.mma_pf_gu_pipe.?);
-                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                    e.setBuffer(contig.wg_buf, contig.wg_off, 1);
-                    e.setBuffer(contig.sg_buf, contig.sg_off, 2);
-                    e.setBuffer(contig.wu_buf, contig.wu_off, 3);
-                    e.setBuffer(contig.su_buf, contig.su_off, 4);
+                // 1. Grouped gate + up + activation
+                e.setPipeline(w.grp_gu_pipe);
+                e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
+                e.setBuffer(contig.wg_buf, contig.wg_off, 1);
+                e.setBuffer(contig.sg_buf, contig.sg_off, 2);
+                e.setBuffer(contig.wu_buf, contig.wu_off, 3);
+                e.setBuffer(contig.su_buf, contig.su_off, 4);
+                if (w.fp4_mode == .nvfp4) {
+                    e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 5);
+                    e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 6);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 7);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 8);
+                    e.setBuffer(pa.act.buf, pa.act.off, 9);
+                    e.setValue(gargs, 10);
+                } else {
                     e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
                     e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
                     e.setBuffer(pa.act.buf, pa.act.off, 7);
                     e.setValue(gargs, 8);
-                    e.dispatchGroups(mtl.Size.of((w.dims.inter + bn_gu - 1) / bn_gu, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
+                }
+                e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
 
-                    e.setPipeline(if (use_contig_nax_pf) w.contig_nax_dn_pipe.? else w.mma_pf_dn_pipe.?);
-                    e.setBuffer(pa.act.buf, pa.act.off, 0);
-                    e.setBuffer(contig.wd_buf, contig.wd_off, 1);
-                    e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                // 2. Grouped down_proj
+                e.setPipeline(w.grp_dn_pipe);
+                e.setBuffer(pa.act.buf, pa.act.off, 0);
+                e.setBuffer(contig.wd_buf, contig.wd_off, 1);
+                e.setBuffer(contig.sd_buf, contig.sd_off, 2);
+                if (w.fp4_mode == .nvfp4) {
+                    e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 3);
+                    e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 4);
+                    e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 5);
+                    e.setBuffer(pa.eout.buf, pa.eout.off, 6);
+                    e.setValue(gargs, 7);
+                } else {
                     e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
                     e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
                     e.setBuffer(pa.eout.buf, pa.eout.off, 5);
                     e.setValue(gargs, 6);
-                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + bn_dn - 1) / bn_dn, n_tiles, 1), mtl.Size.of(tg_sz, 1, 1));
-                } else {
-                    // 1. Grouped gate + up + activation
-                    e.setPipeline(w.grp_gu_pipe);
-                    e.setBuffer(pa.x[bk].buf, pa.x[bk].off, 0);
-                    e.setBuffer(contig.wg_buf, contig.wg_off, 1);
-                    e.setBuffer(contig.sg_buf, contig.sg_off, 2);
-                    e.setBuffer(contig.wu_buf, contig.wu_off, 3);
-                    e.setBuffer(contig.su_buf, contig.su_off, 4);
-                    if (w.fp4_mode == .nvfp4) {
-                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 5);
-                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 6);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 7);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 8);
-                        e.setBuffer(pa.act.buf, pa.act.off, 9);
-                        e.setValue(gargs, 10);
-                    } else {
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 5);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 6);
-                        e.setBuffer(pa.act.buf, pa.act.off, 7);
-                        e.setValue(gargs, 8);
-                    }
-                    e.dispatchGroups(mtl.Size.of((w.dims.inter + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
-
-                    // 2. Grouped down_proj
-                    e.setPipeline(w.grp_dn_pipe);
-                    e.setBuffer(pa.act.buf, pa.act.off, 0);
-                    e.setBuffer(contig.wd_buf, contig.wd_off, 1);
-                    e.setBuffer(contig.sd_buf, contig.sd_off, 2);
-                    if (w.fp4_mode == .nvfp4) {
-                        e.setBuffer(pa.ts_ones.buf, pa.ts_ones.off, 3);
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 4);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 5);
-                        e.setBuffer(pa.eout.buf, pa.eout.off, 6);
-                        e.setValue(gargs, 7);
-                    } else {
-                        e.setBuffer(pa.grp_tiles.buf, pa.grp_tiles.off, 3);
-                        e.setBuffer(pa.grp_slots.buf, pa.grp_slots.off, 4);
-                        e.setBuffer(pa.eout.buf, pa.eout.off, 5);
-                        e.setValue(gargs, 6);
-                    }
-                    e.dispatchGroups(mtl.Size.of((w.dims.hidden + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
                 }
+                e.dispatchGroups(mtl.Size.of((w.dims.hidden + 3) / 4, n_tiles, 1), mtl.Size.of(128, 1, 1));
             }
         }
 
@@ -4226,7 +4288,7 @@ const Worker = struct {
 
         var local_gpu_us: u32 = 0;
         if (local_cmd) |cmd| {
-            _ = common_hop.waitCmdSpinThenBlock(cmd, w.spin_wait_us, &w.hop_stats);
+            _ = common_hop.waitCmdSpinThenBlock(cmd, w.effectiveSpinWaitUs(n_rows), &w.hop_stats);
             const wait_us: u32 = elapsedUsU32(t_gpu0);
             if (cmd.status() == .@"error") {
                 if (cmd.failure()) |msg| {
@@ -5146,7 +5208,7 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
             auth_deadline_ns,
             &w.stop,
             w.last_rpc_ns.load(.acquire),
-            w.spin_recv_us,
+            w.effectiveSpinRecvUs(),
             w.spin_recv_window_ns,
             &w.hop_stats,
             w,
@@ -5328,8 +5390,11 @@ fn handleTcpConn(w: *Worker, fd: c_int) void {
                 break;
             }
             const mb: u32 = meta.mb_id;
-            if (mb != 0 and !w.seen_multi_mb.load(.monotonic)) {
-                w.seen_multi_mb.store(true, .release);
+            if (mb != 0) {
+                w.last_multi_mb_ns.store(nowNs(), .release);
+            }
+            if (n_rows <= MAX_DECODE_ROWS) {
+                w.last_decode_rows_global.store(n_rows, .release);
             }
 
             const n_pairs: usize = @as(usize, n_rows) * w.dims.topk;

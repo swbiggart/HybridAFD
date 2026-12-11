@@ -236,7 +236,7 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["selected"]["split"]["local_layers"], 22)
         self.assertEqual(res["selected"]["performance"]["source"], "measured")
-        self.assertEqual(res["selected"]["performance"]["tok_s"], 147.7)
+        self.assertEqual(res["selected"]["performance"]["tok_s"], 152.5)
         self.assertEqual(res["selected"]["wire_format"], "bf16")
 
         # Unmeasured context/slots exceeding receipt envelope -> estimated (NEVER "measured"!)
@@ -293,7 +293,7 @@ class TestHybridAFDCLI(unittest.TestCase):
             self.assertTrue(res_mm["ok"])
             self.assertEqual(res_mm["selected"]["split"]["local_layers"], 17)
             self.assertEqual(res_mm["selected"]["performance"]["source"], "measured")
-            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 49.3)
+            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 42.3)
 
     def test_download_index_driven_all_4_launch_models_and_zero_shard_hard_fail(self) -> None:
         cat = Catalog.load()
@@ -634,7 +634,7 @@ class TestHybridAFDCLI(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "replay")
-        self.assertAlmostEqual(res["tok_s"], 392.7, places=1)
+        self.assertAlmostEqual(res["tok_s"], 395.6, places=1)
 
         with tempfile.TemporaryDirectory() as td:
             wdir = _make_fake_dsv41_gpu_weights(Path(td) / "dsv41", local_layers=20)
@@ -2089,8 +2089,10 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertLessEqual(sel6["split"]["local_layers"], 11)
         self.assertEqual(sel6["split"]["engram_host_ram_gib"], 0.0)
         self.assertEqual(sel6["split"]["engram_offload"], "nvme")
-        self.assertEqual(sel6["performance"]["source"], "measured")
-        self.assertIsNotNone(sel6["performance"]["tok_s"])
+        # 1x RTX PRO 6000 DS41 receipt was archived into benchmarks/archive/ in the v0.3.0
+        # 16-anchor rotation (DeepSeek 3 -> 2), so active presets no longer mark it measured.
+        self.assertEqual(sel6["performance"]["source"], "unmeasured")
+        self.assertIsNone(sel6["performance"]["tok_s"])
         self.assertIn("--gpus 1", sel6["commands"]["gpu_serve"])
         self.assertIn("--engram-offload nvme", sel6["commands"]["gpu_serve"])
 
@@ -2112,17 +2114,17 @@ class TestHybridAFDCLI(unittest.TestCase):
             parser.parse_args([
                 "plan", "--vram", "32", "--gpus", "1", "--mac-ram", "512",
                 "--model", "deepseek-v41-flash", "--local-layers", "0",
-                "--context", "131072", "--engram-offload", "nvme",
+                "--context", "131072", "--engram-offload", "rtx_ram",
             ])
         )
         self.assertTrue(p_5090_k0_131k["ok"])
         self.assertEqual(p_5090_k0_131k["selected"]["performance"]["source"], "estimated")
-        # Matching 64K context -> measured!
+        # Matching 64K context + Host-RAM Engram -> measured!
         p_5090_k0 = run_plan_cmd(
             parser.parse_args([
                 "plan", "--vram", "32", "--gpus", "1", "--mac-ram", "512",
                 "--model", "deepseek-v41-flash", "--local-layers", "0",
-                "--context", "65536", "--engram-offload", "nvme",
+                "--context", "65536", "--engram-offload", "rtx_ram",
             ])
         )
         self.assertTrue(p_5090_k0["ok"])

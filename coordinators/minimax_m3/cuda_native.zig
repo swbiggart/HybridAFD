@@ -10,6 +10,7 @@ const cfg = @import("config.zig");
 const shard = @import("cuda_shard.zig");
 const weights = @import("cuda_weights.zig");
 const engine = @import("cuda_engine.zig");
+const state = @import("cuda_state.zig");
 const follow = @import("cuda_follow.zig");
 const mm_lanes = @import("cuda_lanes.zig");
 const vision_mod = @import("cuda_vision.zig");
@@ -20,7 +21,7 @@ pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-
 pub const default_context: i64 = 32768;
 pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = engine.prompt_rows;
-/// Kept prompt states are taken on a 64-token grid aligned to attention tiles (matching warm prefix reuse).
+/// Kept prompt states align to `snap_grid = 64` (half of one 128-token KV page) for warm TTFT hits.
 pub const snap_grid: u32 = engine.snap_grid;
 pub const explains_open = true;
 
@@ -56,7 +57,25 @@ pub const Loaded = struct {
     peer_room: ?Peer = null,
     target: *anyopaque, // the prompt cache keeps this rank group's states (snap_*)
     vision: ?*vision_mod.Images = null, // the server's image offer (rank 0's processor and limits)
+    /// D26 shared growing paged KV layout: eliminates non-paged per-slot KV slab caps.
+    layout: ?core.kv_pool.Layout = null,
+    engine_paged: bool = false,
+    host_snaps: bool = false,
 };
+
+/// Startup pool attachment invoked once by `native/cuda.zig` after `kv_pool.plan` determines
+/// pooled stream concurrency (`streams + 1`) and shared KV `pages` across all ranks.
+pub fn attach(p: *anyopaque, streams: u32, pages: usize) !void {
+    const own: *Owned = @ptrCast(@alignCast(p));
+    try own.lanes.x.pool(@as(usize, streams) + 1, pages);
+}
+
+/// Expose MiniMax-M3's shared growing KV pool to TensorFold's load/admission ledger.
+pub fn kvPool(p: *anyopaque) ?core.kv_pool.Source {
+    const own: *Owned = @ptrCast(@alignCast(p));
+    const kp = own.e.kv_pool orelse return null;
+    return .{ .pool = kp.rawPool(), .page_tokens = state.page_tokens };
+}
 
 /// The tower's bytes on this rank: the last rank holds it, sized from its tensors (every rank's staging is small).
 pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, world: u32) !u64 {
@@ -215,7 +234,13 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         std.Io.Dir.cwd().access(io, path, .{}) catch break :blk false;
         break :blk true;
     };
-    own.e = try engine.Engine.init(gpa, io, ctx.d, ctx, dir, p.rank, p.world, .{ .capacity = cap, .drafts = o.drafts, .drafter = o.drafts and has, .vision = o.vision });
+    own.e = try engine.Engine.init(gpa, io, ctx.d, ctx, dir, p.rank, p.world, .{
+        .capacity = cap,
+        .drafts = o.drafts,
+        .drafter = o.drafts and has,
+        .vision = o.vision,
+        .defer_bind = true,
+    });
     errdefer own.e.deinit();
     if (p.world > 1) {
         own.link = try follow.Link.init(gpa, ctx.d, &own.lib.?, own.comm, own.e.stream, @max(cap, engine.prompt_rows));
@@ -264,17 +289,22 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     own.lanes.priority_copies = priority_copies;
     var facts = own.lanes.facts();
     facts.draft_kv = if (own.e.drafter) |d| .{ .bytes = @import("cuda_dspark.zig").Caches.bytes(d.w.c.layers, d.w.c.kv_heads / own.e.share.world, own.e.capacity), .dtype = .bf16 } else null;
+    const fixed_stream_bytes = own.e.seqFixedBytes();
+    const kv_layout = state.kvLayout(&own.e.c, own.e.share.kv.len(), own.e.capacity, fixed_stream_bytes);
     return .{
         .backend = own.lanes.backend(),
         .facts = facts,
         .rows = mm_lanes.max_rows,
-        .stream_bytes = own.e.seqBytes(),
+        .stream_bytes = @intCast(fixed_stream_bytes),
         .free_streams = 1,
         .ctx = own,
         .deinit = close,
         .peer_room = peer,
         .target = own,
         .vision = own.e.images,
+        .layout = kv_layout,
+        .engine_paged = true,
+        .host_snaps = @import("cuda_afd_helpers.zig").useHostSnaps(own.e.afd != null),
     };
 }
 

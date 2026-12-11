@@ -1004,6 +1004,8 @@ static ShapeSpec get_shape(QuantKind q, const std::string& name_in) {
   }
   if (name == "dsv41")               return {"dsv41",               5120u, 2304u,  6u, 24u, 8u, false, false, 1u, 10.0f, 1.702f, 1.0f, "deepseek-ai/DeepSeek-V4.1"};
   if (name == "qwen4_35b")           return {"qwen4_35b",           2048u,  512u,  8u, 64u, 8u, false, false, 0u,  0.0f, 1.702f, 1.0f, (q == QuantKind::Bf16) ? "Qwen/Qwen4-35B-A3B" : "Qwen/Qwen4-35B-A3B-FP8"};
+  if (name == "hy4_flash")           return {"hy4_flash",           1536u, 1536u, 16u, 64u, 8u, true,  false, 1u, 10.0f, 1.702f, 1.0f, "tencent/Hy4-flash-FP8"};
+  if (name == "glm53_flash")         return {"glm53_flash",         4096u, 2048u,  8u, 16u, 8u, true,  false, 1u, 10.0f, 1.702f, 1.0f, "zai-org/GLM-5.3-Flash"};
   if (name == "moe_d6144_i2560_g16") return {"moe_d6144_i2560_g16", 6144u, 2560u,  8u, 16u, 8u, false, false, 0u, 0.0f, 1.702f, 1.0f, "generic/moe-6144x2560"};
   ShapeSpec dyn{};
   if (try_parse_geo_slug(q, name, dyn)) {
@@ -2420,7 +2422,7 @@ static double measure_memcpy_gbps(
 }
 
 static Tier1Config default_cfg_for_shape(QuantKind q, const ShapeSpec& sp, const std::string& op) {
-  if ((q == QuantKind::Nvfp4 || q == QuantKind::Mxfp4) && sp.use_ptrs) {
+  if (is_fp4_or_fp8_or_bf16(q) && sp.use_ptrs) {
     return (op == "gate_up_glu") ? Tier1Config{4, 2, 1, 0} : Tier1Config{4, 4, 1, 0};
   }
   return default_cfg_for(q, op);
@@ -4845,7 +4847,7 @@ int main(int argc, char** argv) {
 
       const Tier1Config def_gu = default_cfg_for_shape(quant, sp, "gate_up_glu");
       const Tier1Config def_dc = default_cfg_for_shape(quant, sp, "down_combine");
-      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
+      const bool eff_ptrs = (is_fp4_or_fp8_or_bf16(quant) && sp.use_ptrs);
       const int c4_gu = eff_ptrs ? (sp.no_gate ? 0 : 1) : -1;
       const int c5_gu = (eff_ptrs || quant == QuantKind::Mxfp4 || quant == QuantKind::Nvfp4) ? static_cast<int>(sp.act_mode) : -1;
       const float c6_gu = (quant == QuantKind::Mxfp4 || (!eff_ptrs && quant == QuantKind::Nvfp4)) ? sp.act_limit : -1.0f;
@@ -4973,7 +4975,7 @@ int main(int argc, char** argv) {
 
       const Tier1Config def_gu = default_cfg_for_shape(quant, sp, "gate_up_glu");
       const Tier1Config def_dc = default_cfg_for_shape(quant, sp, "down_combine");
-      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
+      const bool eff_ptrs = (is_fp4_or_fp8_or_bf16(quant) && sp.use_ptrs);
       const int c4_gu = eff_ptrs ? (sp.no_gate ? 0 : 1) : -1;
       const int c5_gu = (eff_ptrs || quant == QuantKind::Mxfp4 || quant == QuantKind::Nvfp4) ? static_cast<int>(sp.act_mode) : -1;
       const float c6_gu = (quant == QuantKind::Mxfp4 || (!eff_ptrs && quant == QuantKind::Nvfp4)) ? sp.act_limit : -1.0f;
@@ -5762,8 +5764,8 @@ int main(int argc, char** argv) {
         const Tier1Config& cfg = std::get<3>(tup);
         const ShapeSpec sp_e = get_shape(quant, sh);
         const std::string fn = kernel_fn_name_for_shape(quant, sp_e, op);
-        const int ec4 = (quant == QuantKind::Nvfp4 && sp_e.use_ptrs && op == "gate_up_glu") ? (sp_e.no_gate ? 0 : 1) : -1;
-        const int ec5 = (((quant == QuantKind::Nvfp4 && sp_e.use_ptrs) || quant == QuantKind::Mxfp4) && op == "gate_up_glu") ? static_cast<int>(sp_e.act_mode) : -1;
+        const int ec4 = (is_fp4_or_fp8_or_bf16(quant) && sp_e.use_ptrs && op == "gate_up_glu") ? (sp_e.no_gate ? 0 : 1) : -1;
+        const int ec5 = (((is_fp4_or_fp8_or_bf16(quant) && sp_e.use_ptrs) || quant == QuantKind::Mxfp4) && op == "gate_up_glu") ? static_cast<int>(sp_e.act_mode) : -1;
         const float ec6 = (quant == QuantKind::Mxfp4 && op == "gate_up_glu") ? sp_e.act_limit : -1.0f;
         std::string key = sh + ":" + fn + ":" + cfg.key();
         if (pso_cache.count(key)) continue;
@@ -5814,7 +5816,7 @@ int main(int argc, char** argv) {
         sp = ws.shape;
         id<MTLComputePipelineState> eff_bgu = base_gu_pipe;
         id<MTLComputePipelineState> eff_bdc = base_dc_pipe;
-        const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
+        const bool eff_ptrs = (is_fp4_or_fp8_or_bf16(quant) && sp.use_ptrs);
         if (eff_ptrs) {
           double bms = 0.0;
           eff_bgu = make_pipeline(device, base_lib, baseline_ptrs_fn_name(quant, "gate_up_glu"), nullptr, err, bms, -1, static_cast<int>(sp.act_mode));
@@ -5914,7 +5916,7 @@ int main(int argc, char** argv) {
 
       const Tier1Config def_gu = default_cfg_for_shape(quant, sp, "gate_up_glu");
       const Tier1Config def_dc = default_cfg_for_shape(quant, sp, "down_combine");
-      const bool eff_ptrs = ((quant == QuantKind::Nvfp4 || quant == QuantKind::Mxfp4 || quant == QuantKind::Mxfp8) && sp.use_ptrs);
+      const bool eff_ptrs = (is_fp4_or_fp8_or_bf16(quant) && sp.use_ptrs);
       const int c4_gu = eff_ptrs ? (sp.no_gate ? 0 : 1) : -1;
       const int c5_gu = (eff_ptrs || quant == QuantKind::Mxfp4 || quant == QuantKind::Nvfp4) ? static_cast<int>(sp.act_mode) : -1;
       const float c6_gu = (quant == QuantKind::Mxfp4 || (!eff_ptrs && quant == QuantKind::Nvfp4)) ? sp.act_limit : -1.0f;

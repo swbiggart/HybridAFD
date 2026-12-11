@@ -3,6 +3,7 @@
 const std = @import("std");
 const common = @import("afd_common");
 const wire = common.afd_client;
+pub const pipeline = common.afd_pipeline;
 const stats_http = common.stats_http;
 
 pub const AFD_WIRE_MAGIC: u32 = wire.AFD3_WIRE_MAGIC;
@@ -162,9 +163,22 @@ pub fn parseLocalMask(total_layers: usize, has_worker: bool) u64 {
 pub const Client = struct {
     inner: *wire.Client,
     pending: [2]wire.PendingRpc = undefined,
+    pingpong: bool = true,
+    pingpong_min_rows: usize = 2,
+    worker_cap_flags: u32 = wire.AFD_CAP_PINGPONG,
+
+    pub fn pipelineConfig(self: *const Client) pipeline.PipelineConfig {
+        return .{
+            .enabled = self.pingpong,
+            .min_rows = self.pingpong_min_rows,
+            .worker_cap_flags = self.worker_cap_flags,
+        };
+    }
 
     pub fn open(spec: []const u8, hidden: usize, inter: usize, experts: usize, topk: usize, layers: usize, quant_mode: u32, remote_mask: u64) !Client {
         const hp = try wire.parseHostPort(spec, wire.AFD_DEFAULT_PORT);
+        const pingpong = pipeline.envPingPongEnabled();
+        const pingpong_min_rows = pipeline.envMinRows();
         const inner = try wire.Client.open(std.heap.c_allocator, .{
             .host = hp.host,
             .port = hp.port,
@@ -173,6 +187,8 @@ pub const Client = struct {
             .topk = topk,
             .open_ctrl_socket = true,
             .wts_prescaled = true,
+            .pingpong = pingpong,
+            .pingpong_min_rows = pingpong_min_rows,
             .prefill_compress = false,
             .fp8_wire = false,
             .max_prefill_buf_rows = 0,
@@ -195,6 +211,8 @@ pub const Client = struct {
             return error.AfdWorkerModelMismatch;
         }
         inner.has_worker_info = (info.cap_flags & wire.AFD_CAP_WORKER_INFO) != 0;
+        const worker_caps: u32 = if (info.cap_flags != 0) info.cap_flags else wire.AFD_CAP_PINGPONG;
+        global_stats.pingpong_enabled.store(pingpong and ((worker_caps & wire.AFD_CAP_PINGPONG) != 0), .release);
 
         const health = try inner.queryHealthAfd3();
         if ((health.remote_mask & remote_mask) != remote_mask) {
@@ -203,13 +221,20 @@ pub const Client = struct {
         }
         if (inner.has_worker_info) inner.refreshWorkerInfo(&global_stats);
 
-        std.log.info("qwen4_afd: connected to Mac worker {s} (mode={d}, remote_mask=0x{x}, mac_metal={d:.2} GiB)", .{
+        std.log.info("qwen4_afd: connected to Mac worker {s} (mode={d}, remote_mask=0x{x}, pingpong={}@{d}, mac_metal={d:.2} GiB)", .{
             spec,
             quant_mode,
             remote_mask,
+            pingpong,
+            pingpong_min_rows,
             @as(f64, @floatFromInt(health.metal_active_bytes)) / @as(f64, 1 << 30),
         });
-        return .{ .inner = inner };
+        return .{
+            .inner = inner,
+            .pingpong = pingpong,
+            .pingpong_min_rows = pingpong_min_rows,
+            .worker_cap_flags = worker_caps,
+        };
     }
 
     pub fn registerGlobal(self: *Client) void {

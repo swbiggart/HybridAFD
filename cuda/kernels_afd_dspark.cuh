@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "kernels_sm120_common.cuh"
+#include "segment_graph.cuh"
 #include "tuning_table.cuh"
 
 namespace k_afd {
@@ -550,13 +551,14 @@ inline void dispatch_bf16_lm_head_decode(
 // 4. Upper-Layer AFD FFN Join (shared_f32_r0 + shared_f32_r1 + mac_routed_bf16 -> bf16 + hc_post)
 // ============================================================================
 __global__ __launch_bounds__(256) void afd_add_routed_hc_post_kernel(
-        const uint16_t* __restrict__ shared_bf16,
+        const uint16_t* shared_bf16,
         const uint16_t* __restrict__ routed_bf16,
         const uint16_t* __restrict__ x1,
         const float* __restrict__ post,
         const float* __restrict__ comb,
         uint16_t* __restrict__ x_out,
         uint32_t R, uint32_t H) {
+    hybridafd::pdl_enter();
     const uint32_t row = blockIdx.y;
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= R || d >= H) return;

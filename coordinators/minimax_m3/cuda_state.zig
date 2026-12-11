@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from upstream TensorFold (third_party/TENSORFOLD_PIN) and modified for HybridAFD.
-//! A rank's MiniMax-M3.1-Flash CUDA memory: a sequence's caches and a forward's buffers.
+//! A rank's MiniMax-M3.1-Flash CUDA memory: D26 shared growing paged KV pool, sequences' caches, and forward buffers.
 
 const std = @import("std");
 const cuda = @import("cuda");
 const cfg = @import("config.zig");
 const weights = @import("cuda_weights.zig");
+const kv_pool_mod = @import("core").kv_pool;
+const kv_paged = @import("afd_common").kv_paged;
 
 /// Rows one stream's verify window takes at most (the pending token and its drafts).
 pub const window_rows = 32;
@@ -13,6 +15,8 @@ pub const window_rows = 32;
 pub const batch_rows = 32;
 /// Rows a prompt chunk takes at most: each expert's weights are read once a chunk.
 pub const prompt_rows = 2048;
+/// Tokens per physical KV page (exact match to MiniMax-M3 index block `c.block = 128` and `2 * snap_grid`).
+pub const page_tokens: u32 = 128;
 
 /// Sub-allocations of one device allocation, 256-byte aligned like the driver's own.
 const Arena = struct {
@@ -57,16 +61,258 @@ pub fn cacheBytes(c: *const cfg.Config, kv_heads: usize, capacity: usize) usize 
     return arenaBytes(&.{@as(usize, c.layers) * slots(c, capacity) * rowBytes(c, kv_heads)});
 }
 
-/// One stream's caches: each layer's keys [slots][kv][128], values, then index keys [slots][128], at layer_at.
+/// Byte offsets of every layer's K, V, and index-K slabs inside a single 128-token physical page.
+/// Each 128-token slab is an exact multiple of 32 KiB (256-byte aligned with zero padding waste).
+pub const PagedKvLayout = struct {
+    k_off: [cfg.max_layers]usize = @splat(0),
+    v_off: [cfg.max_layers]usize = @splat(0),
+    ik_off: [cfg.max_layers]usize = @splat(0),
+    layers: usize = 0,
+    kv_heads: usize = 0,
+    page_tokens: u32 = page_tokens,
+    page_bytes: usize = 0,
+
+    pub fn of(c: *const cfg.Config, kv_heads: usize) PagedKvLayout {
+        var out: PagedKvLayout = .{
+            .layers = c.layers,
+            .kv_heads = kv_heads,
+            .page_tokens = page_tokens,
+        };
+        const kv_slab: usize = @as(usize, page_tokens) * kv_heads * c.head_dim * 2;
+        const ik_slab: usize = @as(usize, page_tokens) * c.index_dim * 2;
+        var off: usize = 0;
+        for (0..c.layers) |l| {
+            off = std.mem.alignForward(usize, off, 256);
+            out.k_off[l] = off;
+            off += kv_slab;
+            off = std.mem.alignForward(usize, off, 256);
+            out.v_off[l] = off;
+            off += kv_slab;
+            off = std.mem.alignForward(usize, off, 256);
+            out.ik_off[l] = off;
+            off += ik_slab;
+        }
+        out.page_bytes = std.mem.alignForward(usize, off, 256);
+        return out;
+    }
+
+    pub fn pagesFor(self: *const PagedKvLayout, tokens: usize) usize {
+        if (tokens == 0) return 0;
+        return std.math.divCeil(usize, tokens, self.page_tokens) catch unreachable;
+    }
+
+    pub fn pageElemStride(self: *const PagedKvLayout) usize {
+        return self.page_bytes / 2;
+    }
+};
+
+/// Declarative TensorFold `kv_pool.Layout` for MiniMax-M3.1-Flash so `native/cuda.zig` plans
+/// pooled concurrency across all concurrent streams instead of reserving full-context slabs per slot.
+pub fn kvLayout(c: *const cfg.Config, kv_heads: usize, capacity: usize, fixed_bytes: u64) kv_pool_mod.Layout {
+    const kvl = PagedKvLayout.of(c, kv_heads);
+    const max_pages = kvl.pagesFor(slots(c, capacity));
+    return .{
+        .fixed_bytes = fixed_bytes + @as(u64, max_pages) * @sizeOf(u32),
+        .token_bytes = @intCast(kvl.page_bytes / kvl.page_tokens),
+        .page_tokens = kvl.page_tokens,
+        .snap_bytes = 0,
+        .full_layers = c.layers,
+    };
+}
+
+/// CUDA pool backend adapter for `afd_common.kv_paged.SharedPool`:
+/// allocates fixed device buffers ONCE at startup and performs stream-ordered page-table uploads
+/// and device-to-device Copy-on-Write page clones without mid-pass allocations.
+pub const CudaPoolBackend = struct {
+    pub const Buffer = cuda.DeviceBuffer;
+    d: *const cuda.Driver,
+    stream: cuda.Stream,
+
+    pub fn allocate(self: *CudaPoolBackend, bytes: usize) !Buffer {
+        var buf = try cuda.DeviceBuffer.alloc(self.d, @max(bytes, 256));
+        errdefer buf.free();
+        try buf.fill8(0, null);
+        return buf;
+    }
+
+    pub fn release(_: *CudaPoolBackend, buf: Buffer) void {
+        var owned = buf;
+        owned.free();
+    }
+
+    pub fn copy(self: *CudaPoolBackend, dst: Buffer, dst_off: usize, src: Buffer, src_off: usize, bytes: usize) !void {
+        try self.d.check(
+            self.d.api.cuMemcpyDtoDAsync_v2(dst.ptr + dst_off, src.ptr + src_off, bytes, self.stream.handle),
+            "mm3 paged kv CoW copy",
+        );
+    }
+
+    pub fn writeTable(self: *CudaPoolBackend, table_buf: Buffer, entry_offset: usize, ids: []const u32) !void {
+        if (ids.len == 0) return;
+        const dst_ptr = table_buf.ptr + entry_offset * @sizeOf(u32);
+        try cuda.copy_source.enqueue(self.d, dst_ptr, std.mem.sliceAsBytes(ids), self.stream);
+    }
+
+    pub fn bufferId(buf: Buffer) u64 {
+        return buf.ptr;
+    }
+};
+
+/// Startup-allocated shared growing KV page pool for MiniMax-M3.1-Flash (CUDA).
+/// Owns ONE fixed backing KV arena and ONE fixed per-slot page-table buffer for the server's lifetime.
+pub const KvPool = struct {
+    const CorePool = kv_paged.SharedPool(kv_pool_mod, CudaPoolBackend);
+    pub const Telemetry = kv_paged.Telemetry;
+
+    gpa: std.mem.Allocator,
+    pb: *CudaPoolBackend,
+    kv_layout: PagedKvLayout,
+    core: *CorePool,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        d: *const cuda.Driver,
+        stream: cuda.Stream,
+        c: *const cfg.Config,
+        kv_heads: usize,
+        max_slots: usize,
+        capacity: usize,
+        total_pages: usize,
+    ) !*KvPool {
+        const kvl = PagedKvLayout.of(c, kv_heads);
+        const max_pages = kvl.pagesFor(slots(c, capacity));
+        const pb = try gpa.create(CudaPoolBackend);
+        errdefer gpa.destroy(pb);
+        pb.* = .{ .d = d, .stream = stream };
+
+        const core = try CorePool.init(gpa, pb, .{
+            .page_tokens = kvl.page_tokens,
+            .page_bytes = @intCast(kvl.page_bytes),
+            .max_slots = max_slots,
+            .max_pages_per_slot = max_pages,
+            .total_pages = total_pages,
+        });
+        errdefer core.deinit();
+
+        const self = try gpa.create(KvPool);
+        self.* = .{ .gpa = gpa, .pb = pb, .kv_layout = kvl, .core = core };
+        return self;
+    }
+
+    pub fn deinit(self: *KvPool) void {
+        const gpa = self.gpa;
+        self.core.deinit();
+        gpa.destroy(self.pb);
+        gpa.destroy(self);
+    }
+
+    pub fn backingPtr(self: *const KvPool) u64 {
+        return self.core.backing.ptr;
+    }
+
+    pub fn tablesPtr(self: *const KvPool) u64 {
+        return self.core.page_tables.ptr;
+    }
+
+    pub fn slotTablePtr(self: *const KvPool, slot: usize) u64 {
+        return self.core.page_tables.ptr + self.core.slotTableByteOffset(slot);
+    }
+
+    pub fn pageBytes(self: *const KvPool) usize {
+        return self.kv_layout.page_bytes;
+    }
+
+    pub fn pageElemStride(self: *const KvPool) usize {
+        return self.kv_layout.pageElemStride();
+    }
+
+    pub fn pageTokens(self: *const KvPool) u32 {
+        return self.kv_layout.page_tokens;
+    }
+
+    pub fn maxPages(self: *const KvPool) usize {
+        return self.core.cfg.max_pages_per_slot;
+    }
+
+    pub fn maxSlots(self: *const KvPool) usize {
+        return self.core.cfg.max_slots;
+    }
+
+    pub fn ensureWritable(self: *KvPool, slot: usize, start_pos: usize, end_pos: usize) !void {
+        try self.core.ensureWritableRange(slot, start_pos, end_pos);
+    }
+
+    pub fn trimSlot(self: *KvPool, slot: usize, kept_tokens: usize) void {
+        self.core.trimSlot(slot, kept_tokens);
+    }
+
+    pub fn shareCompleted(self: *KvPool, slot: usize, tokens: []const u32) !usize {
+        return self.core.shareCompletedPages(slot, tokens);
+    }
+
+    pub fn adoptPrefix(self: *KvPool, slot: usize, tokens: []const u32) !usize {
+        return self.core.adoptPrefix(slot, tokens);
+    }
+
+    pub fn adoptRetainedPages(self: *KvPool, slot: usize, page_ids: []const u32) !void {
+        try self.core.adoptRetainedPages(slot, page_ids);
+    }
+
+    pub fn retainPage(self: *KvPool, page_id: u32) void {
+        self.core.retainPage(page_id);
+    }
+
+    pub fn releasePage(self: *KvPool, page_id: u32) void {
+        self.core.releasePage(page_id);
+    }
+
+    pub fn releaseSlot(self: *KvPool, slot: usize) void {
+        self.core.releaseSlot(slot);
+    }
+
+    pub fn slotPageIds(self: *const KvPool, slot: usize) []const u32 {
+        return self.core.slotPageIds(slot);
+    }
+
+    pub fn telemetry(self: *const KvPool) Telemetry {
+        return self.core.telemetry();
+    }
+
+    pub fn rawPool(self: *KvPool) *kv_pool_mod.Pool {
+        return &self.core.pool;
+    }
+};
+
+/// One stream's caches: either bound to the startup-allocated shared growing paged `KvPool`
+/// (D26 default: zero per-slot KV slab, fixed backing + page-table pointers) or legacy contiguous slab.
 pub const State = struct {
-    arena: Arena,
-    layer_at: []u64,
+    pub const PagedBinding = struct {
+        pool: *KvPool,
+        slot: usize,
+    };
+
+    arena: ?Arena = null,
+    layer_at: []u64 = &.{},
+    paged: ?PagedBinding = null,
     kv_heads: usize,
     capacity: usize,
     pos: usize = 0,
     pending: usize = 0, // rows the last forward wrote past pos (committed by keep)
     gpa: std.mem.Allocator,
 
+    /// Bind a stream slot to the shared growing paged KV pool (zero per-slot KV slab allocation).
+    pub fn initPaged(gpa: std.mem.Allocator, pool: *KvPool, pool_slot: usize, kv_heads: usize, capacity: usize) State {
+        return .{
+            .arena = null,
+            .layer_at = &.{},
+            .paged = .{ .pool = pool, .slot = pool_slot },
+            .kv_heads = kv_heads,
+            .capacity = capacity,
+            .gpa = gpa,
+        };
+    }
+
+    /// Legacy contiguous per-stream KV allocation (retained for standalone/unit-test callers).
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const cfg.Config, kv_heads: usize, capacity: usize) !State {
         const per = slots(c, capacity) * rowBytes(c, kv_heads);
         var at: [1]u64 = undefined;
@@ -74,29 +320,83 @@ pub const State = struct {
         errdefer a.buf.free();
         const layer_at = try gpa.alloc(u64, c.layers);
         for (layer_at, 0..) |*l, i| l.* = at[0] + i * per;
-        return .{ .arena = a, .layer_at = layer_at, .kv_heads = kv_heads, .capacity = capacity, .gpa = gpa };
+        return .{ .arena = a, .layer_at = layer_at, .paged = null, .kv_heads = kv_heads, .capacity = capacity, .gpa = gpa };
     }
 
     pub fn deinit(st: *State) void {
-        st.gpa.free(st.layer_at);
-        st.arena.buf.free();
+        if (st.paged) |pb| {
+            pb.pool.releaseSlot(pb.slot);
+        }
+        if (st.layer_at.len > 0) st.gpa.free(st.layer_at);
+        if (st.arena) |*a| a.buf.free();
         st.* = undefined;
     }
 
+    pub fn isPaged(st: *const State) bool {
+        return st.paged != null;
+    }
+
     pub fn keys(st: *const State, l: usize) u64 {
+        if (st.paged) |pb| return pb.pool.backingPtr() + pb.pool.kv_layout.k_off[l];
         return st.layer_at[l];
     }
 
     pub fn values(st: *const State, c: *const cfg.Config, l: usize) u64 {
+        if (st.paged) |pb| return pb.pool.backingPtr() + pb.pool.kv_layout.v_off[l];
         return st.layer_at[l] + slots(c, st.capacity) * st.kv_heads * c.head_dim * 2;
     }
 
     pub fn indexKeys(st: *const State, c: *const cfg.Config, l: usize) u64 {
+        if (st.paged) |pb| return pb.pool.backingPtr() + pb.pool.kv_layout.ik_off[l];
         return st.layer_at[l] + slots(c, st.capacity) * st.kv_heads * c.head_dim * 2 * 2;
     }
 
-    /// A fresh sequence: the caches need no clearing (reads stop at pos), only the length.
+    pub fn kvPageTablePtr(st: *const State) u64 {
+        const pb = st.paged.?;
+        return pb.pool.slotTablePtr(pb.slot);
+    }
+
+    pub fn kvPageBytes(st: *const State) usize {
+        return st.paged.?.pool.pageBytes();
+    }
+
+    pub fn kvPageElemStride(st: *const State) usize {
+        return st.paged.?.pool.pageElemStride();
+    }
+
+    pub fn kvPageTokens(st: *const State) u32 {
+        return st.paged.?.pool.pageTokens();
+    }
+
+    pub fn kvMaxPages(st: *const State) usize {
+        return st.paged.?.pool.maxPages();
+    }
+
+    pub fn pageIdAt(st: *const State, page_idx: usize) u32 {
+        const pb = st.paged.?;
+        return pb.pool.slotPageIds(pb.slot)[page_idx];
+    }
+
+    pub fn ensureWritable(st: *State, start_pos: usize, end_pos: usize) !void {
+        if (st.paged) |pb| try pb.pool.ensureWritable(pb.slot, start_pos, end_pos);
+    }
+
+    pub fn trimToPos(st: *State) void {
+        if (st.paged) |pb| pb.pool.trimSlot(pb.slot, st.pos);
+    }
+
+    pub fn shareCompleted(st: *State, tokens: []const u32) !usize {
+        if (st.paged) |pb| return pb.pool.shareCompleted(pb.slot, tokens);
+        return 0;
+    }
+
+    pub fn adoptRetainedPages(st: *State, page_ids: []const u32) !void {
+        if (st.paged) |pb| try pb.pool.adoptRetainedPages(pb.slot, page_ids);
+    }
+
+    /// A fresh sequence: releases any leased pages back to the shared pool (ref-counted) and resets length.
     pub fn reset(st: *State) void {
+        if (st.paged) |pb| pb.pool.releaseSlot(pb.slot);
         st.pos = 0;
         st.pending = 0;
     }

@@ -177,7 +177,7 @@ pub const Lanes = struct {
         return if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len);
     }
 
-    /// The stream's kept state, where its prompt pass starts (null: none, off the snap grid, or no longer held).
+    /// The stream's kept state, where its prompt pass starts (null: none, off the `snap_grid=64` grid, or stale).
     fn resumeFrom(self: *Lanes, s: *lanes.Stream, len: usize) ?engine.Resume {
         const saved = s.reuse.saved orelse return null;
         const k: *const engine.Kept = @ptrCast(@alignCast(saved));
@@ -190,20 +190,20 @@ pub const Lanes = struct {
         return .{ .id = k.id, .at = k.at };
     }
 
-    /// Cap the current prompt chunk so we land cleanly on the next `snap_grid`-aligned reuse mark.
-    fn chunkLimit(s: *const lanes.Stream, at: usize) usize {
-        const len = s.prompt().len;
-        var limit: usize = @min(@as(usize, engine.prompt_rows), len - at);
+    /// Next chunk end from `at`: stops at any `snap_grid=64`-aligned prompt-cache mark strictly inside
+    /// `(at, min(len, at + prompt_rows)]` so warm snapshots capture cleanly on the 64-token grid.
+    fn nextChunkEnd(s: *const lanes.Stream, at: usize, len: usize) usize {
+        var end = @min(len, at + engine.prompt_rows);
         for (s.reuse.marks) |m| {
-            const mu: usize = m;
-            if (mu > at and mu < at + limit and mu % engine.snap_grid == 0) {
-                limit = mu - at;
+            const cut: usize = m;
+            if (cut > at and cut < end and cut % engine.snap_grid == 0) {
+                end = cut;
             }
         }
-        return limit;
+        return end;
     }
 
-    /// The prompt pass stands at `at` (a snap_grid-aligned boundary): the store keeps the state there when it marked it.
+    /// The prompt pass stands at `at` (a `snap_grid=64`-aligned boundary): keep the state if marked.
     fn mark(s: *lanes.Stream, at: usize) void {
         if (at == 0) return;
         const hook = s.reuse.hook orelse return;
@@ -214,17 +214,18 @@ pub const Lanes = struct {
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         const self = of(ptr);
         const from = try self.opening(s);
+        const ids = s.prompt();
         var at: usize = if (from) |r| r.at else 0;
         var resume_from = from;
         while (true) {
             if (resume_from == null) mark(s, at);
-            const step_rows = chunkLimit(s, at);
-            if (try self.x.chunkSpan(s.prompt(), at, step_rows, resume_from, .{ .ptr = s, .check = cancelled })) |first| {
+            const end = nextChunkEnd(s, at, ids.len);
+            if (try self.x.chunkSpan(ids, at, end, resume_from, .{ .ptr = s, .check = cancelled })) |first| {
                 self.lanes.getPtr(s).?.first = self.take(first);
                 return;
             }
-            at += step_rows;
             resume_from = null;
+            at = end;
         }
     }
 
@@ -238,13 +239,14 @@ pub const Lanes = struct {
         const at = going orelse if (from) |r| r.at else 0;
         errdefer l.fill = null;
         if (from == null) mark(s, at);
-        const step_rows = chunkLimit(s, at);
-        if (try self.x.chunkSpan(s.prompt(), at, step_rows, from, .{ .ptr = s, .check = cancelled })) |first| {
+        const ids = s.prompt();
+        const end = nextChunkEnd(s, at, ids.len);
+        if (try self.x.chunkSpan(ids, at, end, from, .{ .ptr = s, .check = cancelled })) |first| {
             l.first = self.take(first);
             l.fill = null;
             return true;
         }
-        l.fill = at + step_rows;
+        l.fill = end;
         return false;
     }
 

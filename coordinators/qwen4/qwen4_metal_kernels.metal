@@ -5803,3 +5803,264 @@ kernel void q4_metal_copy_u4(
     uint gid [[thread_position_in_grid]]) {
     if (gid < a.M) DST[gid] = SRC[gid];
 }
+
+
+// ============================================================================
+// D26 Shared Growing Paged KV QSA Kernels (`kernels/metal/core/kv_pages.h`)
+// ============================================================================
+#ifndef TF_PAGE_TOKENS
+#define TF_PAGE_TOKENS 256
+inline ulong tf_page_offset(device const uint* table, uint pos, ulong page_bytes, ulong row_bytes) {
+    return ulong(table[pos / TF_PAGE_TOKENS]) * page_bytes + ulong(pos % TF_PAGE_TOKENS) * row_bytes;
+}
+#endif
+
+struct QsaStorePagedArgs {
+    uint rows;
+    uint start;
+    uint proj_width;
+    uint kv_width;
+    uint val_col_off;
+    uint idx_col_off;
+    uint idx_dim;
+    uint pad;
+    ulong page_bytes;
+};
+
+// Store K, V, and raw index-K into startup-allocated shared page pool via `tf_page_offset`.
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q4_metal_qsa_store_kv_paged(
+    const device bfloat4* PROJ [[buffer(0)]],
+    const device bfloat4* KEY_IN [[buffer(1)]],
+    device uchar* KV_KEY_BASE [[buffer(2)]],
+    device uchar* KV_VAL_BASE [[buffer(3)]],
+    device uchar* KV_IDX_BASE [[buffer(4)]],
+    const device uint* PAGE_TABLE [[buffer(5)]],
+    constant QsaStorePagedArgs& a [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+    const uint r = tg;
+    if (r >= a.rows) return;
+    const uint dst_pos = a.start + r;
+    const uint kv4 = a.kv_width >> 2;
+    const uint pw4 = a.proj_width >> 2;
+    const uint voff4 = a.val_col_off >> 2;
+    const uint ioff4 = a.idx_col_off >> 2;
+    const uint id4 = a.idx_dim >> 2;
+    const ulong kv_row_bytes = ulong(a.kv_width) * 2ul;
+    const ulong idx_row_bytes = ulong(a.idx_dim) * 2ul;
+    const ulong kv_off = tf_page_offset(PAGE_TABLE, dst_pos, a.page_bytes, kv_row_bytes);
+    const ulong idx_off = tf_page_offset(PAGE_TABLE, dst_pos, a.page_bytes, idx_row_bytes);
+
+    const device bfloat4* k_src = KEY_IN + size_t(r) * kv4;
+    const device bfloat4* v_src = PROJ + size_t(r) * pw4 + voff4;
+    device bfloat4* k_dst = (device bfloat4*)(KV_KEY_BASE + kv_off);
+    device bfloat4* v_dst = (device bfloat4*)(KV_VAL_BASE + kv_off);
+    for (uint c = tid; c < kv4; c += 128u) {
+        k_dst[c] = k_src[c];
+        v_dst[c] = v_src[c];
+    }
+    const device bfloat4* i_src = PROJ + size_t(r) * pw4 + ioff4;
+    device bfloat4* i_dst = (device bfloat4*)(KV_IDX_BASE + idx_off);
+    for (uint c = tid; c < id4; c += 128u) {
+        i_dst[c] = i_src[c];
+    }
+}
+
+struct QsaPoolPagedArgs {
+    uint first_pool;
+    uint pool_count;
+    uint idx_dim;
+    uint ratio;
+    uint rotary;
+    float eps;
+    ulong page_bytes;
+};
+
+// Pool `ratio` raw index-K rows from paged `KV_IDX_BASE` -> RMSNorm + RoPE -> paged `KV_POOL_BASE`.
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q4_metal_qsa_idx_pool_paged(
+    const device uchar* KV_IDX_BASE [[buffer(0)]],
+    const device float* W [[buffer(1)]],
+    const device float* ROPE [[buffer(2)]],
+    device uchar* KV_POOL_BASE [[buffer(3)]],
+    const device uint* PAGE_TABLE [[buffer(4)]],
+    constant QsaPoolPagedArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+    const uint idx = tg;
+    if (idx >= a.pool_count || tid >= a.idx_dim) return;
+    const uint b = a.first_pool + idx;
+    const uint pos0 = b * a.ratio;
+    const ulong row_bytes = ulong(a.idx_dim) * 2ul;
+    const ulong in_off = tf_page_offset(PAGE_TABLE, pos0, a.page_bytes, row_bytes);
+    const device bfloat* keys = (const device bfloat*)(KV_IDX_BASE + in_off);
+
+    float acc = float(keys[tid]);
+    for (uint k = 1u; k < a.ratio; ++k) {
+        acc += float(keys[size_t(k) * a.idx_dim + tid]);
+    }
+    const float x = float(bfloat(acc / float(a.ratio)));
+    threadgroup float normed[128];
+    threadgroup float part[4];
+    const float s = simd_sum(x * x);
+    if ((tid & 31u) == 0u) part[tid >> 5] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint w = 0u; w < 4u; ++w) total += part[w];
+    const float rinv = metal::rsqrt(total / float(a.idx_dim) + a.eps);
+    normed[tid] = float(bfloat((x * rinv) * W[tid]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float out_v = normed[tid];
+    if (tid < a.rotary) {
+        const uint half_r = a.rotary >> 1;
+        const uint fi = (tid < half_r) ? tid : (tid - half_r);
+        // Exact match to `tf_rotary_scalar`: supports both standard RoPE (ROPE[1]==0) and YaRN (ROPE[1]!=0).
+        const float freq = (ROPE[1u] != 0.0f)
+            ? ROPE[3u + fi]
+            : metal::precise::exp2(-(float(fi) / float(max(half_r, 1u))) * ROPE[0u]);
+        const float angle = float(pos0) * freq;
+        const float ys = (ROPE[1u] != 0.0f) ? ROPE[2u] : 1.0f;
+        const float cs = metal::precise::cos(angle) * ys;
+        const float sn = metal::precise::sin(angle) * ys;
+        out_v = (tid < half_r)
+            ? (normed[tid] * cs - normed[tid + half_r] * sn)
+            : (normed[tid - half_r] * sn + normed[tid] * cs);
+    }
+    const uint per_page = TF_PAGE_TOKENS / a.ratio;
+    const ulong out_off = ulong(PAGE_TABLE[b / per_page]) * a.page_bytes + ulong(b % per_page) * row_bytes;
+    device bfloat* dst = (device bfloat*)(KV_POOL_BASE + out_off);
+    dst[tid] = bfloat(out_v);
+}
+
+struct QsaScoresPagedArgs {
+    uint rows;
+    uint nb;
+    uint hi;
+    uint ratio;
+    uint top;
+    uint pad;
+    ulong page_bytes;
+};
+
+// Paged QSA indexer scores: grid = ((nb + 63)/64, rows, 1), TG = (256, 1, 1).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void q4_metal_qsa_idx_scores_paged(
+    const device bfloat* IQ [[buffer(0)]],
+    const device uchar* KV_POOL_BASE [[buffer(1)]],
+    const device int* COMPLETE [[buffer(2)]],
+    device float* SC [[buffer(3)]],
+    const device uint* PAGE_TABLE [[buffer(4)]],
+    constant QsaScoresPagedArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    constexpr uint DI = 128u;
+    const uint r = tg.y;
+    const uint j = tg.x;
+    if (r >= a.rows) return;
+    const int comp = COMPLETE[r];
+    if (comp <= int(a.top) || int(j * 64u) >= comp) return;
+
+    threadgroup float qs[8][DI];
+    for (uint e = tid; e < a.hi * DI; e += 256u) {
+        qs[e / DI][e % DI] = float(IQ[size_t(r) * a.hi * DI + e]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint per_page = TF_PAGE_TOKENS / a.ratio;
+    const ulong row_bytes = ulong(DI) * 2ul;
+    const float inv_sqrt = 1.0f / metal::sqrt(float(DI));
+
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint b = j * 64u + warp * 8u + i;
+        if (int(b) >= comp) break;
+        const ulong off = ulong(PAGE_TABLE[b / per_page]) * a.page_bytes + ulong(b % per_page) * row_bytes;
+        const device bfloat4* kb = (const device bfloat4*)(KV_POOL_BASE + off);
+        const float4 k4 = float4(kb[lane]);
+        float total = 0.0f;
+        for (uint h = 0u; h < a.hi; ++h) {
+            const float p = fma(k4.x, qs[h][4u * lane + 0u],
+                            fma(k4.y, qs[h][4u * lane + 1u],
+                            fma(k4.z, qs[h][4u * lane + 2u],
+                                k4.w * qs[h][4u * lane + 3u])));
+            total += max(simd_sum(p), 0.0f);
+        }
+        if (lane == 0u) SC[size_t(r) * a.nb + b] = total * inv_sqrt;
+    }
+}
+
+struct QsaPartsPagedArgs {
+    uint rows;
+    uint heads;
+    uint kvh;
+    uint ids_stride;
+    uint parts;
+    float scale;
+    ulong page_bytes;
+};
+
+// Paged QSA attention split-parts kernel (HD=256, 256 threads/TG, grid=(heads, rows, parts)).
+// Produces exact `parts_output` [rows][heads][parts][256] and `parts_ml` [rows][heads][parts][2]
+// consumed directly by `qwen4_attn_merge`.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void q4_metal_qsa_attn_parts_paged(
+    const device bfloat* Q [[buffer(0)]],
+    const device uchar* KV_KEY_BASE [[buffer(1)]],
+    const device uchar* KV_VAL_BASE [[buffer(2)]],
+    const device int* IDS [[buffer(3)]],
+    const device int* NK [[buffer(4)]],
+    const device int* SPARSE [[buffer(5)]],
+    device float* PO [[buffer(6)]],
+    device float2* PML [[buffer(7)]],
+    const device uint* PAGE_TABLE [[buffer(8)]],
+    constant QsaPartsPagedArgs& a [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+    constexpr uint D = 256u;
+    const uint h = tg.x;
+    const uint r = tg.y;
+    const uint p = tg.z;
+    if (h >= a.heads || r >= a.rows || p >= a.parts) return;
+    const uint kvh = h / (a.heads / a.kvh);
+    const int n_keys = NK[r];
+    const bool sparse = (SPARSE[r] != 0);
+    const device int* ids = IDS + size_t(r) * a.ids_stride;
+    const ulong kv_row_bytes = ulong(a.kvh) * D * 2ul;
+
+    const float qv = float(Q[(size_t(r) * a.heads + h) * D + tid]) * a.scale;
+    threadgroup float part_dot[8];
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float o = 0.0f;
+    const int chunk = (n_keys + int(a.parts) - 1) / int(a.parts);
+    const int k0 = int(p) * chunk;
+    const int k1 = min(n_keys, k0 + chunk);
+
+    for (int ki = k0; ki < k1; ++ki) {
+        const uint key = uint(sparse ? ids[ki] : ki);
+        const ulong off = tf_page_offset(PAGE_TABLE, key, a.page_bytes, kv_row_bytes) + ulong(kvh) * D * 2ul;
+        const device bfloat* kp = (const device bfloat*)(KV_KEY_BASE + off);
+        const device bfloat* vp = (const device bfloat*)(KV_VAL_BASE + off);
+        const float prod = qv * float(kp[tid]);
+        const float ws = simd_sum(prod);
+        if ((tid & 31u) == 0u) part_dot[tid >> 5] = ws;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float score = 0.0f;
+        for (uint w = 0u; w < 8u; ++w) score += part_dot[w];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float next_m = max(m, score);
+        const float alpha = (m == -INFINITY) ? 0.0f : metal::exp(m - next_m);
+        const float weight = metal::exp(score - next_m);
+        o = fma(weight, float(vp[tid]), o * alpha);
+        l = l * alpha + weight;
+        m = next_m;
+    }
+
+    const size_t out_idx = (size_t(r) * a.heads + h) * a.parts + p;
+    PO[out_idx * D + tid] = o;
+    if (tid == 0u) PML[out_idx] = float2(m, l);
+}

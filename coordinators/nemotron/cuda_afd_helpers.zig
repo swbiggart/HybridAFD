@@ -3,10 +3,11 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const afd_mod = @import("cuda_afd.zig");
+const afd_pipe = afd_mod.pipeline;
 const state = @import("cuda_state.zig");
 const worker = @import("cuda_worker.zig");
 
-/// Remote Mac Metal routed LatentMoE offload with intra-layer shared-expert overlap & 2-MB ping-pong.
+/// Remote Mac Metal routed LatentMoE offload with shared two-lane AFD pipeline (`afd_pipeline.zig`).
 pub fn runRemote(
     f: anytype,
     lt: anytype,
@@ -21,64 +22,120 @@ pub fn runRemote(
     const o = f.ops;
     const st = f.afd orelse return error.AfdNotConnected;
     const client = st.client;
-    const x_bytes = rows * c.latent * 2;
-    const pick_bytes = rows * c.top_k * own * 4;
-    const wts_bytes = rows * c.top_k * 4;
-    try o.download(st.hx.bytes[0..x_bytes], b.lat);
-    try o.download(st.hpick.bytes[0..pick_bytes], b.pick);
-    try o.download(st.hwts.bytes[0..wts_bytes], b.wts);
-    try o.s.synchronize();
 
     const pick_ptr: [*]const i32 = @ptrCast(@alignCast(st.hpick.bytes.ptr));
     const ids_ptr: [*]i32 = @ptrCast(@alignCast(st.hids.bytes.ptr));
     const wts_ptr: [*]const f32 = @ptrCast(@alignCast(st.hwts.bytes.ptr));
     const x_ptr: [*]const u16 = @ptrCast(@alignCast(st.hx.bytes.ptr));
     const y_ptr: [*]u16 = @ptrCast(@alignCast(st.hy.bytes.ptr));
-    const n_pairs_flat = rows * c.top_k;
-    for (0..n_pairs_flat) |pi| {
-        ids_ptr[pi] = pick_ptr[pi * own];
-    }
 
     const max_chunk: usize = 2048;
+    const pipe_cfg = client.pipelineConfig();
     var shared_launched = false;
     var off: usize = 0;
     while (off < rows) {
         const chunk = @min(max_chunk, rows - off);
         const is_pf = (rows > state.windowRows(c)) or (chunk > 128);
-        const can_pp = client.pingpong and chunk >= client.pingpong_min_rows and (!is_pf or !client.fp8_wire or chunk >= 2 * afd_mod.AFD_FP8_WIRE_MIN_ROWS);
-        if (can_pp) {
-            const half = chunk / 2;
-            const rem = chunk - half;
-            const t_pp0 = afd_mod.nowNs();
-            const p0 = try client.sendMoe(0, @intCast(lt.id), @intCast(half), ids_ptr + off * c.top_k, wts_ptr + off * c.top_k, x_ptr + off * c.latent, is_pf);
-            const p1 = try client.sendMoe(1, @intCast(lt.id), @intCast(rem), ids_ptr + (off + half) * c.top_k, wts_ptr + (off + half) * c.top_k, x_ptr + (off + half) * c.latent, is_pf);
-            if (!shared_launched and client.overlap_shared) {
-                try sharedRowsFn(o, lt.t, scratch, b.y, rows, own, c, sh);
-                shared_launched = true;
+        const can_pp = pipe_cfg.canInterleave(chunk, is_pf, client.fp8_wire);
+        const ranges = afd_pipe.splitRows(chunk, pipe_cfg.min_rows, can_pp);
+        var pipe = afd_pipe.TwoLanePipeline(afd_mod.PendingRpc).init(can_pp);
+
+        const Hooks = struct {
+            fwd: @TypeOf(f),
+            layer_t: @TypeOf(lt),
+            sc: @TypeOf(scratch),
+            sh_ptr: u64,
+            total_rows: usize,
+            own_shares: usize,
+            chunk_off: usize,
+            is_prefill: bool,
+            shared_done: *bool,
+            client_ptr: @TypeOf(client),
+            st_ptr: @TypeOf(st),
+            p_ptr: [*]const i32,
+            i_ptr: [*]i32,
+            w_ptr: [*]const f32,
+            x_p: [*]const u16,
+            y_p: [*]u16,
+
+            pub fn gpuPrepLane(h: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                const abs_row = h.chunk_off + lane.row0;
+                const lat_elems = lane.rows * h.fwd.c.latent;
+                const x_off_b = abs_row * h.fwd.c.latent * 2;
+                const x_b = lat_elems * 2;
+                const pick_off_b = abs_row * h.fwd.c.top_k * h.own_shares * 4;
+                const pick_b = lane.rows * h.fwd.c.top_k * h.own_shares * 4;
+                const wts_off_b = abs_row * h.fwd.c.top_k * 4;
+                const wts_b = lane.rows * h.fwd.c.top_k * 4;
+                try h.fwd.ops.download(h.st_ptr.hx.bytes[x_off_b..][0..x_b], h.fwd.b.lat + x_off_b);
+                try h.fwd.ops.download(h.st_ptr.hpick.bytes[pick_off_b..][0..pick_b], h.fwd.b.pick + pick_off_b);
+                try h.fwd.ops.download(h.st_ptr.hwts.bytes[wts_off_b..][0..wts_b], h.fwd.b.wts + wts_off_b);
+                try h.fwd.ops.s.synchronize();
+                const p_start = abs_row * h.fwd.c.top_k;
+                const p_cnt = lane.rows * h.fwd.c.top_k;
+                for (p_start..p_start + p_cnt) |pi| {
+                    h.i_ptr[pi] = h.p_ptr[pi * h.own_shares];
+                }
             }
-            const m0 = try client.recvMoe(p0, y_ptr + off * c.latent);
-            const m1 = try client.recvMoe(p1, y_ptr + (off + half) * c.latent);
-            const pp_wall_us = (afd_mod.nowNs() - t_pp0) / 1000;
-            const serial_est_us: u64 = @as(u64, m0.mac_wall_us) + @as(u64, m1.mac_wall_us) + 480;
-            if (serial_est_us > pp_wall_us) {
-                _ = afd_mod.global_stats.total_overlap_saved_us.fetchAdd(serial_est_us - pp_wall_us, .monotonic);
+
+            pub fn sendMoe(h: *@This(), layer_id: usize, lane: afd_pipe.LaneRange) !afd_mod.PendingRpc {
+                const abs_row = h.chunk_off + lane.row0;
+                return h.client_ptr.sendMoe(
+                    lane.lane,
+                    @intCast(layer_id),
+                    @intCast(lane.rows),
+                    h.i_ptr + abs_row * h.fwd.c.top_k,
+                    h.w_ptr + abs_row * h.fwd.c.top_k,
+                    h.x_p + abs_row * h.fwd.c.latent,
+                    h.is_prefill,
+                );
             }
-            _ = afd_mod.global_stats.pingpong_calls.fetchAdd(1, .monotonic);
-        } else {
-            const p0 = try client.sendMoe(0, @intCast(lt.id), @intCast(chunk), ids_ptr + off * c.top_k, wts_ptr + off * c.top_k, x_ptr + off * c.latent, is_pf);
-            if (!shared_launched and client.overlap_shared) {
-                try sharedRowsFn(o, lt.t, scratch, b.y, rows, own, c, sh);
-                shared_launched = true;
+
+            pub fn gpuShared(h: *@This(), _: usize, _: afd_pipe.LaneRange) !void {
+                if (!h.shared_done.* and h.client_ptr.overlap_shared) {
+                    try sharedRowsFn(h.fwd.ops, h.layer_t.t, h.sc, h.fwd.b.y, h.total_rows, h.own_shares, h.fwd.c, h.sh_ptr);
+                    h.shared_done.* = true;
+                }
             }
-            _ = try client.recvMoe(p0, y_ptr + off * c.latent);
-        }
+
+            pub fn recvMoe(h: *@This(), _: usize, lane: afd_pipe.LaneRange, tok: afd_mod.PendingRpc) !void {
+                const abs_row = h.chunk_off + lane.row0;
+                _ = try h.client_ptr.recvMoe(tok, h.y_p + abs_row * h.fwd.c.latent);
+            }
+
+            pub fn gpuFinishLane(h: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                const abs_row = h.chunk_off + lane.row0;
+                const y_off_b = abs_row * h.fwd.c.latent * 2;
+                const y_b = lane.rows * h.fwd.c.latent * 2;
+                try h.fwd.ops.upload(h.fwd.b.comb + y_off_b, h.st_ptr.hy.bytes[y_off_b..][0..y_b]);
+            }
+        };
+
+        var hooks: Hooks = .{
+            .fwd = f,
+            .layer_t = lt,
+            .sc = scratch,
+            .sh_ptr = sh,
+            .total_rows = rows,
+            .own_shares = own,
+            .chunk_off = off,
+            .is_prefill = is_pf,
+            .shared_done = &shared_launched,
+            .client_ptr = client,
+            .st_ptr = st,
+            .p_ptr = pick_ptr,
+            .i_ptr = ids_ptr,
+            .w_ptr = wts_ptr,
+            .x_p = x_ptr,
+            .y_p = y_ptr,
+        };
+        _ = try pipe.stepLayerTwoLane(lt.id, ranges, &hooks, &afd_mod.global_stats);
         off += chunk;
     }
     if (!shared_launched) {
         try sharedRowsFn(o, lt.t, scratch, b.y, rows, own, c, sh);
     }
     try f.mark(.experts_down);
-    try o.upload(b.comb, st.hy.bytes[0..x_bytes]);
     if (f.tp != null) {
         try worker.receive(f, rows);
     }

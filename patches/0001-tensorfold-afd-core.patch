@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..828bf74
 --- /dev/null
 +++ b/zig/build/hybridafd_exports.zig
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,153 @@
 +//! Thin Zig module-export entrypoint for HybridAFD builds consuming TensorFold as a package.
 +const std = @import("std");
 +const metal_build = @import("metal_targets.zig");
@@ -165,12 +165,9 @@ index 0000000..828bf74
 +        put(b, "engine_api", eng.api);
 +        put(b, "lanes", mods.lanes);
 +        put(b, "native_cuda", eng.engines);
-+        put(b, "qwen4", eng.engines.import_table.get("qwen4").?);
-+        put(b, "minimax_m3_cuda", eng.engines.import_table.get("minimax_m3_cuda").?);
++        inline for ([_][]const u8{ "qwen4", "minimax_m3_cuda", "hy4_flash_fp8", "glm_cuda", "inkling2", "sys" }) |nm| put(b, nm, eng.engines.import_table.get(nm).?);
 +        put(b, "nemotron", mods.nemotron);
 +        put(b, "qwen35", mods.qwen35);
-+        put(b, "inkling2", eng.engines.import_table.get("inkling2").?);
-+        put(b, "sys", eng.engines.import_table.get("sys").?);
 +        put(b, "checkpoint_cli", cli);
 +        put(b, "server_main", srv);
 +    } else @panic("unknown -Dhybridafd-mode");
@@ -268,3 +265,19 @@ index 7d0de7f..92056c2 100644
      var ids: std.ArrayList([]const u8) = .empty;
      for ([_][]const []const u8{ &.{s.served}, args.alias }) |group| for (group) |raw| {
          const id = std.mem.trim(u8, raw, " \t\r\n");
+diff --git a/zig/qwen4_core_host.zig b/zig/qwen4_core_host.zig
+--- a/zig/qwen4_core_host.zig
++++ b/zig/qwen4_core_host.zig
+@@ -24,3 +24,4 @@
+ 
+ pub const attention_ref = @import("src/core/attention_ref.zig");
+ pub const rope_freq = @import("src/core/rope_freq.zig");
++pub const kv_pool = @import("src/core/kv_pool.zig");
+diff --git a/zig/qwen4_core_metal.zig b/zig/qwen4_core_metal.zig
+--- a/zig/qwen4_core_metal.zig
++++ b/zig/qwen4_core_metal.zig
+@@ -15,3 +15,4 @@
+ pub const contract = @import("contract");
+ pub const attention_ref = owner.attention_ref;
+ pub const rope_freq = owner.rope_freq;
++pub const kv_pool = owner.kv_pool;

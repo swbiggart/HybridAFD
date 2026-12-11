@@ -9,7 +9,7 @@ BUILD_DIR ?= ../.build/cuda
 CXXFLAGS := -O3 -std=c++17 -gencode=arch=$(CUDA_COMPUTE_ARCH),code=$(CUDA_ARCH) -I../proto -I.
 LIBS := -lcudart -lcublas -lnccl -lpthread
 
-.PHONY: all lib tune tune-bin test-tuning test-fp8-wire clean
+.PHONY: all lib tune tune-bin test-tuning test-fp8-wire test-segment-graph clean
 
 all: lib
 
@@ -35,6 +35,10 @@ test-tuning: $(BUILD_DIR)
 test-fp8-wire: $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I../proto -I. test_fp8_wire.cpp -o $(BUILD_DIR)/test_fp8_wire -lpthread
 	$(BUILD_DIR)/test_fp8_wire
+
+test-segment-graph: $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I. test_segment_graph.cpp -o $(BUILD_DIR)/test_segment_graph
+	$(BUILD_DIR)/test_segment_graph
 
 
 
