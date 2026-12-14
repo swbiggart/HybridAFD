@@ -6,7 +6,7 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const layout_ = @import("state_layout.zig");
-const kv_pool_mod = @import("core").kv_pool;
+const kv_pool_mod = @import("afd_kv_owner").kv_pool;
 const kv_paged = @import("afd_common").kv_paged;
 
 /// Default tokens per KV page (matches `kernels/metal/core/kv_pages.h` `TF_PAGE_TOKENS = 256`).
@@ -116,6 +116,22 @@ pub fn PoolBackend(comptime B: type) type {
 
         pub fn copy(self: *Self, dst: Buffer, dst_off: usize, src: Buffer, src_off: usize, bytes: usize) !void {
             try self.inner.copy(dst, dst_off, src, src_off, bytes);
+        }
+
+        /// The same history can be materialized by one-row decode, a draft
+        /// window or a bulk prefill. Those reductions need not round alike.
+        /// State.keep drains Metal writers before sharing a completed page.
+        pub fn canRemapPage(self: *Self, backing: Buffer, current: usize, canonical: usize, len: usize) !bool {
+            if (comptime @hasDecl(Buffer, "contents")) {
+                const data = backing.contents();
+                return std.mem.eql(u8, data[current..][0..len], data[canonical..][0..len]);
+            }
+            if (comptime @hasDecl(B, "equalKvPages")) {
+                return self.inner.equalKvPages(backing, current, canonical, len);
+            }
+            // An opaque allocation without a comparison primitive keeps its
+            // own page. Snapshots still retain full pages by identity.
+            return false;
         }
 
         pub fn writeTable(self: *Self, table_buf: Buffer, entry_offset: usize, ids: []const u32) !void {
@@ -602,8 +618,20 @@ pub fn State(comptime B: type) type {
             }
             s.pos = s.base_pos + count;
             if (s.paged) |pb| {
+                // Metal publishes table entries through a CPU pointer. A duplicate
+                // full page may be remapped to an older shared page below. Retire
+                // its writer first, or it can write through the new mapping and
+                // overwrite a snapshot. CUDA table copies are stream ordered.
+                if (comptime use_ring) {
+                    if (s.pos / pb.pool.kv_layout.page_tokens > pb.pool.core.slot_shared_pages[pb.slot]) {
+                        s.backend.drain() catch |err| {
+                            s.poison();
+                            return err;
+                        };
+                    }
+                }
                 pb.pool.trim(pb.slot, s.pos);
-                _ = pb.pool.shareCompleted(pb.slot, s.history()) catch {};
+                _ = try pb.pool.shareCompleted(pb.slot, s.history());
             }
             s.rows = 0;
             s.prefill_last_only = false;

@@ -134,7 +134,15 @@ pub const AfdHealthInfo = extern struct {
     fp8_wire_calls: u64,
     us_overlap_saved: u64,
     overlap_hidden_ratio: f64,
+
+    us_coord_shared_expert: u64 = 0,
+    us_recv_blocked: u64 = 0,
+    window_row_buckets: [5]u64 = .{ 0, 0, 0, 0, 0 },
 };
+
+comptime {
+    if (@sizeOf(AfdHealthInfo) != 432) @compileError("AfdHealthInfo ABI mismatch vs cuda/afd_engine_api.h");
+}
 
 pub extern "c" fn afd_init(cfg: *const AfdConfig) ?*anyopaque;
 pub extern "c" fn afd_shutdown(handle: *anyopaque) void;

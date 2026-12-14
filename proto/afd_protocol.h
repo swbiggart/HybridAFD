@@ -47,6 +47,7 @@ enum AfdOp : uint16_t {
     AFD_OP_HELLO         = 8, // Shared-secret token handshake (payload: UTF-8 token bytes <= AFD_HELLO_MAX_TOKEN_LEN)
     AFD_OP_BENCH_PROBE   = 9, // Authenticated RTT + decode/prefill throughput probe
     AFD_OP_TUNING_DIGEST = 10, // Request: <=256B JSON {"quant":..,"shape":..}; Reply: <=64 KiB JSON (sha256 + per-(op,batch,n_uniq,pairs) tuned_us)
+    AFD_OP_EXPERT_CONTRACT = 11, // Empty authenticated request, fixed AfdExpertContractResp response
     AFD_OP_ERR           = 0xFFFF,
 };
 
@@ -74,6 +75,7 @@ enum AfdCapFlags : uint32_t {
     AFD_CAP_DUAL_STRIPED    = 0x00000020u,
     AFD_CAP_BENCH_PROBE     = 0x00000040u, // Worker supports AFD_OP_BENCH_PROBE (ONLY set when auth token active!)
     AFD_CAP_TUNING_DIGEST   = 0x00000080u, // Worker supports AFD_OP_TUNING_DIGEST
+    AFD_CAP_EXPERT_CONTRACT = 0x00000200u, // Checkpoint evidence available for this loaded worker
     AFD_CAP_PROBE_ONLY      = 0x00000100u, // Weightless --probe-only daemon (serve MUST refuse launch!)
 };
 
@@ -170,11 +172,15 @@ struct AfdHealthResp {
     uint64_t total_wall_us;           // Cumulative handler wall microseconds
 };
 
-// Quantization modes carried in AfdModelInfoResp.fp4_mode (field name preserved for wire compat)
-#define AFD_QUANT_MXFP4   0u
-#define AFD_QUANT_NVFP4   1u
-#define AFD_QUANT_FP8B128 2u
-#define AFD_QUANT_BF16    3u
+// Quantization modes carried in AfdModelInfoResp.fp4_mode (field name preserved for wire compat).
+// Wire activations remain lossless BF16 across all quantization pairs; explicit opt-in dual-quant
+// (e.g., CUDA BF16 + Mac FP8B128 via AFD_REMOTE_QUANT / --remote-quant) matches AfdModelInfoResp.fp4_mode
+// against the explicitly requested remote quant rather than silently downgrading precision.
+#define AFD_QUANT_MXFP4          0u
+#define AFD_QUANT_NVFP4          1u
+#define AFD_QUANT_FP8B128        2u
+#define AFD_QUANT_BF16           3u
+#define AFD_QUANT_FP8_PER_TENSOR 4u
 
 // Runtime model geometry & capability negotiation response (AFD_OP_MODEL_INFO, 32 bytes)
 struct AfdModelInfoResp {
@@ -183,9 +189,24 @@ struct AfdModelInfoResp {
     uint32_t num_experts;    // Runtime routed expert count from config.json
     uint32_t topk;           // Runtime active experts per token from config.json
     uint32_t total_layers;   // Runtime total transformer layer count from config.json
-    uint32_t fp4_mode;       // AFD_QUANT_*: 0 = mxfp4 (UE8M0 g32), 1 = nvfp4 (E4M3 g16 + tensor scale), 2 = fp8b128
+    uint32_t fp4_mode;       // AFD_QUANT_*: 0=mxfp4, 1=nvfp4, 2=fp8b128, 3=bf16, 4=fp8_pt
     uint32_t cap_flags;      // Bitmask of AfdCapFlags
     uint32_t wire_version;   // AFD_PROTO_VERSION (1 = dynamic model dims + BF16 default + AFD_OP_HELLO auth)
+};
+
+// Optional v1 evidence, exchanged after HELLO on each inference lane.
+// MODEL_INFO and the MoE request format remain unchanged. All integers are little-endian.
+// Format revision 1 covers BF16, dynamic E4M3 128x128 blocks and ModelOpt NVFP4 g16.
+// Architecture / routing revision 1 is Qwen4 MoE with physical HF IDs and SiLU.
+// Revision 2 is GLM-5.3-Flash with three dense layers, normalized sigmoid top-8,
+// a correction bias, routed scale 2.5 and clamped SiLU. Both require prescaled weights.
+// Equal identity fields do not imply equal output across different quantizations.
+struct AfdExpertContractResp {
+    uint32_t version, architecture, quant, format_revision;
+    uint32_t vocabulary, required_flags, routed_scale_bits, routing_revision;
+    uint64_t mask_lo, mask_hi;
+    uint8_t tokenizer_sha256[32];  // tokenizer.json
+    uint8_t routers_sha256[32];    // BF16 gates in layer/expert order, each followed by its F32 bias for GLM
 };
 
 // Request payload for AFD_OP_BENCH_PROBE (16 bytes meta + tx_bytes)
@@ -206,9 +227,11 @@ struct AfdBenchProbeResp {
 #pragma pack(pop)
 
 #if defined(__cplusplus)
+static_assert(sizeof(AfdExpertContractResp) == 112, "AfdExpertContractResp ABI");
 static_assert(sizeof(AfdBenchProbeReq) == 16, "AfdBenchProbeReq must be 16 bytes");
 static_assert(sizeof(AfdBenchProbeResp) == 16, "AfdBenchProbeResp must be 16 bytes");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct AfdExpertContractResp) == 112, "AfdExpertContractResp ABI");
 _Static_assert(sizeof(struct AfdBenchProbeReq) == 16, "AfdBenchProbeReq must be 16 bytes");
 _Static_assert(sizeof(struct AfdBenchProbeResp) == 16, "AfdBenchProbeResp must be 16 bytes");
 #endif

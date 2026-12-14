@@ -459,6 +459,7 @@ public:
     std::atomic<uint64_t> total_mac_gpu_us{ 0 };
     std::atomic<uint64_t> total_mac_wall_us{ 0 };
     std::atomic<uint64_t> total_wire_rtt_us{ 0 };
+    std::atomic<uint64_t> total_recv_blocked_us{ 0 };
     std::atomic<uint64_t> total_tx_bytes{ 0 };
     std::atomic<uint64_t> total_rx_bytes{ 0 };
     std::atomic<uint64_t> total_fp8_wire_calls{ 0 };
@@ -586,7 +587,7 @@ public:
         send_all(fd, &h, sizeof(h));
         AfdWireHdr rh{};
         recv_all(fd, &rh, sizeof(rh));
-        if (rh.magic != AFD_WIRE_MAGIC || rh.op != AFD_OP_MODEL_INFO || rh.payload_len != sizeof(AfdModelInfoResp)) {
+        if (rh.magic != AFD_WIRE_MAGIC || rh.op != AFD_OP_MODEL_INFO || rh.seq_id != seq || rh.flags != 0 || rh.payload_len != sizeof(AfdModelInfoResp)) {
             if (rh.payload_len > 0 && rh.payload_len <= 65536) {
                 std::vector<uint8_t> drain(rh.payload_len);
                 recv_all(fd, drain.data(), rh.payload_len);
@@ -612,7 +613,7 @@ public:
         send_all(fd, token.data(), token.size());
         AfdWireHdr rh{};
         recv_all(fd, &rh, sizeof(rh));
-        if (rh.magic != AFD_WIRE_MAGIC || rh.op != AFD_OP_HELLO || rh.payload_len != sizeof(AfdHelloResp)) {
+        if (rh.magic != AFD_WIRE_MAGIC || rh.op != AFD_OP_HELLO || rh.seq_id != seq || rh.flags != 0 || rh.payload_len != sizeof(AfdHelloResp)) {
             throw std::runtime_error("AFD_OP_HELLO handshake failed (unexpected response)");
         }
         AfdHelloResp resp{};
@@ -661,7 +662,9 @@ public:
 
     void connect_peer(const std::string& ip, uint16_t p, uint16_t tr, uint32_t m, bool comp,
                       uint32_t req_hidden = 0, uint32_t req_topk = 0, bool want_fp8_wire = false,
-                      const AfdDualNicConfig* explicit_dual = nullptr) {
+                      const AfdDualNicConfig* explicit_dual = nullptr,
+                      uint32_t req_inter = 0, uint32_t req_experts = 0, uint32_t req_layers = 0,
+                      uint32_t req_quant = AFD_QUANT_MXFP4) {
         (void)tr;
         disconnect();
         host = ip;
@@ -728,6 +731,28 @@ public:
             throw std::runtime_error("AFD Rank 0 Mac worker is running in weightless --probe-only mode "
                                      "(AFD_CAP_PROBE_ONLY=0x100 set) — restart worker with model weights before serving");
         }
+        const auto validate_lanes = [&](const AfdModelInfoResp& model, const int* sockets) {
+            if (req_quant > AFD_QUANT_NVFP4 || model.fp4_mode != req_quant ||
+                !model.inter_dim || !model.num_experts || !model.total_layers ||
+                !model.topk || model.topk > model.num_experts || !model.hidden_dim ||
+                (req_inter && model.inter_dim != req_inter) ||
+                (req_experts && model.num_experts != req_experts) ||
+                (req_layers && model.total_layers != req_layers) ||
+                (req_hidden && model.hidden_dim != req_hidden) ||
+                (req_topk && model.topk != req_topk))
+                throw std::runtime_error("AFD worker model geometry or expert quantization mismatch");
+            if (const char* q = getenv("AFD_REMOTE_QUANT")) {
+                const char* local = req_quant == AFD_QUANT_MXFP4 ? "mxfp4" : "nvfp4";
+                if (*q && std::string(q) != local)
+                    throw std::runtime_error("AFD_REMOTE_QUANT mixed precision is unsupported for this model");
+            }
+            for (uint32_t i = 1; i < NUM_SOCKS; ++i) {
+                AfdModelInfoResp lane{};
+                if (!query_model_info_fd(sockets[i], lane) || memcmp(&model, &lane, sizeof(lane)) != 0)
+                    throw std::runtime_error("AFD data lanes disagree on model identity");
+            }
+        };
+        validate_lanes(mi, tcp_fd);
         cached_model_info = mi;
         if (hidden_dim == 0) hidden_dim = mi.hidden_dim;
         if (topk == 0) topk = mi.topk;
@@ -766,6 +791,10 @@ public:
                 throw std::runtime_error("AFD Rank 1 Mac worker is running in weightless --probe-only mode "
                                          "(AFD_CAP_PROBE_ONLY=0x100 set) — restart worker with model weights before serving");
             }
+            validate_lanes(mi1, tcp_fd_peer1);
+            if (mi1.fp4_mode != mi.fp4_mode || mi1.inter_dim != mi.inter_dim || mi1.total_layers != mi.total_layers ||
+                mi1.num_experts != mi.num_experts || mi1.hidden_dim != mi.hidden_dim || mi1.topk != mi.topk)
+                throw std::runtime_error("AFD worker ranks disagree on model identity");
             cached_model_info_peer1 = mi1;
             peer1_cap_flags = mi1.cap_flags;
             if ((peer_cap_flags & AFD_CAP_DUAL_STRIPED) == 0u || (peer1_cap_flags & AFD_CAP_DUAL_STRIPED) == 0u) {
@@ -902,6 +931,7 @@ public:
         total_mac_gpu_us.store(0, std::memory_order_relaxed);
         total_mac_wall_us.store(0, std::memory_order_relaxed);
         total_wire_rtt_us.store(0, std::memory_order_relaxed);
+        total_recv_blocked_us.store(0, std::memory_order_relaxed);
         total_tx_bytes.store(0, std::memory_order_relaxed);
         total_rx_bytes.store(0, std::memory_order_relaxed);
         total_fp8_wire_calls.store(0, std::memory_order_relaxed);
@@ -1200,6 +1230,7 @@ public:
 
     AfdMoeRespMeta recv_moe(const PendingRpc& p, uint16_t* y_bf16_dst) {
         const uint32_t mb = p.mb;
+        const uint64_t t_recv_enter_ns = afd_now_ns();
         if (dual_striped) {
             const size_t total_elems = static_cast<size_t>(p.n_rows) * static_cast<size_t>(hidden_dim);
             const size_t exp_f32_b = afd_wire_f32_bytes(p.n_rows, hidden_dim);
@@ -1271,12 +1302,16 @@ public:
             AfdMoeRespMeta combined = rmeta0;
             combined.mac_gpu_us  = std::max(rmeta0.mac_gpu_us, r1_res.rmeta.mac_gpu_us);
             combined.mac_wall_us = std::max(rmeta0.mac_wall_us, r1_res.rmeta.mac_wall_us);
-            uint64_t rtt_us = (afd_now_ns() - p.t_send_ns) / 1000ULL;
+            const uint64_t t_recv_done_ns = afd_now_ns();
+            const uint64_t rtt_us = (t_recv_done_ns - p.t_send_ns) / 1000ULL;
+            const uint64_t recv_blocked_us = (t_recv_done_ns >= t_recv_enter_ns)
+                ? ((t_recv_done_ns - t_recv_enter_ns) / 1000ULL) : 0ULL;
             if (!p.is_prefill) {
                 total_rx_bytes.fetch_add(r0_rx_bytes + r1_res.rx_bytes, std::memory_order_relaxed);
                 total_mac_gpu_us.fetch_add(combined.mac_gpu_us, std::memory_order_relaxed);
                 total_mac_wall_us.fetch_add(combined.mac_wall_us, std::memory_order_relaxed);
                 total_wire_rtt_us.fetch_add(rtt_us, std::memory_order_relaxed);
+                total_recv_blocked_us.fetch_add(recv_blocked_us, std::memory_order_relaxed);
             }
             return combined;
         }
@@ -1325,11 +1360,15 @@ public:
             recv_all(tcp_fd[mb], y_bf16_dst, y_b);
         }
 
-        uint64_t rtt_us = (afd_now_ns() - p.t_send_ns) / 1000ULL;
+        const uint64_t t_recv_done_ns = afd_now_ns();
+        const uint64_t rtt_us = (t_recv_done_ns - p.t_send_ns) / 1000ULL;
+        const uint64_t recv_blocked_us = (t_recv_done_ns >= t_recv_enter_ns)
+            ? ((t_recv_done_ns - t_recv_enter_ns) / 1000ULL) : 0ULL;
         if (!p.is_prefill) {
             total_mac_gpu_us.fetch_add(rmeta.mac_gpu_us, std::memory_order_relaxed);
             total_mac_wall_us.fetch_add(rmeta.mac_wall_us, std::memory_order_relaxed);
             total_wire_rtt_us.fetch_add(rtt_us, std::memory_order_relaxed);
+            total_recv_blocked_us.fetch_add(recv_blocked_us, std::memory_order_relaxed);
         }
         return rmeta;
     }

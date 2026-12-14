@@ -23,6 +23,9 @@ pub const pocket_key = "tensorfold_learned_neurons";
 /// How the checkpoint stores its matrices: MLX affine 4-bit, or NVIDIA ModelOpt (FP8, NVFP4 or bf16, read per tensor).
 pub const Format = enum { mlx, modelopt };
 
+/// Routed expert checkpoint precision under `.modelopt` (used by HybridAFD dual-quant & CUDA admission).
+pub const LocalQuant = enum { nvfp4, bf16, fp8_pt };
+
 /// --precision: a ModelOpt checkpoint's own math (e4m3 and NVFP4 rows), or bf16 rows throughout (full).
 pub const Precision = enum { checkpoint, full };
 
@@ -71,6 +74,7 @@ pub const Config = struct {
     group_size: usize = 64,
     bits: usize = 4,
     format: Format = .mlx,
+    local_quant: LocalQuant = .nvfp4,
     eos: [4]u32 = .{ 0, 0, 0, 0 },
     eos_count: usize = 0,
     latent: usize = 0, // moe_latent_size: routed experts read and write this width between two bf16 projections
@@ -296,11 +300,24 @@ fn width(o: std.json.ObjectMap, key: []const u8, default: usize) usize {
 /// The checkpoint's width and each per-module entry's (oQ quants); a width no kernel reads is refused by its module.
 fn quantization(c: *Config, o: std.json.ObjectMap, why: *Why, allow: Allow) !void {
     const q = quantBlock(o) orelse {
+        // Pure BF16 Nemotron-H LatentMoE checkpoints (e.g. official Nemotron-3-Super-120B-A12B-BF16)
+        // omit quantization_config; their projections and routed experts load natively via the
+        // ModelOpt mixed-format CUDA loader (`Bf16Experts` + `bf16Lane`).
+        if (c.latent > 0 and !c.bolt) {
+            c.format = .modelopt;
+            c.local_quant = .bf16;
+            return;
+        }
         why.set("config.json declares no quantization; the native Nemotron kernels read MLX affine checkpoints", .{});
         return error.UnsupportedQuantization;
     };
     if (q.get("quant_method")) |m| if (m == .string and modelopt(m.string)) {
         c.format = .modelopt; // the CUDA loader reads each projection's format from its tensors
+        if (q.get("quant_algo")) |algo| if (algo == .string and std.ascii.eqlIgnoreCase(algo.string, "FP8")) {
+            c.local_quant = .fp8_pt;
+            return;
+        };
+        c.local_quant = .nvfp4;
         return;
     };
     if (q.get("quant_method")) |m| if (!(m == .null or (m == .string and (std.ascii.eqlIgnoreCase(m.string, "mlx") or std.ascii.eqlIgnoreCase(m.string, "affine"))))) {

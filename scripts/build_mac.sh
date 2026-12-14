@@ -6,7 +6,7 @@
 #   - hybridafd-tune-metal   (Metal 4 autotuner & structural search driver, metal/tune_metal.mm)
 #
 # Usage:
-#   scripts/build_mac.sh [--target all|mxfp4|server|tune|affine] [--cpu apple_m1|native|<zig-cpu>]
+#   scripts/build_mac.sh [--target all|mxfp4|server|tune|affine] [--cpu apple_m1|native|<zig-cpu>] [--out <dir>]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,9 +22,25 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
     --cpu) CPU_MODEL="$2"; shift 2 ;;
-    *) echo "Unknown arg: $1 (expected --target all|mxfp4|server|tune|affine --cpu <cpu>)" >&2; exit 2 ;;
+    --out) BIN_DIR="${2}/bin"; shift 2 ;;
+    *) echo "Unknown arg: $1 (expected --target all|mxfp4|server|tune|affine --cpu <cpu> --out <dir>)" >&2; exit 2 ;;
   esac
 done
+
+# Optional workers must declare a separate build mode and a matching build step.
+# Never pick them up by directory scan or include them in the default build.
+case "$TARGET" in
+  all|mxfp4|server|tune|affine) ;;
+  *)
+    if [[ ! "$TARGET" =~ ^[a-z][a-z0-9_]{1,23}$ ]] ||
+       [[ ! -f "${REPO_ROOT}/metal/${TARGET}_moe_worker.zig" || -L "${REPO_ROOT}/metal/${TARGET}_moe_worker.zig" ]] ||
+       ! grep -Fq "\"mac_${TARGET}_worker\"" "${REPO_ROOT}/build.zig" ||
+       ! grep -Fq "\"mac-${TARGET}-worker\"" "${REPO_ROOT}/build.zig"; then
+      echo "ERROR: unknown or unavailable --target '$TARGET'" >&2
+      exit 2
+    fi
+    ;;
+esac
 
 if [[ -z "${CPU_MODEL}" && "${HYBRIDAFD_RELEASE_BUILD:-0}" == "1" ]]; then
   CPU_MODEL="apple_m1"
@@ -108,6 +124,19 @@ build_mac_server() {
   echo "[build_mac] Built: ${BIN_DIR}/hybridafd-mac-server"
 }
 
+build_optional_extra_workers() {
+  if [[ -f "${REPO_ROOT}/metal/affine_moe_worker.zig" ]]; then
+    echo "[build_mac] Building optional affine Metal worker (ReleaseFast, ${ZIG_MACOS_TARGET}, cpu=${CPU_MODEL:-native})..."
+    (
+      cd "${REPO_ROOT}"
+      zig build -Dmode=mac_affine_worker "-Dtarget=${ZIG_MACOS_TARGET}" "-Dmacos-sdk=${MACOS_SDK}" "-Dmacos-min=${MACOS_DEPLOYMENT_TARGET}" \
+        ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} -Doptimize=fast mac-affine-worker
+    )
+    cp "${REPO_ROOT}/zig-out/bin/hybridafd-metal-affine" "${BIN_DIR}/hybridafd-metal-affine"
+    strip "${BIN_DIR}/hybridafd-metal-affine"
+    echo "[build_mac] Built: ${BIN_DIR}/hybridafd-metal-affine"
+  fi
+}
 
 case "${TARGET}" in
   all)
@@ -115,12 +144,26 @@ case "${TARGET}" in
     if [[ -f "${REPO_ROOT}/coordinators/native_metal_dispatch.zig" ]]; then
       build_mac_server
     fi
+    build_optional_extra_workers
     build_tune_metal
     ;;
   mxfp4)  build_mxfp4 ;;
   server) build_mac_server ;;
+  affine)
+    if [[ ! -f "${REPO_ROOT}/metal/affine_moe_worker.zig" ]]; then
+      echo "ERROR: optional affine Metal worker is not included in this release (expected --target all|mxfp4|server|tune)." >&2
+      exit 2
+    fi
+    build_optional_extra_workers
+    ;;
   *)
-    echo "ERROR: unknown --target '${TARGET}' (expected all|mxfp4|server|tune|affine)" >&2
-    exit 2
+    (
+      cd "$REPO_ROOT"
+      zig build "-Dmode=mac_${TARGET}_worker" "-Dtarget=$ZIG_MACOS_TARGET" "-Dmacos-sdk=$MACOS_SDK" \
+        "-Dmacos-min=$MACOS_DEPLOYMENT_TARGET" ${ZIG_CPU_FLAGS[@]+"${ZIG_CPU_FLAGS[@]}"} \
+        -Doptimize=fast "mac-${TARGET}-worker"
+    )
+    cp "${REPO_ROOT}/zig-out/bin/hybridafd-metal-$TARGET" "${BIN_DIR}/hybridafd-metal-$TARGET"
+    strip "${BIN_DIR}/hybridafd-metal-$TARGET"
     ;;
 esac

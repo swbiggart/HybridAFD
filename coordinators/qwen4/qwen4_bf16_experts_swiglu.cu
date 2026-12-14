@@ -2129,6 +2129,116 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_fp8_decode_up_reduce_swi
   out[(size_t)pr * N + col] = __float2bfloat16_rn(swiglu(g, u, limit));
 }
 
+// 0-ULP bit-identical fused FP8 Expert UP + SwiGLU for multi-row decode/verify (rows >= 3).
+// Preserves the exact 4x4 Split-K left-associative FP32 reduction tree of sk4 + reduce_swiglu
+// without writing/reading `part_up` in global memory or launching a second reduce kernel.
+extern "C" __global__ void __launch_bounds__(128) qwen4_fp8_decode_up_fused(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+    const uint4* __restrict__ W, const float* __restrict__ scale,
+    int KG, int NB,
+    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+    __nv_bfloat16* __restrict__ out, int N, float limit, int skip) {
+  constexpr int SK_CTA = 4;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+  const int n_it = (items == nullptr) ? slots : __ldg(counts);
+  const int total_tasks = n_it * NB;
+  const int SG = KG / q4_w2::PER_SCALE;
+  const int NR = (NB * COLS) / 128;
+  const int per_cta = (SG + SK_CTA - 1) / SK_CTA;
+
+  __shared__ float sm_red[4][2][16][33];
+
+  for (int unit = (int)blockIdx.x; unit < total_tasks; unit += (int)gridDim.x) {
+    const int it = unit / NB;
+    const int cb = unit - it * NB;
+    const int e = (items == nullptr) ? __ldg(members + it) : __ldg(items + 3 * it);
+    const int first = (items == nullptr) ? it : __ldg(items + 3 * it + 1);
+    const int cnt = (items == nullptr) ? 1 : __ldg(items + 3 * it + 2);
+    if (e == skip || cnt <= 0) continue;
+
+    const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (2 * q4_w2::BLOCK4);
+    const float* sc = scale + ((size_t)e * 2 * NR + (cb * COLS) / 128) * SG;
+
+    for (int r0 = 0; r0 < cnt; r0 += 16) {
+      const int n_rows = min(16, cnt - r0);
+      const bool v0 = r0 + gq < cnt;
+      const bool v1 = r0 + gq + 8 < cnt;
+      const int pr0 = v0 ? ((items == nullptr) ? it : __ldg(members + first + r0 + gq)) : 0;
+      const int pr1 = v1 ? ((items == nullptr) ? it : __ldg(members + first + r0 + gq + 8)) : 0;
+      const int x0r = slots ? (pr0 / slots) : pr0;
+      const int x1r = slots ? (pr1 / slots) : pr1;
+      const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
+      const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
+
+      const int elems = n_rows * 32;
+      float g_tot[4];
+      float u_tot[4];
+
+#pragma unroll
+      for (int sp = 0; sp < SK_CTA; ++sp) {
+        const int sg_start = sp * per_cta;
+        const int sg_end = min(sg_start + per_cta, SG);
+
+        float acc[2][NTW][4];
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+#pragma unroll
+          for (int j = 0; j < NTW; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.f;
+
+        q4_dec::dec_sg_loop<2>(acc, blk, sc, sg_start, sg_end, warp, lane, t, x0, x1, v0, v1, NR * SG);
+
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+          for (int j = 0; j < NTW; ++j) {
+            const int c0 = j * 8 + 2 * t;
+            if (v0) {
+              sm_red[warp][m][gq][c0]     = acc[m][j][0];
+              sm_red[warp][m][gq][c0 + 1] = acc[m][j][1];
+            }
+            if (v1) {
+              sm_red[warp][m][gq + 8][c0]     = acc[m][j][2];
+              sm_red[warp][m][gq + 8][c0 + 1] = acc[m][j][3];
+            }
+          }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int idx = tid + k * 128;
+          if (idx < elems) {
+            const int rr = idx >> 5;
+            const int cc = idx & 31;
+            const float g_sp = ((sm_red[0][0][rr][cc] + sm_red[1][0][rr][cc]) + sm_red[2][0][rr][cc]) + sm_red[3][0][rr][cc];
+            const float u_sp = ((sm_red[0][1][rr][cc] + sm_red[1][1][rr][cc]) + sm_red[2][1][rr][cc]) + sm_red[3][1][rr][cc];
+            if (sp == 0) {
+              g_tot[k] = g_sp;
+              u_tot[k] = u_sp;
+            } else {
+              g_tot[k] = g_tot[k] + g_sp;
+              u_tot[k] = u_tot[k] + u_sp;
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * 128;
+        if (idx < elems) {
+          const int rr = idx >> 5;
+          const int cc = idx & 31;
+          const int pr = (items == nullptr) ? it : __ldg(members + first + r0 + rr);
+          out[(size_t)pr * N + cb * COLS + cc] = __float2bfloat16_rn(swiglu(g_tot[k], u_tot[k], limit));
+        }
+      }
+    }
+  }
+}
+
 // All-188-SM Split-K FP8 Expert DOWN (M=1, SK_CTA=1, SK_WARP=4, 512 CTAs at B=1, zero partial buffer!).
 extern "C" __global__ void __launch_bounds__(128) qwen4_fp8_decode_down_sk(
     const __nv_bfloat16* __restrict__ X, int x_stride, int slots,

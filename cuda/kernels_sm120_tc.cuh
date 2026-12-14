@@ -3,7 +3,7 @@
 // ============================================================================
 // Blackwell sm_120a Tensor-Core Kernels (Strictly Exact Only)
 // Clean-room implementation built purely from TensorFold sm_120a primitives:
-//   - Batch-invariant B=1..32 single-weight-read decode TC kernels
+//   - Decode tensor cores with a single weight read per 32-row tile
 //   - Exact 3-stage cp.async prefill kernels (MoE BM=128, BF16 GEMM TC,
 //     FP8 BM=128 TC + Fused Shared GU+SwiGLU+Quant, CSA2 Q-reg cp.async+ldmatrix,
 //     Vectorized Norm/Quant, Warp-Vectorized TopK-512)
@@ -37,10 +37,14 @@ __device__ __forceinline__ uint32_t unpack4_e2m1_sh2_fast(uint32_t p16) {
 }
 
 // ============================================================================
-// PART 1: Batch-Invariant B=1..32 Decode Kernels (Single Weight Read)
-// Strictly bit-identical to B=1 across all M in [1..32].
+// PART 1: Decode Kernels (up to 32 rows per tile)
+// Use the same reductions at all supported verification widths.
 // ============================================================================
 
+// Decode math is invariant across verify widths. Each additional stripe of
+// 32 rows uses the same MMA and reduction order. Keep M as the full leading
+// dimension for grouped inputs and split-K partials. The split-K grid uses
+// y for the split, so its row stripe is z instead of y.
 template <int NW, int MT>
 __global__ __launch_bounds__(NW * 32) void fp8_decode_tc_u4_128b(
         const uint8_t* __restrict__ q_all, const uint8_t* __restrict__ s8_all,
@@ -72,7 +76,7 @@ __global__ __launch_bounds__(NW * 32) void fp8_decode_tc_u4_128b(
     float d0[MT], d1[MT], d2[MT], d3[MT];
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        int row = tm * 8 + g;
+        const int row = int(blockIdx.y) * 32 + tm * 8 + g;
         ok_b[tm] = (row < M);
         qb[tm]  = ok_b[tm] ? (q  + (size_t)row * K) : nullptr;
         sbp[tm] = ok_b[tm] ? (s8 + (size_t)row * G) : nullptr;
@@ -115,7 +119,7 @@ __global__ __launch_bounds__(NW * 32) void fp8_decode_tc_u4_128b(
 
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        const int m0 = tm * 8;
+        const int m0 = int(blockIdx.y) * 32 + tm * 8;
         if (m0 >= M) break;
         const int tn = min(8, M - m0);
         sm[warp][g][2 * t]         = d0[tm];
@@ -165,7 +169,7 @@ __global__ __launch_bounds__(NW * 32) void fp8_decode_dual_u4_128b(
     float d0[MT], d1[MT], d2[MT], d3[MT];
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        int row = tm * 8 + g;
+        const int row = int(blockIdx.y) * 32 + tm * 8 + g;
         ok_b[tm] = (row < M);
         qb[tm]  = ok_b[tm] ? (q  + (size_t)row * K) : nullptr;
         sbp[tm] = ok_b[tm] ? (s8 + (size_t)row * G) : nullptr;
@@ -206,7 +210,7 @@ __global__ __launch_bounds__(NW * 32) void fp8_decode_dual_u4_128b(
 
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        const int m0 = tm * 8;
+        const int m0 = int(blockIdx.y) * 32 + tm * 8;
         if (m0 >= M) break;
         const int tn = min(8, M - m0);
         sm[warp][g][2 * t] = d0[tm]; sm[warp][g][2 * t + 1] = d1[tm];
@@ -240,7 +244,7 @@ __global__ __launch_bounds__(NW * 32) void bf16_decode_tc(
     float d0[MT], d1[MT], d2[MT], d3[MT];
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        int row = tm * 8 + g;
+        const int row = int(blockIdx.y) * 32 + tm * 8 + g;
         ok_b[tm] = (row < M);
         xb[tm] = ok_b[tm] ? (X + (size_t)row * K) : nullptr;
         d0[tm] = 0; d1[tm] = 0; d2[tm] = 0; d3[tm] = 0;
@@ -261,7 +265,7 @@ __global__ __launch_bounds__(NW * 32) void bf16_decode_tc(
 
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        const int m0 = tm * 8;
+        const int m0 = int(blockIdx.y) * 32 + tm * 8;
         if (m0 >= M) break;
         const int tn = min(8, M - m0);
         sm[warp][g][2 * t] = d0[tm]; sm[warp][g][2 * t + 1] = d1[tm];
@@ -304,7 +308,7 @@ __global__ __launch_bounds__(64) void bf16_decode_tc_128b_splitk(
     float d0[MT], d1[MT], d2[MT], d3[MT];
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        int row = tm * 8 + g;
+        const int row = int(blockIdx.z) * 32 + tm * 8 + g;
         ok_b[tm] = (row < M);
         xb[tm] = ok_b[tm] ? (X + (size_t)row * K) : nullptr;
         d0[tm] = 0; d1[tm] = 0; d2[tm] = 0; d3[tm] = 0;
@@ -337,7 +341,7 @@ __global__ __launch_bounds__(64) void bf16_decode_tc_128b_splitk(
 
     #pragma unroll
     for (int tm = 0; tm < MT; ++tm) {
-        const int m0 = tm * 8;
+        const int m0 = int(blockIdx.z) * 32 + tm * 8;
         if (m0 >= M) break;
         const int tn = min(8, M - m0);
         sm[warp][g][2 * t] = d0[tm]; sm[warp][g][2 * t + 1] = d1[tm];
@@ -351,10 +355,15 @@ __global__ __launch_bounds__(64) void bf16_decode_tc_128b_splitk(
     }
 }
 
-// B=1..32 Coalesced Decode HC Mix Part (160 SMs, single __syncthreads() across all R rows!)
+// Coalesced HC mix. Each grid row owns up to 32 activations and disjoint partials.
 __global__ __launch_bounds__(128) void hc_mix_decode_part(
         const uint16_t* __restrict__ X, const float* __restrict__ FN,
         float* __restrict__ PART, uint32_t R) {
+    const uint32_t first = blockIdx.y * 32u;
+    if (first >= R) return;
+    X += (size_t)first * 20480u;
+    PART += (size_t)first * 160u * 25u;
+    R = R - first < 32u ? R - first : 32u;
     const uint32_t b = blockIdx.x;
     const uint32_t k0 = b * 128u;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -2253,7 +2262,7 @@ inline void dispatch_fp8_decode(
         const uint8_t* q, const uint8_t* s8, const uint8_t* w, const uint8_t* ws,
         uint16_t* out_bf16, float* out_f32, int M, int N, int K, int G_batch = 1) {
     const auto cfg = hybridafd::cuda_tuning::get_table().lookup("fp8_decode_tc", M, N, K);
-    const dim3 grid(N / 16, 1, G_batch);
+    const dim3 grid(N / 16, (M + 31) / 32, G_batch);
     auto disp = [&](auto nw_tag) {
         constexpr int NW = decltype(nw_tag)::value;
         if (cfg.mt == 1)      fp8_decode_tc_u4_128b<NW, 1><<<grid, NW * 32, 0, st>>>(q, s8, w, ws, out_bf16, out_f32, M, N, K);
@@ -2272,7 +2281,7 @@ inline void dispatch_fp8_decode_dual(
         const uint8_t* w1, const uint8_t* ws1, uint16_t* out1, int N1,
         int M, int K) {
     const auto cfg = hybridafd::cuda_tuning::get_table().lookup("fp8_decode_dual_tc", M, N0 + N1, K);
-    const int nblks = (N0 + N1) / 16;
+    const dim3 nblks((N0 + N1) / 16, (M + 31) / 32);
     auto disp = [&](auto nw_tag) {
         constexpr int NW = decltype(nw_tag)::value;
         if (cfg.mt == 1)      fp8_decode_dual_u4_128b<NW, 1><<<nblks, NW * 32, 0, st>>>(q, s8, w0, ws0, out0, N0, w1, ws1, out1, N1, M, K);
@@ -2289,7 +2298,7 @@ inline void dispatch_bf16_decode(
         const uint16_t* X, const uint16_t* W,
         uint16_t* out_bf16, float* out_f32, int M, int N, int K) {
     const auto cfg = hybridafd::cuda_tuning::get_table().lookup("bf16_decode_tc", M, N, K);
-    const int nblks = N / 16;
+    const dim3 nblks(N / 16, (M + 31) / 32);
     if (cfg.nw == 8) {
         if (cfg.mt == 1)      bf16_decode_tc<8, 1><<<nblks, 256, 0, st>>>(X, W, out_bf16, out_f32, M, N, K);
         else if (cfg.mt == 2) bf16_decode_tc<8, 2><<<nblks, 256, 0, st>>>(X, W, out_bf16, out_f32, M, N, K);
@@ -2308,9 +2317,9 @@ inline int dispatch_bf16_decode_sk_partial(
     const auto cfg = hybridafd::cuda_tuning::get_table().lookup("bf16_decode_splitk_tc", M, N, K);
     auto disp = [&](auto sk_tag) {
         constexpr int SK = decltype(sk_tag)::value;
-        if (cfg.mt == 1)      bf16_decode_tc_128b_splitk<SK, 1><<<dim3(N / 16, SK), 64, 0, st>>>(X, W, d_sk_scratch, M, N, K);
-        else if (cfg.mt == 2) bf16_decode_tc_128b_splitk<SK, 2><<<dim3(N / 16, SK), 64, 0, st>>>(X, W, d_sk_scratch, M, N, K);
-        else                  bf16_decode_tc_128b_splitk<SK, 4><<<dim3(N / 16, SK), 64, 0, st>>>(X, W, d_sk_scratch, M, N, K);
+        if (cfg.mt == 1)      bf16_decode_tc_128b_splitk<SK, 1><<<dim3(N / 16, SK, (M + 31) / 32), 64, 0, st>>>(X, W, d_sk_scratch, M, N, K);
+        else if (cfg.mt == 2) bf16_decode_tc_128b_splitk<SK, 2><<<dim3(N / 16, SK, (M + 31) / 32), 64, 0, st>>>(X, W, d_sk_scratch, M, N, K);
+        else                  bf16_decode_tc_128b_splitk<SK, 4><<<dim3(N / 16, SK, (M + 31) / 32), 64, 0, st>>>(X, W, d_sk_scratch, M, N, K);
     };
     if (cfg.sk == 2)      { disp(std::integral_constant<int, 2>{}); return 2; }
     else if (cfg.sk == 4) { disp(std::integral_constant<int, 4>{}); return 4; }
@@ -3333,17 +3342,25 @@ inline void launch_fp8_dual_decode(
     dispatch_fp8_decode_dual(st, q, s8, w0, ws0, out0, N0, w1, ws1, out1, N1, M, K);
 }
 
+inline void launch_bf16_decode(
+        cudaStream_t st,
+        const uint16_t* X, const uint16_t* W,
+        uint16_t* out_bf16, float* out_f32, int M, int N, int K,
+        float* d_sk_scratch = nullptr) {
+    if (d_sk_scratch && K >= 1024 && ((K & 63) == 0) && (N % 16 == 0) && N <= 512) {
+        dispatch_bf16_decode_sk(st, X, W, d_sk_scratch, out_bf16, out_f32, M, N, K);
+    } else {
+        dispatch_bf16_decode(st, X, W, out_bf16, out_f32, M, N, K);
+    }
+}
+
 inline void launch_bf16_linear(
         cudaStream_t st,
         const uint16_t* X, const uint16_t* W,
         uint16_t* out_bf16, float* out_f32, int M, int N, int K, bool force_gemm = false,
         float* d_sk_scratch = nullptr) {
     if (!force_gemm && M <= 32) {
-        if (d_sk_scratch && K >= 1024 && ((K & 63) == 0) && (N % 16 == 0) && N <= 512) {
-            dispatch_bf16_decode_sk(st, X, W, d_sk_scratch, out_bf16, out_f32, M, N, K);
-        } else {
-            dispatch_bf16_decode(st, X, W, out_bf16, out_f32, M, N, K);
-        }
+        launch_bf16_decode(st, X, W, out_bf16, out_f32, M, N, K, d_sk_scratch);
     } else if (M >= 64 && (K % 64 == 0)) {
         dispatch_bf16_gemm(st, X, W, out_bf16, out_f32, M, N, K);
     } else {

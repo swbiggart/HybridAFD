@@ -265,19 +265,19 @@ index 7d0de7f..92056c2 100644
      var ids: std.ArrayList([]const u8) = .empty;
      for ([_][]const []const u8{ &.{s.served}, args.alias }) |group| for (group) |raw| {
          const id = std.mem.trim(u8, raw, " \t\r\n");
-diff --git a/zig/qwen4_core_host.zig b/zig/qwen4_core_host.zig
---- a/zig/qwen4_core_host.zig
-+++ b/zig/qwen4_core_host.zig
-@@ -24,3 +24,4 @@
- 
- pub const attention_ref = @import("src/core/attention_ref.zig");
- pub const rope_freq = @import("src/core/rope_freq.zig");
-+pub const kv_pool = @import("src/core/kv_pool.zig");
-diff --git a/zig/qwen4_core_metal.zig b/zig/qwen4_core_metal.zig
---- a/zig/qwen4_core_metal.zig
-+++ b/zig/qwen4_core_metal.zig
-@@ -15,3 +15,4 @@
- pub const contract = @import("contract");
- pub const attention_ref = owner.attention_ref;
- pub const rope_freq = owner.rope_freq;
-+pub const kv_pool = owner.kv_pool;
+diff --git a/zig/src/families/nemotron/cuda_lanes_fill.zig b/zig/src/families/nemotron/cuda_lanes_fill.zig
+index 63ce9b88bc..9c9d0bb5dd 100644
+--- a/zig/src/families/nemotron/cuda_lanes_fill.zig
++++ b/zig/src/families/nemotron/cuda_lanes_fill.zig
+@@ -29,8 +29,9 @@
+     if (ids.len == 0 or ids.len + s.max_new + state.max_rows > e.max_len) return error.PromptTooLong;
+     const gop = try self.lanes.getOrPut(self.gpa, s);
+     if (gop.found_existing) self.drop(gop.value_ptr.*);
+-    // the engine's own sequence while it is free: its rounds replay the captured graphs
+-    const own = self.own_free and e.serial != null and !s.untaught and !self.paged_only; // the own graphs carry the pocket
++    // A host may also reserve the engine window for eager serving without captured graphs.
++    const direct = e.serial != null or (@hasDecl(Cuda, "eagerWindow") and Cuda.eagerWindow(self, ids.len, s.max_new));
++    const own = self.own_free and direct and !s.untaught and !self.paged_only;
+     const seq = if (own) &e.own else if (self.pages) |p| p.open(ids.len, s.max_new, s.untaught) else e.newSeq();
+     gop.value_ptr.* = .{
+         .own = own,

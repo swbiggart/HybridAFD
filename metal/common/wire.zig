@@ -18,6 +18,7 @@ pub const AFD_OP_WORKER_INFO: u16 = 7;
 pub const AFD_OP_HELLO: u16 = 8;
 pub const AFD_OP_BENCH_PROBE: u16 = 9;
 pub const AFD_OP_TUNING_DIGEST: u16 = 10;
+pub const AFD_OP_EXPERT_CONTRACT: u16 = 11;
 pub const AFD_OP_ERR: u16 = 0xFFFF;
 
 pub const AFD_STATUS_OK: u32 = 0;
@@ -40,6 +41,7 @@ pub const AFD_QUANT_MXFP4: u32 = 0;
 pub const AFD_QUANT_NVFP4: u32 = 1;
 pub const AFD_QUANT_FP8B128: u32 = 2;
 pub const AFD_QUANT_BF16: u32 = 3;
+pub const AFD_QUANT_FP8_PER_TENSOR: u32 = 4;
 
 pub const AFD_FP8_WIRE_MIN_ROWS: u32 = 33;
 pub const AFD_HELLO_MAX_TOKEN_LEN: usize = 256;
@@ -57,6 +59,7 @@ pub const AFD_CAP_AUTH_REQUIRED: u32 = 1 << 4;
 pub const AFD_CAP_DUAL_STRIPED: u32 = 1 << 5;
 pub const AFD_CAP_BENCH_PROBE: u32 = 1 << 6;
 pub const AFD_CAP_TUNING_DIGEST: u32 = 1 << 7;
+pub const AFD_CAP_EXPERT_CONTRACT: u32 = 1 << 9;
 pub const AFD_CAP_PROBE_ONLY: u32 = 1 << 8;
 
 pub const AFD_BENCH_PROBE_ECHO_RTT: u32 = 0;

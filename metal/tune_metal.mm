@@ -23,6 +23,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -982,10 +983,12 @@ static ShapeSpec get_shape(QuantKind q, const std::string& name_in) {
     return {"nemotron3_super", 1024u, 2688u, 22u, 96u, 8u, true, true, 3u, 0.0f, 1.702f, 1.0f, "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"};
   }
   if (name == "moe_d2304_i1152_softcap" || name == "inkling2_mxfp8") {
-    return {name, 2304u, 1152u, 8u, 64u, 8u, true, false, 4u, 4.0f, 25.0f, 1.0f, "generic/moe-2304x1152-softcap"};
+    return {name, 2304u, 1152u, 8u, 64u, 8u, true, false, 4u, 4.0f, 25.0f, 1.0f,
+            q == QuantKind::Nvfp4 ? "thinkingmachines/Inkling-2-Mini" : "generic/moe-2304x1152-softcap"};
   }
   if (name == "inkling2_small" || name == "inkling2_small_mxfp8") {
-    return {name, 4608u, 2304u, 8u, 32u, 8u, true, false, 4u, 4.0f, 25.0f, 8.0f, "inkling2/small"};
+    return {name, 4608u, 2304u, 8u, 32u, 8u, true, false, 4u, 4.0f, 25.0f, 8.0f,
+            q == QuantKind::Nvfp4 ? "thinkingmachines/Inkling-2-Small" : "inkling2/small"};
   }
   if (name == "ergo" || name == "ergo_1t") {
     return {name, 8192u, 4096u, 8u, 12u, 8u, true, true, 3u, 0.0f, 1.702f, 2.8284271247f, "Amazon-FMR/Ergo"};
@@ -1192,11 +1195,14 @@ static std::string read_metal_source(const std::string& path, int depth = 0) {
   return out.str();
 }
 
+enum class ProbeMath { Exact, Relaxed };
+
 static id<MTLLibrary> compile_metal_library(
     id<MTLDevice> device,
     const std::string& path,
     std::string& err_out,
-    double& compile_ms_out) {
+    double& compile_ms_out,
+    ProbeMath math = ProbeMath::Exact) {
   auto t0 = std::chrono::steady_clock::now();
   std::string src = read_metal_source(path);
   if (src.empty()) {
@@ -1206,9 +1212,15 @@ static id<MTLLibrary> compile_metal_library(
   NSString* ns_src = [NSString stringWithUTF8String:src.c_str()];
   MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
   if (@available(macOS 15.0, *)) {
-    opts.mathMode = MTLMathModeSafe;
+    // The only non-default caller is the offline parity-cost probe. Keep
+    // transcendental functions identical so only arithmetic relaxation varies.
+    opts.mathMode = math == ProbeMath::Exact ? MTLMathModeSafe : MTLMathModeRelaxed;
     opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
   } else {
+    if (math != ProbeMath::Exact) {
+      err_out = "Paired arithmetic measurements require macOS 15 or later";
+      return nil;
+    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     opts.fastMathEnabled = NO;
@@ -1859,7 +1871,7 @@ struct AuxPipes {
     return static_cast<uint32_t>(std::clamp(raw, 256.0, 200000.0));
   }
 
-  double run_keephot_sync_us(id<MTLCommandQueue> queue, uint32_t iters) const {
+  double run_keephot_sync_us(id<MTLCommandQueue> queue, uint32_t iters, bool zero_period = false) const {
     if (!keep_hot || !kh_buf || iters == 0u) return 0.0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1871,6 +1883,14 @@ struct AuxPipes {
       [enc dispatchThreadgroups:MTLSizeMake(kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       [enc endEncoding];
       [cb commit];
+      if (zero_period) {
+        // Match finishClockGuard. Never queue a second dispatch before retirement.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto status = cb.status;
+          if (status == MTLCommandBufferStatusCompleted || status == MTLCommandBufferStatusError) break;
+        }
+      }
       [cb waitUntilCompleted];
       if (cb.status != MTLCommandBufferStatusCompleted) {
         reset_sync_on_error();
@@ -1903,12 +1923,54 @@ struct AuxPipes {
     if (kh_iters_per_ms > 0.0) return;
     auto t0 = std::chrono::steady_clock::now();
     constexpr uint32_t cal_iters = 2000u;
-    while (true) {
-      (void)run_keephot_sync_us(queue, cal_iters);
-      double elapsed_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t0).count();
-      if (elapsed_ms >= min_warmup_ms) break;
+    // Pipeline two command buffers in flight during warmup so the GPU stays
+    // continuously active (>95% duty) and deterministically clears Apple M5
+    // Ultra's ~88% P3->P13 up-clock hysteresis threshold after idle blocks.
+    auto submit_one = [&](bool wait_pending) -> id<MTLCommandBuffer> {
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      if (wait_pending) wait_pending_on_gpu(cb);
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:keep_hot];
+      [enc setBuffer:kh_buf offset:0 atIndex:0];
+      [enc setBytes:&cal_iters length:sizeof(cal_iters) atIndex:1];
+      [enc dispatchThreadgroups:MTLSizeMake(kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc endEncoding];
+      [cb commit];
+      return cb;
+    };
+    bool ok = true;
+    id<MTLCommandBuffer> prev = nil;
+    @autoreleasepool {
+      prev = submit_one(true);
     }
+    while (true) {
+      bool done = false;
+      @autoreleasepool {
+        id<MTLCommandBuffer> next = submit_one(false);
+        [prev waitUntilCompleted];
+        if (prev.status != MTLCommandBufferStatusCompleted) {
+          reset_sync_on_error();
+          ok = false;
+          prev = next;
+          done = true;
+        } else {
+          prev = next;
+          double elapsed_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t0).count();
+          if (elapsed_ms >= min_warmup_ms) done = true;
+        }
+      }
+      if (done) break;
+    }
+    @autoreleasepool {
+      [prev waitUntilCompleted];
+      if (prev.status != MTLCommandBufferStatusCompleted) {
+        reset_sync_on_error();
+        ok = false;
+      }
+      prev = nil;
+    }
+    if (!ok) return;
     std::vector<double> cal_us;
     for (int i = 0; i < 5; ++i) {
       double dt = run_keephot_sync_us(queue, cal_iters);
@@ -2313,6 +2375,11 @@ static uint32_t floor_chunks_for(uint32_t u4_e, uint32_t n_uniq) {
   return std::clamp<uint32_t>(want, lo, cap);
 }
 
+struct CopyWindow {
+  uint64_t bytes = 0;
+  std::vector<double> durations_us;
+};
+
 static double measure_memcpy_gbps(
     id<MTLCommandQueue> queue,
     id<MTLComputePipelineState> mem_pipe,
@@ -2322,7 +2389,8 @@ static double measure_memcpy_gbps(
     uint32_t n_uniq,
     double& floor_us_out,
     double* floor_cv_pct_out = nullptr,
-    double* cb_ms_out = nullptr) {
+    double* cb_ms_out = nullptr,
+    CopyWindow* window = nullptr) {
   // Ensure GPU DVFS P-state has been warmed (>= 650 ms) and keep-hot rate calibrated.
   aux.ensure_dvfs_warm_and_calibrated(queue, 650.0);
 
@@ -2412,6 +2480,10 @@ static double measure_memcpy_gbps(
     if (floor_cv_pct_out) *floor_cv_pct_out = 0.0;
     if (cb_ms_out) *cb_ms_out = 0.0;
     return -1.0;
+  }
+  if (window != nullptr) {
+    window->bytes = bytes_one_pass * n_passes;
+    window->durations_us = cb_times_us;
   }
   const double med_cb_us = st.median_us;
   floor_us_out = med_cb_us / static_cast<double>(n_passes);
@@ -3853,6 +3925,7 @@ int main(int argc, char** argv) {
     std::string sweep_log_path;
     int warmup = 3;
     int iters = 11;
+    bool explicit_iters = false;
     uint32_t pool_experts_override = 0;
     bool deterministic = true;
     bool guided = false;
@@ -3894,7 +3967,7 @@ int main(int argc, char** argv) {
       else if (arg == "--out") out_path = next();
       else if (arg == "--sweep-log") sweep_log_path = next();
       else if (arg == "--warmup") warmup = std::stoi(next());
-      else if (arg == "--iters") iters = std::stoi(next());
+      else if (arg == "--iters") { iters = std::stoi(next()); explicit_iters = true; }
       else if (arg == "--pool-experts") pool_experts_override = static_cast<uint32_t>(std::stoul(next()));
       else if (arg == "--deterministic") deterministic = true;
       else if (arg == "--no-deterministic") deterministic = false;
@@ -5868,6 +5941,56 @@ int main(int argc, char** argv) {
     // MODE 5: bench-parity-cost (Real per-model, per-chip Roofline Floor Probe)
     // =========================================================================
     if (mode == "bench-parity-cost") {
+      if (!explicit_iters) iters = 20;
+      // Accept the worker's controls for replay, and record the effective
+      // values. Never silently time an unrelated keep-hot policy.
+      auto read_control = [](const char* name, uint32_t& value, uint32_t min_value, uint32_t max_value) {
+        const char* raw = std::getenv(name);
+        if (!raw) return true;
+        uint64_t n = 0;
+        if (!*raw) return false;
+        for (const char* p = raw; *p; ++p) {
+          if (*p < '0' || *p > '9') return false;
+          n = n * 10 + (*p - '0');
+          if (n > max_value) return false;
+        }
+        if (n < min_value) return false;
+        value = static_cast<uint32_t>(n);
+        return true;
+      };
+      // Derive chip_slug from gpu_name (e.g. "Apple M5 Ultra" -> "apple_m5_ultra")
+      std::string chip_slug;
+      for (char ch : gpu_name) {
+        if (std::isalnum(static_cast<unsigned char>(ch))) {
+          chip_slug.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        } else if (!chip_slug.empty() && chip_slug.back() != '_') {
+          chip_slug.push_back('_');
+        }
+      }
+      while (!chip_slug.empty() && chip_slug.back() == '_') chip_slug.pop_back();
+
+      const bool ultra_m4_worker = is_fp4_or_fp8_or_bf16(quant) &&
+                                   (chip_slug.find("_ultra") != std::string::npos);
+      uint32_t kh_groups = ultra_m4_worker ? 1024 : 512;
+      uint32_t kh_iters = ultra_m4_worker ? 1024 : 512;
+      uint32_t kh_period_us = ultra_m4_worker ? 0 : 50;
+      uint32_t kh_gap_us = 1100, kh_window_ms = 2000;
+      const char* enabled = std::getenv("TF_AFD_KEEPHOT");
+      if ((enabled && std::strcmp(enabled, "1") && std::strcmp(enabled, "true")) ||
+          !read_control("TF_AFD_KEEPHOT_GROUPS", kh_groups, 1, 4096) ||
+          !read_control("TF_AFD_KEEPHOT_ITERS", kh_iters, 1, 8192) ||
+          !read_control("TF_AFD_KEEPHOT_PERIOD_US", kh_period_us, 0, 1000) ||
+          !read_control("TF_AFD_KEEPHOT_MIN_GAP_US", kh_gap_us, 0, 10000) ||
+          !read_control("TF_AFD_KEEPHOT_WINDOW_MS", kh_window_ms, 20, UINT32_MAX)) {
+        std::cerr << "bench-parity-cost requires an enabled, bounded TF_AFD_KEEPHOT policy covering 20 ms\n";
+        return 2;
+      }
+      // Half the observations of each mode must be first in a pair. With
+      // an odd sample the median could fall in opposite cache regimes.
+      if (iters < 2 || iters % 2 != 0) {
+        std::cerr << "bench-parity-cost requires an even --iters value >= 2\n";
+        return 2;
+      }
       ShapeSpec sp = resolve_shape(shape_name);
       // Use a non-saturating synthetic expert pool so t_mem_copy grows cleanly across batches!
       if (pool_experts_override > 0) {
@@ -5887,6 +6010,13 @@ int main(int argc, char** argv) {
       id<MTLLibrary> t1_lib = compile_metal_library(device, tier1_path, err, t1_compile_ms);
       if (!t1_lib) {
         std::cerr << "Autotuned Metal compile failed (" << tier1_path << "): " << err << "\n";
+        return 1;
+      }
+
+      double probe_compile_ms = 0.0;
+      id<MTLLibrary> relaxed_lib = compile_metal_library(device, tier1_path, err, probe_compile_ms, ProbeMath::Relaxed);
+      if (!relaxed_lib || iters < 2 || warmup < 0) {
+        std::cerr << "Paired parity-cost probe needs a relaxed pipeline and at least two samples: " << err << "\n";
         return 1;
       }
 
@@ -5933,26 +6063,27 @@ int main(int argc, char** argv) {
 
       (void)run_gpu_warmup(queue, mem_copy_pipe, eff_bgu, aux, ws, eff_ptrs);
       double mem_full_us = 0.0;
-      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mem_full_us);
-
-      // Derive chip_slug from gpu_name (e.g. "Apple M5 Ultra" -> "apple_m5_ultra")
-      std::string chip_slug;
-      for (char ch : gpu_name) {
-        if (std::isalnum(static_cast<unsigned char>(ch))) {
-          chip_slug.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-        } else if (!chip_slug.empty() && chip_slug.back() != '_') {
-          chip_slug.push_back('_');
-        }
+      CopyWindow copy;
+      double dram_floor_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_all, sp.num_experts, mem_full_us, nullptr, nullptr, &copy);
+      if (!(dram_floor_gbps > 0.0) || copy.bytes == 0 || copy.durations_us.size() != 11) {
+        std::cerr << "ERROR: incomplete DRAM timing window\n";
+        return 1;
       }
-      while (!chip_slug.empty() && chip_slug.back() == '_') chip_slug.pop_back();
 
       const std::string gu_fn = kernel_fn_name_for_shape(quant, sp, "gate_up_glu");
       const std::string dc_fn = kernel_fn_name_for_shape(quant, sp, "down_combine");
 
+      std::vector<double> hot_us, cold_us, idle_hot_us, idle_cold_us, keep_hot_calls;
+      std::vector<double> active_us, guard_sum_us, guard_peak_us, guard_elapsed_us;
+      std::vector<double> conditioning_us, idle_conditioning_us;
+      constexpr int settle = 20;
+      std::vector<double> repeat_us, idle_repeat_us, active_repeat_us;
       std::ostringstream js;
       js << std::fixed << std::setprecision(4);
       js << "{\n";
       js << "  \"mode\": \"bench-parity-cost\",\n";
+      js << "  \"timing_method\": \"paired_metal_math_v1\",\n";
+      js << "  \"weights\": \"synthetic\",\n";
       js << "  \"source\": \"measured\",\n";
       js << "  \"model_id\": \"" << json_escape(sp.model_id) << "\",\n";
       js << "  \"shape\": \"" << sp.name << "\",\n";
@@ -5965,6 +6096,9 @@ int main(int argc, char** argv) {
       js << "  \"tuning_file\": \"" << json_escape(tuning_path) << "\",\n";
       js << "  \"pool_experts\": " << sp.num_experts << ",\n";
       js << "  \"memcpy_floor_gbps\": " << dram_floor_gbps << ",\n";
+      js << "  \"copy_window\": {\"bytes_per_sample\":" << copy.bytes << ",\"durations_us\":[";
+      for (size_t i = 0; i < copy.durations_us.size(); ++i) js << (i ? "," : "") << copy.durations_us[i];
+      js << "]},\n";
       js << "  \"batch_points\": [\n";
 
       bool all_ok = true;
@@ -5975,7 +6109,9 @@ int main(int argc, char** argv) {
         double cms = 0.0;
         id<MTLComputePipelineState> gu_pso = make_pipeline(device, t1_lib, gu_fn, &gu_cfg, err, cms, c4_gu, c5_gu, c6_gu);
         id<MTLComputePipelineState> dc_pso = make_pipeline(device, t1_lib, dc_fn, &dc_cfg, err, cms);
-        if (!gu_pso || !dc_pso) {
+        auto relaxed_gu = make_pipeline(device, relaxed_lib, gu_fn, &gu_cfg, err, cms, c4_gu, c5_gu, c6_gu);
+        auto relaxed_dc = make_pipeline(device, relaxed_lib, dc_fn, &dc_cfg, err, cms);
+        if (!gu_pso || !dc_pso || !relaxed_gu || !relaxed_dc) {
           std::cerr << "bench-parity-cost pipeline build failed: " << err << "\n";
           return 1;
         }
@@ -5985,21 +6121,217 @@ int main(int argc, char** argv) {
 
         double t_mem_us = 0.0;
         double batch_gbps = measure_memcpy_gbps(queue, mem_copy_pipe, aux, ws, ws.uniq_ids_by_batch.at(B), ws.uniq_by_batch.at(B), t_mem_us);
-        BenchMetrics m_gu = bench_op(queue, gu_pso, aux, "gate_up_glu", ws, B, gu_cfg, true, dram_floor_gbps, 0.0, warmup, iters);
-        BenchMetrics m_dc = bench_op(queue, dc_pso, aux, "down_combine", ws, B, dc_cfg, true, dram_floor_gbps, 0.0, warmup, iters);
+        // Replay the same rotated IDs in both modes. Alternate the order on
+        // successive pairs to balance cache residency and clock ramp effects.
+        const auto args = make_fused_args(ws.quant, sp, 0u, sp.num_experts, B);
+        const size_t rotations = ws.ids_by_batch.at(B).size();
+        if (!rotations || !(t_mem_us > 0) || !std::isfinite(t_mem_us)) return 1;
+        std::vector<double> gu[2], dc[2];
+        aux.enqueue_keephot_async(queue, 0.75);
+        double elapsed_us = 0.0;
+        for (int it = -warmup; it < iters; ++it) {
+          if (elapsed_us >= 2500.0) {
+            aux.enqueue_keephot_async(queue, 0.75);
+            elapsed_us = 0;
+          }
+          const uint32_t rot = static_cast<uint32_t>((it + warmup) % rotations);
+          for (int j = 0; j < 2; ++j) {
+            const int relaxed = (it + warmup + j) & 1;
+            double g = dispatch_gate_up_once(queue, relaxed ? relaxed_gu : gu_pso, aux,
+                                            ws, B, rot, nil, ws.act_cand, args, gu_cfg, true);
+            // Both down projections consume the same verified reference activations.
+            double d = dispatch_down_combine_once(queue, relaxed ? relaxed_dc : dc_pso, aux,
+                                                ws, B, rot, ws.act_ref, nil, ws.y_cand, args, dc_cfg, true);
+            if (!(g > 0 && d > 0) || !std::isfinite(g + d)) {
+              std::cerr << "Paired parity-cost dispatch failed at batch " << B << "\n";
+              return 1;
+            }
+            elapsed_us += g + d;
+            if (it >= 0) {
+              gu[relaxed].push_back(g);
+              dc[relaxed].push_back(d);
+            }
+          }
+        }
+        // Match Worker.keepHotLoop. Only the two expert dispatches
+        // contribute to the GPU timing. Never switch policies in the
+        // middle of a sampled idle sequence.
+        if (B == 1) {
+          using namespace std::chrono;
+          id<MTLCommandQueue> kh_queue = [device newCommandQueue];
+          if (!kh_queue) return 1;
+          AuxPipes gap_aux;
+          if (!gap_aux.init(device, err)) return 1;
+          gap_aux.kh_groups = kh_groups;
+          // Comparing a fresh rotation with immediate reuse rewards a warm
+          // cache as if it were a faster clock. Give every measured first
+          // pass the same preceding sequence of other expert rotations.
+          if (rotations != TuneWorkspace::N_ROT || rotations < 2) return 1;
+          const auto exact = [&](uint32_t r) {
+            const double g = dispatch_gate_up_once(queue, gu_pso, aux, ws, B, r,
+                                                   nil, ws.act_cand, args, gu_cfg, true);
+            const double d = dispatch_down_combine_once(queue, dc_pso, aux, ws, B, r,
+                                                        ws.act_cand, nil, ws.y_cand, args, dc_cfg, true);
+            return (g > 0 && d > 0 && std::isfinite(g + d)) ? g + d : -1.0;
+          };
+          const auto history = [&](uint32_t r) {
+            for (uint32_t step = 1; step < rotations; ++step)
+              if (exact(static_cast<uint32_t>((r + step) % rotations)) <= 0) return false;
+            return true;
+          };
+          // Active controls run before any idle trials, to prevent a run
+          // with slow clocks in both legs from passing on the ratio alone.
+          for (int it = -warmup; it < iters; ++it) {
+            const uint32_t rot = static_cast<uint32_t>((it < 0 ? it + warmup : it) % rotations);
+            if (!history(rot)) return 1;
+            const double first = exact(rot);
+            const double again = exact(rot);
+            if (!(first > 0 && again > 0)) return 1;
+            if (it >= 0) {
+              active_us.push_back(first);
+              active_repeat_us.push_back(again);
+            }
+          }
+          // A real worker uses one policy throughout a sequence. Interleaving
+          // 20 ms of fully idle time every other sample changes the clock
+          // history of the guarded arm. Use an order-balanced ABBA crossover.
+          // Reset each block identically, then condition on that arm alone.
+          // Affine workers retain their blocking wait and zero-length sleep.
+          const bool poll_guard = is_fp4_or_fp8_or_bf16(quant) && kh_period_us == 0;
+          auto restart = [&]() {
+            gap_aux.kh_iters_per_ms = 0.0;
+            const auto saved_groups = gap_aux.kh_groups;
+            gap_aux.kh_groups = 2048u;
+            gap_aux.ensure_dvfs_warm_and_calibrated(kh_queue);
+            gap_aux.kh_groups = saved_groups;
+            return gap_aux.kh_iters_per_ms > 0.0;
+          };
+          for (int block = 0; block < 4; ++block) {
+            const bool guarded = block == 0 || block == 3;
+            if (!restart()) return 1;
+            for (int step = -settle; step < iters / 2; ++step) {
+              const int it = (block / 2) * (iters / 2) + step;
+              const uint32_t rot = static_cast<uint32_t>((it + settle * rotations) % rotations);
+              if (!history(rot)) return 1;
+              const auto now = steady_clock::now();
+              const auto deadline = now + milliseconds(20);
+              if (guarded) {
+                std::this_thread::sleep_until(now + microseconds(kh_gap_us));
+                double total = 0, peak = 0;
+                unsigned calls = 0;
+                if (poll_guard) {
+                  // Match Worker.keepHotLoop zero-period mode: pipeline at most two
+                  // command buffers in flight and drain immediately at the deadline.
+                  auto submit_kh = [&]() -> id<MTLCommandBuffer> {
+                    id<MTLCommandBuffer> cb = [kh_queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:gap_aux.keep_hot];
+                    [enc setBuffer:gap_aux.kh_buf offset:0 atIndex:0];
+                    [enc setBytes:&kh_iters length:sizeof(kh_iters) atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(gap_aux.kh_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    return cb;
+                  };
+                  bool pipe_ok = true;
+                  double last_gpu_end = -1.0;
+                  auto record_cb = [&](id<MTLCommandBuffer> cb) -> bool {
+                    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+                    const double start_s = cb.GPUStartTime;
+                    const double end_s = cb.GPUEndTime;
+                    const double dt = (end_s - start_s) * 1e6;
+                    if (!(dt > 0.0) || !std::isfinite(dt) || (last_gpu_end > 0.0 && start_s + 1e-9 < last_gpu_end)) {
+                      return false;
+                    }
+                    last_gpu_end = end_s;
+                    total += dt;
+                    peak = std::max(peak, dt);
+                    ++calls;
+                    return true;
+                  };
+                  id<MTLCommandBuffer> prev = nil;
+                  @autoreleasepool {
+                    prev = submit_kh();
+                  }
+                  while (steady_clock::now() < deadline) {
+                    @autoreleasepool {
+                      id<MTLCommandBuffer> next = submit_kh();
+                      [prev waitUntilCompleted];
+                      if (!record_cb(prev)) {
+                        pipe_ok = false;
+                        prev = next;
+                      } else {
+                        prev = next;
+                      }
+                    }
+                    if (!pipe_ok) break;
+                  }
+                  @autoreleasepool {
+                    [prev waitUntilCompleted];
+                    if (pipe_ok && !record_cb(prev)) pipe_ok = false;
+                    prev = nil;
+                  }
+                  if (!pipe_ok) return 1;
+                } else {
+                  while (steady_clock::now() < deadline) {
+                    const double dt = gap_aux.run_keephot_sync_us(kh_queue, kh_iters, false);
+                    if (!(dt > 0.0) || !std::isfinite(dt)) return 1;
+                    total += dt;
+                    peak = std::max(peak, dt);
+                    ++calls;
+                    const timespec pause = {0, static_cast<long>(kh_period_us) * 1000L};
+                    if (nanosleep(&pause, nullptr) != 0) return 1;
+                  }
+                }
+                if (!calls) return 1;
+                if (step >= 0) {
+                  keep_hot_calls.push_back(calls);
+                  guard_sum_us.push_back(total);
+                  guard_peak_us.push_back(peak);
+                  guard_elapsed_us.push_back(duration<double, std::micro>(steady_clock::now() - now).count());
+                }
+              } else {
+                std::this_thread::sleep_until(deadline);
+              }
+              const double first = exact(rot);
+              const double again = exact(rot);
+              if (!history(rot)) return 1;
+              const double warmed = exact(rot);
+              if (!(first > 0 && again > 0 && warmed > 0)) return 1;
+              if (step < 0) {
+                (guarded ? conditioning_us : idle_conditioning_us).push_back(first);
+                continue;
+              }
+              (guarded ? cold_us : idle_cold_us).push_back(first);
+              (guarded ? hot_us : idle_hot_us).push_back(warmed);
+              (guarded ? repeat_us : idle_repeat_us).push_back(again);
+            }
+          }
+          // Restore the active regime for subsequent paired batch timings.
+          if (!restart()) return 1;
+        }
+        const auto m_gu = compute_sample_stats(gu[0]), m_dc = compute_sample_stats(dc[0]);
+        const auto r_gu = compute_sample_stats(gu[1]), r_dc = compute_sample_stats(dc[1]);
         const double t_exact_us = m_gu.median_us + m_dc.median_us;
+        const double t_relaxed_us = r_gu.median_us + r_dc.median_us;
         const double exact_pct = std::min(pr_gu.exact_bf16_pct, pr_dc.exact_bf16_pct);
         const uint32_t max_ulp = std::max(pr_gu.max_ulp, pr_dc.max_ulp);
-        const uint64_t total_bytes = m_gu.active_bytes + m_dc.active_bytes;
+        if (max_ulp != 0 || exact_pct != 100.0) all_ok = false;
+        const uint64_t total_bytes = active_bytes_for_op(ws, "gate_up_glu", B)
+                                   + active_bytes_for_op(ws, "down_combine", B);
         const double eff_gbps = (static_cast<double>(total_bytes) / 1e9) / (t_exact_us * 1e-6);
 
         if (bi > 0) js << ",\n";
         js << "    {"
            << "\"batch\": " << B
-           << ", \"n_uniq\": " << m_gu.n_uniq
+           << ", \"n_uniq\": " << ws.uniq_by_batch.at(B)
            << ", \"active_bytes\": " << total_bytes
            << ", \"t_mem_copy_us\": " << t_mem_us
-           << ", \"t_relaxed_us\": " << t_exact_us
+           << ", \"timing_method\": \"paired_metal_math_v1\""
+           << ", \"pairs\": " << iters
+           << ", \"relaxed_gu_us\": " << r_gu.median_us
+           << ", \"relaxed_dc_us\": " << r_dc.median_us
+           << ", \"t_relaxed_us\": " << t_relaxed_us
            << ", \"t_exact_us\": " << t_exact_us
            << ", \"gu_us\": " << m_gu.median_us
            << ", \"dc_us\": " << m_dc.median_us
@@ -6012,6 +6344,54 @@ int main(int argc, char** argv) {
            << "}";
       }
       js << "\n  ],\n";
+      if (!cold_us.empty()) {
+        const auto emit_us = [&](const std::vector<double>& times) {
+          js << "[";
+          for (size_t i = 0; i < times.size(); ++i) js << (i ? "," : "") << times[i];
+          js << "]";
+        };
+        js << "  \"dvfs_idle_control\": {\"gap_ms\":20,\"batch\":1,\"cold_us\":";
+        emit_us(idle_cold_us);
+        js << ",\"hot_us\":";
+        emit_us(idle_hot_us);
+        js << ",\"repeat_us\":";
+        emit_us(idle_repeat_us);
+        js << ",\"conditioning_us\":";
+        emit_us(idle_conditioning_us);
+        js << "},\n  \"dvfs\": {\"gap_ms\":20,\"batch\":1,\"keep_hot\":true,"
+              "\"min_gap_us\":" << kh_gap_us << ",\"period_us\":" << kh_period_us
+           << ",\"groups\":" << kh_groups << ",\"iters\":" << kh_iters
+           << ",\"window_ms\":" << kh_window_ms << ",\"dispatches\":";
+        emit_us(keep_hot_calls);
+        js << ",\"method\":\"rotated_exact_v3\",\"rotations\":" << TuneWorkspace::N_ROT
+           << ",\"order\":\"guard_idle_idle_guard\",\"settle_gaps\":" << settle
+           << ",\"conditioning_us\":";
+        emit_us(conditioning_us);
+        js << ",\"repeat_us\":";
+        emit_us(repeat_us);
+        js << ",\"active_repeat_us\":";
+        emit_us(active_repeat_us);
+        js << ",\"guard_elapsed_us\":";
+        emit_us(guard_elapsed_us);
+        js << ",\"guard_sum_us\":";
+        emit_us(guard_sum_us);
+        js << ",\"guard_peak_us\":";
+        emit_us(guard_peak_us);
+        js << ",\"active_us\":";
+        emit_us(active_us);
+        js << ",\"cold_us\":";
+        emit_us(cold_us);
+        js << ",\"hot_us\":";
+        emit_us(hot_us);
+        // Gate both fresh rotations and immediate weight reuse. Neither
+        // may be compared to a different cache pattern.
+        const double reference_us = std::min(compute_sample_stats(hot_us).median_us,
+                                             compute_sample_stats(active_us).median_us);
+        js << "},\n  \"dvfs_droop_ratio\": "
+           << std::max(compute_sample_stats(cold_us).median_us / reference_us,
+                       compute_sample_stats(repeat_us).median_us /
+                           compute_sample_stats(active_repeat_us).median_us) << ",\n";
+      }
       js << "  \"all_parity_ok\": " << (all_ok ? "true" : "false") << "\n";
       js << "}";
       if (!write_output(out_path, js.str())) return 1;

@@ -17,6 +17,7 @@ const afd_mod = @import("cuda_afd.zig");
 const afd_h = @import("cuda_afd_helpers.zig");
 
 const Nvfp4Experts = cuda.experts.Nvfp4Experts;
+const Bf16Experts = cuda.experts.Bf16Experts;
 const Tensor = core.checkpoint.Tensor;
 
 /// A layer's experts in the shares a rank holds: routed (latent width) and shared (hidden width); `ck` in its own math.
@@ -185,25 +186,25 @@ pub fn agree(gpa: std.mem.Allocator, io: std.Io, c: Config, g: *const cuda.tp_gr
 pub fn tablesFull(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config) !Tables {
     var a: [192]u8 = undefined;
     const empty: kern.Experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = 0, .dims = 0, .experts = 0, .relu2 = true };
-    const rt = try tableSlice(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c, 1, c.expert_width, 0);
+    const rt = try tableSlice(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c, 1, c.expert_width, 0, false);
     try ck.skip(try std.fmt.bufPrint(&a, "{s}shared_experts.", .{pre}));
     return .{ .routed = rt.experts, .shared = empty, .ck = if (rt.ck) |rx| .{ .routed = rx, .shared = std.mem.zeroes(cuda.ck.Layer) } else null };
 }
 
-pub fn tables(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, local: bool) !Tables {
+pub fn tables(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, local: bool, quantize_bf16_to_nvfp4: bool) !Tables {
     var a: [192]u8 = undefined;
     var b1: [192]u8 = undefined;
     var b2: [192]u8 = undefined;
     const empty: kern.Experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = 0, .dims = 0, .experts = 0, .relu2 = true };
     const shared_nvfp4 = ck.has(try std.fmt.bufPrint(&b1, "{s}shared_experts.up_proj.weight_scale_2", .{pre})) and ck.has(try std.fmt.bufPrint(&b2, "{s}shared_experts.down_proj.weight_scale_2", .{pre}));
     var r_tab: ?Table = null;
-    if (!local) try ck.skip(try std.fmt.bufPrint(&a, "{s}experts.", .{pre})) else r_tab = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c);
+    if (!local) try ck.skip(try std.fmt.bufPrint(&a, "{s}experts.", .{pre})) else r_tab = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c, quantize_bf16_to_nvfp4);
     if (!shared_nvfp4) {
         var sd: ?SharedDense = null;
         if (c.rank == 0) sd = .{ .up = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_up", .{label}), &.{try std.fmt.bufPrint(&b1, "{s}shared_experts.up_proj", .{pre})}), .down = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_down", .{label}), &.{try std.fmt.bufPrint(&b2, "{s}shared_experts.down_proj", .{pre})}) } else try ck.skip(try std.fmt.bufPrint(&a, "{s}shared_experts.", .{pre}));
         return .{ .routed = if (r_tab) |rt| rt.experts else empty, .shared = empty, .ck = if (r_tab) |rt| (if (rt.ck) |rx| .{ .routed = rx, .shared = std.mem.zeroes(cuda.ck.Layer) } else null) else null, .shared_dense = sd };
     }
-    const s = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.shared", .{label}), pre, "shared_experts.", 1, c.hidden, c.shared_width, c);
+    const s = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.shared", .{label}), pre, "shared_experts.", 1, c.hidden, c.shared_width, c, quantize_bf16_to_nvfp4);
     if (r_tab) |rt| return .{ .routed = rt.experts, .shared = s.experts, .ck = if (rt.ck) |x| .{ .routed = x, .shared = s.ck.? } else null };
     return .{ .routed = empty, .shared = s.experts, .ck = if (s.ck) |sx| .{ .routed = std.mem.zeroes(cuda.ck.Layer), .shared = sx } else null };
 }
@@ -218,7 +219,7 @@ pub fn load(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const 
     const into = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.into", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc1_latent_proj", .{pre})});
     const out = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.out", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc2_latent_proj", .{pre})});
     if (into.outputs() != c.latent or into.inputs() != c.hidden or out.outputs() != c.hidden or out.inputs() != c.latent) return error.UnexpectedTensor;
-    const t = try tables(L, ck, label, pre, c, afd_mod.isLocalLayer(id));
+    const t = try tables(L, ck, label, pre, c, afd_mod.isLocalLayer(id), id == mtp_id);
     m.experts = t.routed;
     m.latent = .{ .into = into, .out = out, .t = t, .id = id };
     return m;
@@ -264,14 +265,77 @@ fn expertName(buf: []u8, pre: []const u8, comptime mid: []const u8, e: usize, le
 const Table = struct { experts: kern.Experts, ck: ?cuda.ck.Layer = null };
 
 /// `count` relu^2 experts of `width` in c.shares shares; this rank's shares stacked share-major (share * count + e).
-fn table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config) !Table {
+fn table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config, quantize_bf16_to_nvfp4: bool) !Table {
     const own = c.ownShares();
-    return tableSlice(L, ck, label, pre, mid, count, dims, width, c, own, width / c.shares, c.rank * own);
+    return tableSlice(L, ck, label, pre, mid, count, dims, width, c, own, width / c.shares, c.rank * own, quantize_bf16_to_nvfp4);
 }
-fn tableSlice(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config, own: usize, sw: usize, first: usize) !Table {
+fn tableSlice(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config, own: usize, sw: usize, first: usize, quantize_bf16_to_nvfp4: bool) !Table {
     const m = if (L.ops.k.modelopt) |*x| x else return error.ModeloptNotLoaded;
     var b0: [192]u8 = undefined;
-    const is_bf16_table = (try modelopt.part(ck, try expertName(&b0, pre, mid, 0, "up_proj"))).kind == .bf16;
+    const first_kind = (try modelopt.part(ck, try expertName(&b0, pre, mid, 0, "up_proj"))).kind;
+    const is_bf16_table = first_kind == .bf16;
+    // Native lossless BF16 backbone routed experts: pack directly via `Bf16Experts` in 32-expert
+    // batches (<=176 MiB staging peak so 32 GiB GPUs never spike temp VRAM during load).
+    if (is_bf16_table and !quantize_bf16_to_nvfp4) {
+        const bf = if (L.ops.k.bf16x) |*x| x else return error.Bf16ExpertsNotLoaded;
+        var bf_layer: kern.Experts = .{ .format = .bf16, .up = 0, .down = 0, .width = sw, .dims = dims, .experts = count * own, .relu2 = true };
+        var a: [128]u8 = undefined;
+        var b: [192]u8 = undefined;
+        const batch_e: usize = @min(count, 32);
+        for ([2]bool{ true, false }) |up| {
+            const n = if (up) sw else dims;
+            const k = if (up) dims else sw;
+            const dir: []const u8 = if (up) "up" else "down";
+            const out = try L.alloc(try std.fmt.bufPrint(&a, "{s}.{s}", .{ label, dir }), Bf16Experts.bytes(count * own, n, k));
+            const one_share = Bf16Experts.bytes(count, n, k);
+            const one_exp = Bf16Experts.bytes(1, n, k);
+            const passes: usize = if (up) own else 1;
+            for (0..passes) |pass| {
+                var e0: usize = 0;
+                while (e0 < count) : (e0 += batch_e) {
+                    const take = @min(batch_e, count - e0);
+                    var ks: usize = 0;
+                    var base: u64 = 0;
+                    for (0..take) |bi| {
+                        const e = e0 + bi;
+                        const p = try modelopt.part(ck, try expertName(&b, pre, mid, e, if (up) "up_proj" else "down_proj"));
+                        const file_w = if (up) p.n else p.k;
+                        const whole = file_w == width;
+                        if (p.kind != .bf16 or (if (up) p.k else p.n) != dims or !(whole or (file_w == sw and c.held != null)))
+                            return error.UnexpectedTensor;
+                        if (up) {
+                            if (p.w.bytes.len != file_w * k * 2) return error.UnexpectedTensor;
+                            const share = first + pass;
+                            const r0 = if (whole) share * sw else 0;
+                            if (r0 + sw > file_w) return error.UnexpectedTensor;
+                            const rows_bf16 = p.w.bytes[r0 * k * 2 ..][0 .. sw * k * 2];
+                            if (bi == 0) base = try L.tmp(take * n * k * 2);
+                            try L.src.upload(base + bi * n * k * 2, rows_bf16);
+                            ks = k;
+                        } else {
+                            if (p.w.bytes.len != n * file_w * 2) return error.UnexpectedTensor;
+                            if (bi == 0) {
+                                ks = file_w;
+                                base = try L.tmp(take * n * ks * 2);
+                            } else if (file_w != ks) {
+                                return error.UnexpectedTensor;
+                            }
+                            try L.src.upload(base + bi * n * ks * 2, p.w.bytes);
+                        }
+                    }
+                    try L.src.flush();
+                    if (up) {
+                        try bf.pack(L.ops.s, base, .{ .stride = n * k, .ld = k, .in_out = false }, out + pass * one_share + e0 * one_exp, take, n, k);
+                    } else for (0..own) |s| {
+                        const k0 = if (ks == width) (first + s) * sw else 0;
+                        try bf.pack(L.ops.s, base, .{ .stride = n * ks, .ld = ks, .k0 = k0, .in_out = false }, out + s * one_share + e0 * one_exp, take, n, k);
+                    }
+                }
+            }
+            if (up) bf_layer.up = out else bf_layer.down = out;
+        }
+        return .{ .experts = bf_layer };
+    }
     const c4: ?*const cuda.ck.Ck = if (!is_bf16_table) (if (L.ops.k.ck) |*x| x else null) else null;
     var layer: kern.Experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = sw, .dims = dims, .experts = count * own, .relu2 = true };
     var tiles: cuda.ck.Layer = .{ .up = 0, .up_s = 0, .down = 0, .down_s = 0, .up_alpha = 0, .down_alpha = 0, .up_act = 0, .down_act = 0, .experts = count * own, .width = sw, .dims = dims };
@@ -415,13 +479,21 @@ pub fn partials(o: kern.Ops, side: ?fwd.Side, t: Tables, s: Scratch, picks: u64,
 
 /// `picks`' pairs through the routed experts into `out` (partials' first region).
 fn routed(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, rows: usize, own: usize, c: Config, out: u64) !void {
+    if (t.routed.experts == 0) return;
     if (t.ck) |x| return four.routed(o, x.routed, s.plan, s.act, s.ck4, picks, lat, rows, own, c, out);
     const pairs = rows * c.top_k * own;
     const g = o.grouped();
-    try o.plan(picks, pairs, t.routed.experts, 16, s.plan);
-    const items = kern.maxItems(pairs, t.routed.experts, 16);
-    try g.decode(o.s, .up, .{ .x = lat, .stride = c.latent, .slots = c.top_k * own }, t.routed, s.plan, s.act, items, pairs, 16, -1);
-    try g.decode(o.s, .down_f32, .{ .x = s.act, .stride = t.routed.width }, t.routed, s.plan, out, items, pairs, 16, -1);
+    const is_pf = (t.routed.format == .bf16 and rows >= 64);
+    const tile: usize = if (is_pf) 64 else 16;
+    try o.plan(picks, pairs, t.routed.experts, tile, s.plan);
+    const items = kern.maxItems(pairs, t.routed.experts, tile);
+    if (is_pf) {
+        try g.prompt(o.s, .up, .{ .x = lat, .stride = c.latent, .slots = c.top_k * own }, t.routed, s.plan, s.act, items, pairs, tile, -1);
+        try g.prompt(o.s, .down_f32, .{ .x = s.act, .stride = t.routed.width }, t.routed, s.plan, out, items, pairs, tile, -1);
+    } else {
+        try g.decode(o.s, .up, .{ .x = lat, .stride = c.latent, .slots = c.top_k * own }, t.routed, s.plan, s.act, items, pairs, 16, -1);
+        try g.decode(o.s, .down_f32, .{ .x = s.act, .stride = t.routed.width }, t.routed, s.plan, out, items, pairs, 16, -1);
+    }
 }
 
 /// The shared expert's (row, share) pairs into `out` (partials' second region), on `s`'s fixed plan where it has one.

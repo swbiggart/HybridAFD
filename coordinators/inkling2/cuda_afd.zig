@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const common = @import("afd_common");
 const wire = common.afd_client;
+pub const pipeline = common.afd_pipeline;
 const stats_http = common.stats_http;
 const config = @import("config.zig");
 const plan = @import("plan.zig");
@@ -27,6 +28,7 @@ pub const combinePrefixAndMask = wire.combinePrefixAndMask;
 pub const isLocalLayer = wire.isLocalLayer;
 
 pub var global_stats: GlobalStats = GlobalStats.initWithDefaults(.{
+    .quant_mode = wire.AFD_QUANT_NVFP4,
     .local_layers = 24,
     .port = wire.AFD_DEFAULT_PORT,
     .prefill_compress_enabled = false,
@@ -125,14 +127,23 @@ pub const Client = struct {
     local_mask: u128,
     pingpong: bool,
     pingpong_min_rows: usize,
+    worker_cap_flags: u32,
     fp8_wire: bool,
+
+    pub fn pipelineConfig(c: *const Client) pipeline.PipelineConfig {
+        return .{
+            .enabled = c.pingpong,
+            .min_rows = c.pingpong_min_rows,
+            .worker_cap_flags = c.worker_cap_flags,
+        };
+    }
 
     pub fn initFromEnv(a: std.mem.Allocator, text: config.Text, local_mask: u128) !?*Client {
         const remote_c = std.c.getenv("TF_AFD_REMOTE") orelse return null;
         const hp = try wire.parseHostPort(std.mem.span(remote_c), wire.AFD_DEFAULT_PORT);
 
-        const pingpong = envBool("TF_AFD_PINGPONG", true);
-        const pingpong_min_rows: usize = envU32("TF_AFD_PINGPONG_MIN_ROWS", 2);
+        const pingpong = pipeline.envPingPongEnabled();
+        const pingpong_min_rows: usize = pipeline.envMinRowsWithDefault(pipeline.DEFAULT_PINGPONG_MIN_ROWS);
         const fp8_wire = envBool("TF_AFD_FP8_WIRE", envBool("AFD_FP8_WIRE", false));
         const h: usize = text.hidden;
         const tk: usize = text.topk;
@@ -161,13 +172,10 @@ pub const Client = struct {
         errdefer inner.deinit();
 
         const mi = try inner.queryModelInfo();
-        if (mi.hidden_dim != h or mi.topk != tk or mi.total_layers != text.layers) {
-            std.log.err("[inkling2-afd] Mac worker model mismatch: worker(H={d},K={d},L={d},v={d}) != local(H={d},K={d},L={d})", .{
-                mi.hidden_dim, mi.topk, mi.total_layers, mi.wire_version, h, tk, text.layers,
-            });
-            return error.AfdModelMismatch;
-        }
+        try wire.requireHomogeneous(mi, h, text.expert_inter, text.experts, tk, text.layers, wire.AFD_QUANT_NVFP4);
+        try inner.checkInferenceLanes(mi, null);
         inner.has_worker_info = (mi.cap_flags & wire.AFD_CAP_WORKER_INFO) != 0;
+        const worker_caps: u32 = if (mi.cap_flags != 0) mi.cap_flags else wire.AFD_CAP_PINGPONG;
 
         const hr = try inner.queryHealth();
         var n_local: u32 = 0;
@@ -192,6 +200,7 @@ pub const Client = struct {
             .local_mask = local_mask,
             .pingpong = pingpong,
             .pingpong_min_rows = pingpong_min_rows,
+            .worker_cap_flags = worker_caps,
             .fp8_wire = fp8_wire,
         };
 
@@ -199,7 +208,7 @@ pub const Client = struct {
         global_stats.local_mask.store(@truncate(local_mask), .monotonic);
         global_stats.local_layers.store(n_local, .monotonic);
         global_stats.remote_layers.store(n_remote, .monotonic);
-        global_stats.pingpong_enabled.store(pingpong, .monotonic);
+        global_stats.pingpong_enabled.store(pingpong and ((worker_caps & wire.AFD_CAP_PINGPONG) != 0), .monotonic);
         global_stats.fp8_wire_enabled.store(fp8_wire, .monotonic);
         global_stats.mac_metal_active_bytes.store(hr.metal_active_bytes, .monotonic);
         global_stats.mac_metal_peak_bytes.store(hr.metal_peak_bytes, .monotonic);

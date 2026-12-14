@@ -291,9 +291,18 @@ def resolve_effective_local_layers(
         )
 
     backbone_layers = model_backbone_layers(model)
+    moe_indices = model_moe_layer_indices(model)
+    moe_set = set(moe_indices)
+    is_sparse_moe = len(moe_set) < backbone_layers
     min_k, max_k = model_local_layer_bounds(model)
 
-    if supports_mask and (mask_raw is not None or local_layers_arg is None):
+    if mask_raw is not None and rank1_local_layers is not None:
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "--local-layer-mask cannot be combined with --rank1-local-layers.",
+        )
+
+    if supports_mask and (mask_raw is not None or (local_layers_arg is None and rank1_local_layers is None)):
         if local_layers_arg is None and mask_raw is None:
             default_mask = model_default_local_layer_mask(model)
             if default_mask:
@@ -317,35 +326,50 @@ def resolve_effective_local_layers(
                     "ERR_INVALID_ARGS",
                     f"Invalid --local-layer-mask {mask_raw!r}: {exc}",
                 ) from exc
+            if is_sparse_moe:
+                non_moe = sorted(masked_set - moe_set)
+                if non_moe:
+                    raise HybridAFDError(
+                        "ERR_INVALID_ARGS",
+                        f"--local-layer-mask contains non-MoE backbone layer(s) {non_moe} for {slug}.",
+                    )
         effective_local = set(range(local_layers)) | masked_set
         effective_local_sorted = sorted(effective_local)
-        effective_remote_sorted = sorted(set(range(backbone_layers)) - effective_local)
+        local_moe_sorted = sorted(effective_local & moe_set) if is_sparse_moe else effective_local_sorted
+        remote_moe_sorted = sorted(moe_set - effective_local) if is_sparse_moe else sorted(set(range(backbone_layers)) - effective_local)
         if len(effective_local) < min_k or len(effective_local) > max_k:
             raise HybridAFDError(
                 "ERR_INVALID_ARGS",
                 f"Effective local layer count {len(effective_local)} out of range [{min_k}, {max_k}] for {slug}.",
             )
-        if len(effective_remote_sorted) < 1:
+        if len(remote_moe_sorted) < 1:
             raise HybridAFDError(
                 "ERR_INVALID_ARGS",
                 f"Local layer selection must leave at least 1 remote MoE layer on Mac (backbone 0..{backbone_layers - 1}).",
             )
         is_contiguous_prefix = effective_local_sorted == list(range(len(effective_local_sorted)))
-        canonical_mask = format_layer_mask_ranges(effective_local) if not is_contiguous_prefix else None
+        mask_source = local_moe_sorted if is_sparse_moe else effective_local_sorted
+        canonical_mask = format_layer_mask_ranges(mask_source) if (not is_contiguous_prefix and mask_source) else None
         start_layer = len(effective_local_sorted) if is_contiguous_prefix else 0
         costs = model_layer_costs(model)
-        local_moe_gib = round(sum(costs[i] for i in effective_local_sorted if i < len(costs)), 2)
-        remote_moe_gib = round(sum(costs[i] for i in effective_remote_sorted if i < len(costs)), 2)
+        if is_sparse_moe:
+            per_layer = float(model.get("per_layer_gib", 0.0))
+            mac_per_layer = float(model.get("mac_per_layer_gib") or per_layer)
+            local_moe_gib = round(len(local_moe_sorted) * per_layer, 2)
+            remote_moe_gib = round(len(remote_moe_sorted) * mac_per_layer, 2)
+        else:
+            local_moe_gib = round(sum(costs[i] for i in local_moe_sorted if i < len(costs)), 2)
+            remote_moe_gib = round(sum(costs[i] for i in remote_moe_sorted if i < len(costs)), 2)
         return {
             "backbone_layers": backbone_layers,
             "local_layers": start_layer,
             "rank1_local_layers": None,
             "remote_start_layer": start_layer,
             "local_layer_mask": canonical_mask,
-            "local_layer_indices": effective_local_sorted,
-            "remote_layer_indices": effective_remote_sorted,
-            "local_moe_layers": len(effective_local_sorted),
-            "remote_moe_layers": len(effective_remote_sorted),
+            "local_layer_indices": local_moe_sorted,
+            "remote_layer_indices": remote_moe_sorted,
+            "local_moe_layers": len(local_moe_sorted),
+            "remote_moe_layers": len(remote_moe_sorted),
             "local_moe_gib": local_moe_gib,
             "remote_moe_gib": remote_moe_gib,
         }
@@ -365,14 +389,16 @@ def resolve_effective_local_layers(
         )
     per_layer = float(model.get("per_layer_gib", 0.0))
     mac_per_layer = float(model.get("mac_per_layer_gib") or per_layer)
+    local_prefix_indices = [i for i in moe_indices if i < remote_start_layer] if is_sparse_moe else list(range(remote_start_layer))
+    remote_prefix_indices = [i for i in moe_indices if i >= remote_start_layer] if is_sparse_moe else list(range(remote_start_layer, backbone_layers))
     return {
         "backbone_layers": backbone_layers,
         "local_layers": local_layers,
         "rank1_local_layers": stats["rank1_local_layers"],
         "remote_start_layer": remote_start_layer,
         "local_layer_mask": None,
-        "local_layer_indices": list(range(remote_start_layer)),
-        "remote_layer_indices": list(range(remote_start_layer, backbone_layers)),
+        "local_layer_indices": local_prefix_indices,
+        "remote_layer_indices": remote_prefix_indices,
         "local_moe_layers": stats["local_moe_layers"],
         "remote_moe_layers": stats["remote_moe_layers"],
         "local_moe_gib": round(stats["local_moe_layers"] * per_layer, 2),
@@ -555,7 +581,7 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
                 if "third_party" in od and not isinstance(od["third_party"], bool):
                     raise CatalogValidationError(f"Model {slug}: optional_drafters[{didx}].third_party must be a boolean.")
 
-        if not model["golden_shas"]:
+        if not is_lab and not model["golden_shas"]:
             raise CatalogValidationError(f"Model {slug}: golden_shas must contain at least one verified digest.")
         for pname, digest in model["golden_shas"].items():
             if not isinstance(pname, str) or not isinstance(digest, str) or len(digest) < 8:
@@ -642,20 +668,80 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(sw, list) or not all(isinstance(p, str) and p for p in sw):
                 raise CatalogValidationError("kernel_deps.shared_wire must be a list of repo-relative paths.")
 
+        standalone_deps = data.get("standalone_deps")
+        if standalone_deps is not None:
+            if not isinstance(standalone_deps, dict):
+                raise CatalogValidationError("'standalone_deps' must be a JSON object when present.")
+            bad_sd_keys = sorted(set(standalone_deps.keys()) - {"common", "cuda", "mac"})
+            if bad_sd_keys:
+                raise CatalogValidationError(
+                    f"standalone_deps contains unsupported key(s): {bad_sd_keys} (expected 'common', 'cuda', 'mac')."
+                )
+            for sk, sv in standalone_deps.items():
+                if not isinstance(sv, list) or not all(isinstance(p, str) and p.strip() for p in sv):
+                    raise CatalogValidationError(f"standalone_deps.{sk} must be a list of repo-relative paths.")
+
+        model_deps = data.get("model_deps")
+        if model_deps is not None:
+            if not isinstance(model_deps, dict):
+                raise CatalogValidationError("'model_deps' must be a JSON object when present.")
+            allowed_md_keys = {"shared", "cuda", "metal", "hybrid_only", "by_quant", "extra_hybrid_quants", "uses_cuda_server"}
+            for fam, spec in model_deps.items():
+                if not isinstance(fam, str) or not fam.strip():
+                    raise CatalogValidationError("model_deps keys must be non-empty strings.")
+                if not isinstance(spec, dict):
+                    raise CatalogValidationError(f"model_deps.{fam} must be a JSON object.")
+                bad_mk = sorted(set(spec.keys()) - allowed_md_keys)
+                if bad_mk:
+                    raise CatalogValidationError(f"model_deps.{fam} has unsupported key(s): {bad_mk}.")
+                for lk in ("shared", "cuda", "metal", "hybrid_only"):
+                    if lk in spec:
+                        lv = spec[lk]
+                        if not isinstance(lv, list) or not all(isinstance(p, str) and p.strip() for p in lv):
+                            raise CatalogValidationError(f"model_deps.{fam}.{lk} must be a list of repo-relative paths.")
+                if "by_quant" in spec:
+                    bq = spec["by_quant"]
+                    if not isinstance(bq, dict):
+                        raise CatalogValidationError(f"model_deps.{fam}.by_quant must be a JSON object.")
+                    for bqk, bqv in bq.items():
+                        if not isinstance(bqv, list) or not all(isinstance(p, str) and p.strip() for p in bqv):
+                            raise CatalogValidationError(f"model_deps.{fam}.by_quant.{bqk} must be a list of repo-relative paths.")
+                if "extra_hybrid_quants" in spec:
+                    ehq = spec["extra_hybrid_quants"]
+                    if not isinstance(ehq, list) or not all(isinstance(q, str) and q.strip() for q in ehq):
+                        raise CatalogValidationError(f"model_deps.{fam}.extra_hybrid_quants must be a list of quant slugs.")
+                if "uses_cuda_server" in spec and not isinstance(spec["uses_cuda_server"], bool):
+                    raise CatalogValidationError(f"model_deps.{fam}.uses_cuda_server must be a boolean.")
+            for m in models:
+                mf = m.get("model_family")
+                if not isinstance(mf, str) or not mf.strip():
+                    raise CatalogValidationError(
+                        f"model {m.get('slug')!r} missing required 'model_family' when catalog declares 'model_deps'."
+                    )
+                if mf.strip() not in model_deps:
+                    raise CatalogValidationError(
+                        f"model {m.get('slug')!r} references unknown model_family={mf!r} not in model_deps."
+                    )
+
         kernel_dep_roles = data.get("kernel_dep_roles")
         if kernel_dep_roles is None:
             raise CatalogValidationError(
-                "'kernel_dep_roles' is required whenever 'kernel_deps' is declared (fail-closed numerics vs performance classification)."
+                "'kernel_dep_roles' is required whenever 'kernel_deps' is declared (fail-closed role classification)."
             )
         if not isinstance(kernel_dep_roles, dict):
             raise CatalogValidationError("'kernel_dep_roles' must be a JSON object.")
-        unknown_roles = sorted(set(kernel_dep_roles.keys()) - {"numerics", "performance"})
+        valid_roles = ("numerics", "performance", "observability")
+        unknown_roles = sorted(set(kernel_dep_roles.keys()) - set(valid_roles))
         if unknown_roles:
             raise CatalogValidationError(
-                f"kernel_dep_roles contains unsupported role key(s): {unknown_roles} (expected only 'numerics' and 'performance')."
+                f"kernel_dep_roles contains unsupported role key(s): {unknown_roles} "
+                f"(expected only 'numerics', 'performance', and optional 'observability')."
             )
         role_sets: dict[str, set[str]] = {}
-        for rname in ("numerics", "performance"):
+        for rname in valid_roles:
+            if rname == "observability" and rname not in kernel_dep_roles:
+                role_sets[rname] = set()
+                continue
             rlist = kernel_dep_roles.get(rname)
             if not isinstance(rlist, list) or not all(isinstance(p, str) and p.strip() for p in rlist):
                 raise CatalogValidationError(f"kernel_dep_roles.{rname} must be a list of repo-relative paths.")
@@ -671,11 +757,13 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
                     f"kernel_dep_roles.{rname} contains duplicate entry(s): {sorted(set(dups_r))}"
                 )
             role_sets[rname] = cleaned_r
-        overlap = sorted(role_sets["numerics"] & role_sets["performance"])
-        if overlap:
-            raise CatalogValidationError(
-                f"kernel_dep_roles files cannot belong to both numerics and performance: {overlap}"
-            )
+        for i_r, r1 in enumerate(valid_roles):
+            for r2 in valid_roles[i_r + 1:]:
+                overlap = sorted(role_sets[r1] & role_sets[r2])
+                if overlap:
+                    raise CatalogValidationError(
+                        f"kernel_dep_roles files cannot belong to both {r1} and {r2}: {overlap}"
+                    )
         all_kd_files = {
             p.strip().lstrip("./")
             for vals in kernel_deps.values()
@@ -683,7 +771,24 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
             for p in vals
             if isinstance(p, str) and p.strip()
         }
-        classified_files = role_sets["numerics"] | role_sets["performance"]
+        if isinstance(standalone_deps, dict):
+            for vals in standalone_deps.values():
+                if isinstance(vals, list):
+                    all_kd_files.update(p.strip().lstrip("./") for p in vals if isinstance(p, str) and p.strip())
+        if isinstance(model_deps, dict):
+            for spec in model_deps.values():
+                if not isinstance(spec, dict):
+                    continue
+                for lk in ("shared", "cuda", "metal", "hybrid_only"):
+                    vals = spec.get(lk)
+                    if isinstance(vals, list):
+                        all_kd_files.update(p.strip().lstrip("./") for p in vals if isinstance(p, str) and p.strip())
+                bq = spec.get("by_quant")
+                if isinstance(bq, dict):
+                    for vals in bq.values():
+                        if isinstance(vals, list):
+                            all_kd_files.update(p.strip().lstrip("./") for p in vals if isinstance(p, str) and p.strip())
+        classified_files = role_sets["numerics"] | role_sets["performance"] | role_sets["observability"]
         unclassified = sorted(all_kd_files - classified_files)
         if unclassified:
             raise CatalogValidationError(
@@ -692,7 +797,7 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
         orphans = sorted(classified_files - all_kd_files)
         if orphans:
             raise CatalogValidationError(
-                f"Orphan kernel_dep_roles file(s) not present in kernel_deps: {orphans}"
+                f"Orphan kernel_dep_roles file(s) not present in kernel_deps/standalone_deps/model_deps: {orphans}"
             )
 
     return data
@@ -709,7 +814,7 @@ class Catalog:
         }
 
     @classmethod
-    def load(cls, path: str | Path | None = None) -> "Catalog":
+    def load(cls, path: str | Path | None = None) -> Catalog:
         p = Path(path) if path else DEFAULT_CATALOG_PATH
         if not p.exists():
             raise CatalogValidationError(f"Catalog file not found: {p}")

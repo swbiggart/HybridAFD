@@ -128,8 +128,11 @@ pub fn Engine(comptime G: type) type {
             e.stage = .model;
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
-            if (@hasDecl(G, "loadMoe") and e.c.is_moe) {
-                try e.gpu.loadMoe(a, &e.reader);
+            if ((@hasDecl(G, "loadMoe") or @hasDecl(G, "loadMoeWithContract")) and e.c.is_moe) {
+                if (comptime @hasDecl(G, "loadMoeWithContract"))
+                    try e.gpu.loadMoeWithContract(a, io, dir, e.config_text, &e.reader)
+                else
+                    try e.gpu.loadMoe(a, &e.reader);
             }
             if (comptime HasDFlash2) {
                 if (load_dflash2) {
@@ -141,7 +144,14 @@ pub fn Engine(comptime G: type) type {
                     e.mtp = try e.gpu.loadMtp(a, &e.reader);
                 }
             }
-            if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+            if (G.kind == .cuda) {
+                @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+                for (e.model.layers) |*layer| {
+                    if (layer.ple) |*ple| {
+                        if (ple.split) |*table| table.prepareLookups();
+                    }
+                }
+            }
             e.scratch = try Scratch.open(b, e.plan.scratch, e.plan.scratch);
             e.stage = .scratch;
             // Build fused pack projections BEFORE allocating the greedy D26 KV page pool so
@@ -464,151 +474,152 @@ pub fn Engine(comptime G: type) type {
                             return;
                         }
 
-                        // Graph cache MISS: capture full 40-layer forward + lm_head + slot.last + MTP/DFlash2 hooks.
-                        // On capture/instantiate/upload failure, abort capture, roll back host bookkeeping (no GPU
-                        // kernels ran during capture), disable graphs, and fall through cleanly to eager execution.
-                        const Captured = struct { exec: Cuda.graph.Exec, logits: Tensor };
-                        var saved_mtp_pending: [G.max_graph_items]bool = @splat(false);
-                        if (comptime HasMtp) {
-                            for (items, 0..) |item, i| {
-                                const slot = try e.own(item.state);
-                                if (slot.mtp) |ms| saved_mtp_pending[i] = ms.pending_h_valid;
+                        // Graph cache MISS: for multi-stream batches, wait until a shape repeats once before paying
+                        // full 40-layer capture+upload cost so transient tail shapes run eager with zero stall.
+                        if (items.len == 1 or e.gpu.shouldCaptureGraph(gkey)) {
+                            const Captured = struct { exec: Cuda.graph.Exec, logits: Tensor };
+                            var saved_mtp_pending: [G.max_graph_items]bool = @splat(false);
+                            if (comptime HasMtp) {
+                                for (items, 0..) |item, i| {
+                                    const slot = try e.own(item.state);
+                                    if (slot.mtp) |ms| saved_mtp_pending[i] = ms.pending_h_valid;
+                                }
+                            } else {
+                                _ = &saved_mtp_pending;
                             }
-                        } else {
-                            _ = &saved_mtp_pending;
-                        }
-                        const captured: ?Captured = capture_blk: {
-                            const db = e.gpu.graph_dev_buf.?;
-                            e.gpu.graph_pos_ptr = db.at(0) catch |err| {
-                                std.log.warn("qwen4_afd: CUDA graph capture setup failed ({s}); falling back to eager", .{@errorName(err)});
-                                break :capture_blk null;
-                            };
-                            e.gpu.graph_seg_idx = 0;
-                            defer {
-                                e.gpu.graph_pos_ptr = 0;
+                            const captured: ?Captured = capture_blk: {
+                                const db = e.gpu.graph_dev_buf.?;
+                                e.gpu.graph_pos_ptr = db.at(0) catch |err| {
+                                    std.log.warn("qwen4_afd: CUDA graph capture setup failed ({s}); falling back to eager", .{@errorName(err)});
+                                    break :capture_blk null;
+                                };
                                 e.gpu.graph_seg_idx = 0;
-                            }
-                            var g_ops: OpsType = .{
-                                .gpu = &e.gpu,
-                                .model = &e.model,
-                                .scratch = &e.scratch,
-                                .host = e.a,
-                                .problem = p,
-                                .trace = null,
-                                .dflash2 = if (comptime HasDFlash2) (if (e.dflash2) |*df| df else null) else null,
-                                .dflash2_prefill = false,
-                                .head_last_only = false,
-                                .graph_embed = .{
-                                    .buffer = db,
-                                    .offset = e.gpu.graph_embed_off,
-                                    .rows = count,
-                                    .width = e.c.hidden,
-                                    .kind = .bf16,
-                                },
-                                .graph_ple_buf = if (e.c.ple_count > 0) db else null,
-                                .graph_ple_base_off = e.gpu.graph_ple_off,
-                                .graph_ple_stride = e.gpu.graph_ple_stride,
-                            };
-                            Cuda.graph.beginCapture(e.gpu.backend.stream, .thread_local) catch |err| {
-                                std.log.warn("qwen4_afd: CUDA graph beginCapture failed ({s}); falling back to eager", .{@errorName(err)});
-                                break :capture_blk null;
-                            };
-                            var capturing = true;
-                            defer if (capturing) {
-                                if (Cuda.graph.endCapture(e.gpu.backend.stream)) |cg_abort| {
-                                    var cg_mut = cg_abort;
-                                    cg_mut.deinit();
-                                } else |_| {}
-                            };
-                            const g_logits = graph.forward(&g_ops, geometry, &batch, tokens) catch |err| {
-                                std.log.warn("qwen4_afd: CUDA graph forward capture failed ({s}); falling back to eager", .{@errorName(err)});
-                                break :capture_blk null;
-                            };
-                            off = 0;
-                            for (items) |item| {
-                                const slot = e.own(item.state) catch |err| {
-                                    std.log.warn("qwen4_afd: CUDA graph slot lookup failed ({s}); falling back to eager", .{@errorName(err)});
+                                defer {
+                                    e.gpu.graph_pos_ptr = 0;
+                                    e.gpu.graph_seg_idx = 0;
+                                }
+                                var g_ops: OpsType = .{
+                                    .gpu = &e.gpu,
+                                    .model = &e.model,
+                                    .scratch = &e.scratch,
+                                    .host = e.a,
+                                    .problem = p,
+                                    .trace = null,
+                                    .dflash2 = if (comptime HasDFlash2) (if (e.dflash2) |*df| df else null) else null,
+                                    .dflash2_prefill = false,
+                                    .head_last_only = false,
+                                    .graph_embed = .{
+                                        .buffer = db,
+                                        .offset = e.gpu.graph_embed_off,
+                                        .rows = count,
+                                        .width = e.c.hidden,
+                                        .kind = .bf16,
+                                    },
+                                    .graph_ple_buf = if (e.c.ple_count > 0) db else null,
+                                    .graph_ple_base_off = e.gpu.graph_ple_off,
+                                    .graph_ple_stride = e.gpu.graph_ple_stride,
+                                };
+                                Cuda.graph.beginCapture(e.gpu.backend.stream, .thread_local) catch |err| {
+                                    std.log.warn("qwen4_afd: CUDA graph beginCapture failed ({s}); falling back to eager", .{@errorName(err)});
                                     break :capture_blk null;
                                 };
-                                const row = off + item.tokens.len - 1;
-                                e.backend.copy(slot.last, 0, g_logits.buffer, g_logits.offset + row * e.c.vocab * 2, e.plan.last_logits) catch |err| {
-                                    std.log.warn("qwen4_afd: CUDA graph last-logits copy capture failed ({s}); falling back to eager", .{@errorName(err)});
+                                var capturing = true;
+                                defer if (capturing) {
+                                    if (Cuda.graph.endCapture(e.gpu.backend.stream)) |cg_abort| {
+                                        var cg_mut = cg_abort;
+                                        cg_mut.deinit();
+                                    } else |_| {}
+                                };
+                                const g_logits = graph.forward(&g_ops, geometry, &batch, tokens) catch |err| {
+                                    std.log.warn("qwen4_afd: CUDA graph forward capture failed ({s}); falling back to eager", .{@errorName(err)});
                                     break :capture_blk null;
                                 };
-                                if (comptime HasMtp) {
-                                    if (e.mtp) |*m| {
-                                        if (slot.mtp) |*ms| {
-                                            if (g_ops.final_h) |fh| {
-                                                const sub = fh.subRows(off, item.tokens.len) catch |err| {
-                                                    std.log.warn("qwen4_afd: CUDA graph MTP slice failed ({s}); falling back to eager", .{@errorName(err)});
-                                                    break :capture_blk null;
-                                                };
-                                                m.saveFinalH(ms, sub.buffer, sub.offset, item.tokens.len) catch |err| {
-                                                    std.log.warn("qwen4_afd: CUDA graph MTP saveFinalH capture failed ({s}); falling back to eager", .{@errorName(err)});
-                                                    break :capture_blk null;
-                                                };
+                                off = 0;
+                                for (items) |item| {
+                                    const slot = e.own(item.state) catch |err| {
+                                        std.log.warn("qwen4_afd: CUDA graph slot lookup failed ({s}); falling back to eager", .{@errorName(err)});
+                                        break :capture_blk null;
+                                    };
+                                    const row = off + item.tokens.len - 1;
+                                    e.backend.copy(slot.last, 0, g_logits.buffer, g_logits.offset + row * e.c.vocab * 2, e.plan.last_logits) catch |err| {
+                                        std.log.warn("qwen4_afd: CUDA graph last-logits copy capture failed ({s}); falling back to eager", .{@errorName(err)});
+                                        break :capture_blk null;
+                                    };
+                                    if (comptime HasMtp) {
+                                        if (e.mtp) |*m| {
+                                            if (slot.mtp) |*ms| {
+                                                if (g_ops.final_h) |fh| {
+                                                    const sub = fh.subRows(off, item.tokens.len) catch |err| {
+                                                        std.log.warn("qwen4_afd: CUDA graph MTP slice failed ({s}); falling back to eager", .{@errorName(err)});
+                                                        break :capture_blk null;
+                                                    };
+                                                    m.saveFinalH(ms, sub.buffer, sub.offset, item.tokens.len) catch |err| {
+                                                        std.log.warn("qwen4_afd: CUDA graph MTP saveFinalH capture failed ({s}); falling back to eager", .{@errorName(err)});
+                                                        break :capture_blk null;
+                                                    };
+                                                }
                                             }
                                         }
                                     }
+                                    off += item.tokens.len;
                                 }
-                                off += item.tokens.len;
-                            }
-                            capturing = false;
-                            var cg = Cuda.graph.endCapture(e.gpu.backend.stream) catch |err| {
-                                std.log.warn("qwen4_afd: CUDA graph endCapture failed ({s}); falling back to eager", .{@errorName(err)});
-                                break :capture_blk null;
+                                capturing = false;
+                                var cg = Cuda.graph.endCapture(e.gpu.backend.stream) catch |err| {
+                                    std.log.warn("qwen4_afd: CUDA graph endCapture failed ({s}); falling back to eager", .{@errorName(err)});
+                                    break :capture_blk null;
+                                };
+                                defer cg.deinit();
+                                var exec = cg.instantiate() catch |err| {
+                                    std.log.warn("qwen4_afd: CUDA graph instantiate failed ({s}); falling back to eager", .{@errorName(err)});
+                                    break :capture_blk null;
+                                };
+                                exec.upload(e.gpu.backend.stream) catch |err| {
+                                    exec.deinit();
+                                    std.log.warn("qwen4_afd: CUDA graph upload failed ({s}); falling back to eager", .{@errorName(err)});
+                                    break :capture_blk null;
+                                };
+                                break :capture_blk .{ .exec = exec, .logits = g_logits };
                             };
-                            defer cg.deinit();
-                            var exec = cg.instantiate() catch |err| {
-                                std.log.warn("qwen4_afd: CUDA graph instantiate failed ({s}); falling back to eager", .{@errorName(err)});
-                                break :capture_blk null;
-                            };
-                            exec.upload(e.gpu.backend.stream) catch |err| {
-                                exec.deinit();
-                                std.log.warn("qwen4_afd: CUDA graph upload failed ({s}); falling back to eager", .{@errorName(err)});
-                                break :capture_blk null;
-                            };
-                            break :capture_blk .{ .exec = exec, .logits = g_logits };
-                        };
 
-                        if (captured) |cap| {
-                            var exec = cap.exec;
-                            var exec_owned = true;
-                            errdefer if (exec_owned) exec.deinit();
-                            try exec.launchOn(e.gpu.backend.stream);
-                            _ = e.gpu.insertGraph(gkey, exec, cap.logits);
-                            exec_owned = false;
-                            afd_stats.recordCudaGraphCapture();
-                            if (comptime HasDFlash2) {
-                                if (e.dflash2) |*df| {
-                                    off = 0;
-                                    for (items, 0..) |item, item_idx| {
-                                        const slot = try e.own(item.state);
-                                        if (slot.dflash2) |*dfs| {
-                                            df.noteVerify(dfs, off, item.tokens.len, item.state.base_pos, item_idx == 0);
+                            if (captured) |cap| {
+                                var exec = cap.exec;
+                                var exec_owned = true;
+                                errdefer if (exec_owned) exec.deinit();
+                                try exec.launchOn(e.gpu.backend.stream);
+                                _ = e.gpu.insertGraph(gkey, exec, cap.logits);
+                                exec_owned = false;
+                                afd_stats.recordCudaGraphCapture();
+                                if (comptime HasDFlash2) {
+                                    if (e.dflash2) |*df| {
+                                        off = 0;
+                                        for (items, 0..) |item, item_idx| {
+                                            const slot = try e.own(item.state);
+                                            if (slot.dflash2) |*dfs| {
+                                                df.noteVerify(dfs, off, item.tokens.len, item.state.base_pos, item_idx == 0);
+                                            }
+                                            off += item.tokens.len;
                                         }
-                                        off += item.tokens.len;
                                     }
                                 }
+                                try after.encode(&e.gpu, cap.logits, items);
+                                try e.gpu.submit();
+                                for (items) |item| (try e.own(item.state)).has_logits = true;
+                                return;
                             }
-                            try after.encode(&e.gpu, cap.logits, items);
-                            try e.gpu.submit();
-                            for (items) |item| (try e.own(item.state)).has_logits = true;
-                            return;
-                        }
 
-                        // Capture/instantiate/upload failed cleanly: zero GPU kernels executed during capture.
-                        // Roll back host-side scratch/state/MTP bookkeeping and disable graphs before falling through to eager.
-                        e.gpu.use_cuda_graphs = false;
-                        afd_stats.setCudaGraphEnabled(false);
-                        try e.scratch.rewind(0);
-                        for (items, 0..) |item, i| {
-                            item.state.pos = item.state.base_pos;
-                            item.state.recorded = @splat(false);
-                            item.state.phase = .working;
-                            if (comptime HasMtp) {
-                                const slot = try e.own(item.state);
-                                if (slot.mtp) |*ms| ms.pending_h_valid = saved_mtp_pending[i];
+                            // Capture/instantiate/upload failed cleanly: zero GPU kernels executed during capture.
+                            // Roll back host-side scratch/state/MTP bookkeeping and disable graphs before falling through to eager.
+                            e.gpu.use_cuda_graphs = false;
+                            afd_stats.setCudaGraphEnabled(false);
+                            try e.scratch.rewind(0);
+                            for (items, 0..) |item, i| {
+                                item.state.pos = item.state.base_pos;
+                                item.state.recorded = @splat(false);
+                                item.state.phase = .working;
+                                if (comptime HasMtp) {
+                                    const slot = try e.own(item.state);
+                                    if (slot.mtp) |*ms| ms.pending_h_valid = saved_mtp_pending[i];
+                                }
                             }
                         }
                     }

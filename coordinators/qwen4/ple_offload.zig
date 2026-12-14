@@ -478,13 +478,8 @@ pub const SplitPleTable = struct {
             }
         }
 
-        // Pre-fault PLE shards in parallel on Linux rtx_ram so cold 8K prefill incurs zero major page faults.
-        if (comptime builtin.os.tag == .linux) {
-            if (mode == .rtx_ram and parts > 0) {
-                prefaultShards(shards);
-            }
-        }
-
+        // WILLNEED can overlap file readahead with uploads. Install the CPU
+        // mappings only after the transient checkpoint mappings have retired.
         afd.global_stats.ple_mode.store(@backingInt(mode), .release);
         afd.global_stats.ple_bytes.store(total_bytes, .release);
         std.log.info("qwen4_ple: split-shard PLE ready ({d} shards, {d} rows x {d}, {s}, {d:.2} GiB, mode={s})", .{
@@ -509,6 +504,16 @@ pub const SplitPleTable = struct {
         };
     }
 
+    /// CPU lookup tables stay live after load_cache.release. Faulting them
+    /// during open overlaps the entire table with the expert upload and lets
+    /// memory pressure evict those same pages before the first request.
+    pub fn prepareLookups(self: *const SplitPleTable) void {
+        if (comptime builtin.os.tag != .linux) return;
+        if (self.mode != .rtx_ram or self.shards.len == 0) return;
+        prefaultShards(self.shards);
+        std.log.info("qwen4_ple: touched {d} bytes after checkpoint release", .{self.total_bytes});
+    }
+
     fn prefaultShards(shards: []const Shard) void {
         const Worker = struct {
             fn run(sl: []const Shard) void {
@@ -519,6 +524,8 @@ pub const SplitPleTable = struct {
                     while (off < sh.bytes.len) : (off += page) {
                         sink ^= @as(*const volatile u8, @ptrCast(&sh.bytes[off])).*;
                     }
+                    // A tensor can start midway through a file page.
+                    if (sh.bytes.len != 0) sink ^= @as(*const volatile u8, @ptrCast(&sh.bytes[sh.bytes.len - 1])).*;
                 }
                 std.mem.doNotOptimizeAway(sink);
             }

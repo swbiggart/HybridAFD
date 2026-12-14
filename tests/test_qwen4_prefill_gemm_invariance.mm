@@ -818,16 +818,16 @@ static int run_standalone_kernel_parity_tests(
     id<MTLComputePipelineState> p_qsa = make_pso(dev, nlib, "q4_metal_qsa_flash_nax");
     id<MTLComputePipelineState> p_idx = make_pso(dev, nlib, "q4_metal_idx_scores_nax");
 
-    // C1: q4_metal_qsa_flash_nax (rows=4, heads=16, kvh=2 -> G=8, D=256, kv_len=128)
+    // C1: q4_metal_qsa_flash_nax (rows=4, heads=16, kvh=2 -> G=8, D=256, kv_len=529)
     {
-      constexpr uint32_t R = 4, H = 16, KVH = 2, D = 256, KVLEN = 128, IDS_STRIDE = 96;
+      constexpr uint32_t R = 4, H = 16, KVH = 2, D = 256, KVLEN = 529, IDS_STRIDE = 288;
       const float scale = 1.0f / std::sqrt(float(D));
       uint64_t rng = 0x51534100ULL;
       std::vector<uint16_t> q(R * H * D), kc(KVLEN * KVH * D), vc(KVLEN * KVH * D), ref(R * H * D);
       for (auto& v : q) v = float_to_bf16(rand_uniform(rng, -1.0f, 1.0f));
       for (auto& v : kc) v = float_to_bf16(rand_uniform(rng, -1.0f, 1.0f));
       for (auto& v : vc) v = float_to_bf16(rand_uniform(rng, -1.0f, 1.0f));
-      std::vector<int32_t> nk = {17, 70, 45, 75};
+      std::vector<int32_t> nk = {17, 257, 45, 79};
       std::vector<int32_t> sparse = {0, 0, 1, 1};
       std::vector<int32_t> ids(R * IDS_STRIDE, 0);
       for (uint32_t r = 0; r < R; ++r) {
@@ -890,6 +890,49 @@ static int run_standalone_kernel_parity_tests(
       [cb commit];
       [cb waitUntilCompleted];
       rc |= compare_bf16_vec("qsa_flash_nax(G=8_dense+sparse)", (const uint16_t*)bo.contents, ref.data(), ref.size(), 0.9999, 2e-2f);
+
+      // Pack only this layer into a permuted slot, leaving guard space around
+      // both regions. Include a dense page crossing and a sparse 32-key tail.
+      if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+      auto paged = make_pso(dev, nlib, "q4_metal_qsa_flash_nax_paged");
+      constexpr size_t row_bytes = KVH * D * sizeof(uint16_t), key_off = 256;
+      constexpr size_t val_off = key_off + 256 * row_bytes + 256;
+      const uint64_t page_bytes = val_off + 256 * row_bytes + 512;
+      const uint32_t page_ids[] = {2, 0, 3};
+      id<MTLBuffer> pages = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+      std::memset(pages.contents, 0xff, pages.length);
+      std::memcpy((uint8_t*)pages.contents + 256, page_ids, sizeof(page_ids));
+      id<MTLBuffer> pool = [dev newBufferWithLength:4 * page_bytes options:MTLResourceStorageModeShared];
+      std::memset(pool.contents, 0xff, pool.length);
+      for (size_t row = 0; row < KVLEN; ++row) {
+        uint8_t* at = (uint8_t*)pool.contents + page_ids[row / 256] * page_bytes + row % 256 * row_bytes;
+        std::memcpy(at + key_off, kc.data() + row * KVH * D, row_bytes);
+        std::memcpy(at + val_off, vc.data() + row * KVH * D, row_bytes);
+      }
+      id<MTLBuffer> result = [dev newBufferWithLength:bo.length options:MTLResourceStorageModeShared];
+      std::memset(result.contents, 0xff, result.length);
+      cb = [queue commandBuffer];
+      enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:paged];
+      [enc setBuffer:bq offset:0 atIndex:0];
+      [enc setBuffer:pool offset:key_off atIndex:1];
+      [enc setBuffer:pool offset:val_off atIndex:2];
+      [enc setBuffer:bi offset:0 atIndex:3];
+      [enc setBuffer:bnk offset:0 atIndex:4];
+      [enc setBuffer:bsp offset:0 atIndex:5];
+      [enc setBuffer:result offset:0 atIndex:6];
+      [enc setBytes:&a length:sizeof(a) atIndex:7];
+      [enc setBuffer:pages offset:256 atIndex:8];
+      [enc setBytes:&page_bytes length:sizeof(page_bytes) atIndex:9];
+      [enc dispatchThreadgroups:MTLSizeMake(KVH, R, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      const bool same = cb.status == MTLCommandBufferStatusCompleted &&
+                        std::memcmp(result.contents, bo.contents, bo.length) == 0;
+      std::printf("[PASS=%s] qsa_flash_nax_paged 0-ULP contiguous equality\n", same ? "true" : "false");
+      if (!same) return 1;
+
     }
 
     // C2: q4_metal_idx_scores_nax (rows=65, nb=130, hi=4, top=16)
@@ -944,6 +987,45 @@ static int run_standalone_kernel_parity_tests(
         }
       }
       rc |= compare_f32_vec("idx_scores_nax(65x130x4)", got_v.data(), ref_v.data(), got_v.size(), 0.99999, 5e-2f);
+
+      // Only 84 out of 130 pooled rows exist. The unallocated suffix has
+      // invalid page IDs, so an over-read cannot accidentally pass as padding.
+      if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+      auto paged = make_pso(dev, nlib, "q4_metal_idx_scores_nax_paged");
+      constexpr uint32_t per_page = 32;
+      const uint64_t page_bytes = 256 + per_page * ID * 2 + 1024;
+      const uint32_t page_ids[] = {3, 1, 0};
+      id<MTLBuffer> pages = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+      std::memset(pages.contents, 0xff, pages.length);
+      std::memcpy((uint8_t*)pages.contents + 256, page_ids, sizeof(page_ids));
+      id<MTLBuffer> pool = [dev newBufferWithLength:4 * page_bytes options:MTLResourceStorageModeShared];
+      std::memset(pool.contents, 0xff, pool.length);
+      for (int32_t row = 0; row < comp.back(); ++row) {
+        uint8_t* at = (uint8_t*)pool.contents + page_bytes * page_ids[row / per_page] + 256;
+        std::memcpy(at + row % per_page * ID * 2, pooled.data() + row * ID, ID * 2);
+      }
+      id<MTLBuffer> result = [dev newBufferWithLength:bs.length options:MTLResourceStorageModeShared];
+      std::memset(result.contents, 0, result.length);
+      cb = [queue commandBuffer];
+      enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:paged];
+      [enc setBuffer:bq offset:0 atIndex:0];
+      [enc setBuffer:pool offset:256 atIndex:1];
+      [enc setBuffer:bc offset:0 atIndex:2];
+      [enc setBuffer:result offset:0 atIndex:3];
+      [enc setBytes:&a length:sizeof(a) atIndex:4];
+      [enc setBuffer:pages offset:256 atIndex:5];
+      [enc setBytes:&page_bytes length:sizeof(page_bytes) atIndex:6];
+      [enc setBytes:&per_page length:sizeof(per_page) atIndex:7];
+      [enc dispatchThreadgroups:MTLSizeMake((NB + 127) / 128, (R + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      const bool same = cb.status == MTLCommandBufferStatusCompleted &&
+                        std::memcmp(result.contents, bs.contents, bs.length) == 0;
+      std::printf("[PASS=%s] idx_scores_nax_paged 0-ULP contiguous equality\n", same ? "true" : "false");
+      if (!same) return 1;
+
     }
   }
 

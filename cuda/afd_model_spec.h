@@ -304,71 +304,108 @@ struct ModelSpec {
         s.dspark_tap_layers = extract_u32_array(cfg, "dspark_target_layer_ids");
         if (s.dspark_tap_layers.empty()) s.dspark_tap_layers = extract_u32_array(cfg, "dspark_tap_layers");
 
-        // Classify model family from config metadata
+        // Declarative non-config.json architecture defaults table (replaces inline string ladder)
+        struct ModelExpertRule {
+            const char* hint_a;
+            const char* hint_b;
+            bool match_hc_lora;
+            ModelFamily family;
+            ActMode act_mode;
+            bool has_gate_proj;
+            bool expert_output_rms_norm;
+            bool read_swiglu_limit;
+            float default_act_limit;
+            bool check_mlp_relu2;
+            bool enable_hc_ced_engram;
+            uint32_t default_global_every;
+            uint32_t default_local_window;
+            uint32_t default_dspark_layers;
+            uint32_t default_dspark_rank;
+            uint32_t default_dspark_noise_tok;
+            uint32_t tap_count;
+            uint32_t default_taps[8];
+        };
+        static const ModelExpertRule kModelExpertRules[] = {
+            {"deepseek_v4", "dsv4", true, ModelFamily::DeepSeekV41, ActMode::ClampedSwiGLU,
+             true, false, true, 10.0f, false, true, 0u, 0u, 3u, 256u, 0u, 0u, {}},
+            {"minimax", nullptr, false, ModelFamily::MiniMaxM3, ActMode::SwiGLUOai,
+             true, false, true, 7.0f, false, false, 0u, 0u, 0u, 0u, 0u, 0u, {}},
+            {"qwen", nullptr, false, ModelFamily::Qwen3Moe, ActMode::SwiGLU,
+             true, false, false, 0.0f, false, false, 0u, 0u, 0u, 0u, 0u, 0u, {}},
+            {"ergo", nullptr, false, ModelFamily::Ergo, ActMode::ReLU2,
+             false, true, false, 0.0f, false, false, 4u, 512u, 5u, 256u, 4u, 5u, {1u, 16u, 31u, 46u, 61u}},
+            {"nemotron", nullptr, false, ModelFamily::NemotronH, ActMode::SwiGLU,
+             true, false, false, 0.0f, true, false, 0u, 0u, 0u, 0u, 0u, 0u, {}},
+            {"fp8_block128_moe", nullptr, false, ModelFamily::Fp8Block128Moe, ActMode::SwiGLU,
+             true, false, false, 0.0f, false, false, 0u, 0u, 0u, 0u, 0u, 0u, {}},
+        };
+
         std::string fam_hint = s.model_type + " " + s.architecture;
         for (char& c : fam_hint) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (fam_hint.find("deepseek_v4") != std::string::npos || fam_hint.find("dsv4") != std::string::npos ||
-            (extract_u32(cfg, "hc_mult", 0) > 1 && extract_u32(cfg, "o_lora_rank", 0) > 0)) {
-            s.family = ModelFamily::DeepSeekV41;
-            s.has_hc = true;
-            s.has_ced = true;
-            s.has_engram = !s.engram_layers.empty() || (extract_u32(cfg, "engram_vocab_size", 0) > 0);
-            s.ced_boundary = extract_u32(cfg, "ced_boundary", s.layers / 2u);
-            s.ced_kept_rows = extract_u32(cfg, "ced_kept_rows", 128u);
-            s.ced_cone_max = s.ced_kept_rows + (s.layers - s.ced_boundary) * (s.ced_kept_rows - 1u);
-            uint32_t eng_order = extract_u32(cfg, "engram_max_ngram_size", 4u);
-            uint32_t eng_heads = extract_u32(cfg, "engram_n_heads", 8u);
-            uint32_t eng_hdim  = extract_u32(cfg, "engram_head_dim", 256u);
-            uint32_t eng_cols  = (eng_order > 1u) ? ((eng_order - 1u) * eng_heads) : eng_heads;
-            uint32_t default_row_w = s.has_engram ? (eng_cols * eng_hdim) : 0u;
-            uint32_t hc_m = extract_u32(cfg, "hc_mult", 4u);
-            uint32_t default_kv_dim = s.has_engram ? ((hc_m + 1u) * s.hidden) : 0u;
-            s.engram_row_width = extract_u32(cfg, "engram_row_width", default_row_w);
-            s.engram_kv_dim = extract_u32(cfg, "engram_kv_dim", default_kv_dim);
-            s.act_mode = ActMode::ClampedSwiGLU;
-            s.act_limit = extract_f32(cfg, "swiglu_limit", 10.0f);
-            s.dspark_layers = extract_u32(cfg, "num_nextn_predict_layers", 3u);
-            s.dspark_experts = extract_u32(cfg, "dspark_n_routed_experts", extract_u32(cfg, "dspark_experts", 128u));
-            s.dspark_topk = extract_u32(cfg, "dspark_num_experts_per_tok", extract_u32(cfg, "dspark_topk", 3u));
-            s.dspark_window = extract_u32(cfg, "sliding_window", 128u);
-            s.dspark_rank = extract_u32(cfg, "dspark_markov_rank", extract_u32(cfg, "dspark_rank", 256u));
-            s.dspark_noise_tok = extract_u32(cfg, "dspark_noise_token_id", 0u);
-            if (s.dspark_tap_layers.empty() && s.layers >= 3u) {
-                s.dspark_tap_layers = { s.layers - 3u, s.layers - 2u, s.layers - 1u };
+        const bool hc_lora = (extract_u32(cfg, "hc_mult", 0) > 1 && extract_u32(cfg, "o_lora_rank", 0) > 0);
+        const ModelExpertRule* matched = nullptr;
+        for (const auto& rule : kModelExpertRules) {
+            bool hit = (rule.hint_a && fam_hint.find(rule.hint_a) != std::string::npos) ||
+                       (rule.hint_b && fam_hint.find(rule.hint_b) != std::string::npos) ||
+                       (rule.match_hc_lora && hc_lora);
+            if (hit) {
+                matched = &rule;
+                break;
             }
-        } else if (fam_hint.find("minimax") != std::string::npos) {
-            s.family = ModelFamily::MiniMaxM3;
-            s.act_mode = ActMode::SwiGLUOai;
-            s.act_limit = extract_f32(cfg, "swiglu_limit", 7.0f);
-        } else if (fam_hint.find("qwen") != std::string::npos) {
-            s.family = ModelFamily::Qwen3Moe;
-            s.act_mode = ActMode::SwiGLU;
-        } else if (fam_hint.find("ergo") != std::string::npos) {
-            s.family = ModelFamily::Ergo;
-            s.act_mode = ActMode::ReLU2;
-            s.has_gate_proj = false;
-            s.moe_expert_output_rms_norm = true;
-            if (s.global_every == 0) s.global_every = 4u;
-            if (s.local_window == 0) s.local_window = 512u;
-            if (s.dspark_tap_layers.empty()) {
-                s.dspark_tap_layers = { 1u, 16u, 31u, 46u, 61u };
+        }
+        if (matched) {
+            s.family = matched->family;
+            s.act_mode = matched->act_mode;
+            s.has_gate_proj = matched->has_gate_proj;
+            if (matched->expert_output_rms_norm) {
+                s.moe_expert_output_rms_norm = true;
             }
-            s.dspark_layers = 5u;
-            s.dspark_rank = 256u;
-            s.dspark_noise_tok = 4u;
-        } else if (fam_hint.find("nemotron") != std::string::npos) {
-            s.family = ModelFamily::NemotronH;
-            std::string mlp_act = extract_str(cfg, "mlp_hidden_act");
-            if (mlp_act.empty()) mlp_act = extract_str(raw, "mlp_hidden_act");
-            if (mlp_act == "relu2") {
-                s.act_mode = ActMode::ReLU2;
-                s.has_gate_proj = false;
-            } else {
-                s.act_mode = ActMode::SwiGLU;
+            if (matched->read_swiglu_limit) {
+                s.act_limit = extract_f32(cfg, "swiglu_limit", matched->default_act_limit);
             }
-        } else if (fam_hint.find("fp8_block128_moe") != std::string::npos) {
-            s.family = ModelFamily::Fp8Block128Moe;
-            s.act_mode = ActMode::SwiGLU;
+            if (matched->check_mlp_relu2) {
+                std::string mlp_act = extract_str(cfg, "mlp_hidden_act");
+                if (mlp_act.empty()) mlp_act = extract_str(raw, "mlp_hidden_act");
+                if (mlp_act == "relu2") {
+                    s.act_mode = ActMode::ReLU2;
+                    s.has_gate_proj = false;
+                }
+            }
+            if (matched->default_global_every != 0u && s.global_every == 0u) s.global_every = matched->default_global_every;
+            if (matched->default_local_window != 0u && s.local_window == 0u) s.local_window = matched->default_local_window;
+            if (matched->tap_count > 0u && s.dspark_tap_layers.empty()) {
+                s.dspark_tap_layers.assign(matched->default_taps, matched->default_taps + matched->tap_count);
+            }
+            if (matched->enable_hc_ced_engram) {
+                s.has_hc = true;
+                s.has_ced = true;
+                s.has_engram = !s.engram_layers.empty() || (extract_u32(cfg, "engram_vocab_size", 0) > 0);
+                s.ced_boundary = extract_u32(cfg, "ced_boundary", s.layers / 2u);
+                s.ced_kept_rows = extract_u32(cfg, "ced_kept_rows", 128u);
+                s.ced_cone_max = s.ced_kept_rows + (s.layers - s.ced_boundary) * (s.ced_kept_rows - 1u);
+                uint32_t eng_order = extract_u32(cfg, "engram_max_ngram_size", 4u);
+                uint32_t eng_heads = extract_u32(cfg, "engram_n_heads", 8u);
+                uint32_t eng_hdim  = extract_u32(cfg, "engram_head_dim", 256u);
+                uint32_t eng_cols  = (eng_order > 1u) ? ((eng_order - 1u) * eng_heads) : eng_heads;
+                uint32_t default_row_w = s.has_engram ? (eng_cols * eng_hdim) : 0u;
+                uint32_t hc_m = extract_u32(cfg, "hc_mult", 4u);
+                uint32_t default_kv_dim = s.has_engram ? ((hc_m + 1u) * s.hidden) : 0u;
+                s.engram_row_width = extract_u32(cfg, "engram_row_width", default_row_w);
+                s.engram_kv_dim = extract_u32(cfg, "engram_kv_dim", default_kv_dim);
+                s.dspark_layers = extract_u32(cfg, "num_nextn_predict_layers", matched->default_dspark_layers);
+                s.dspark_experts = extract_u32(cfg, "dspark_n_routed_experts", extract_u32(cfg, "dspark_experts", 128u));
+                s.dspark_topk = extract_u32(cfg, "dspark_num_experts_per_tok", extract_u32(cfg, "dspark_topk", 3u));
+                s.dspark_window = extract_u32(cfg, "sliding_window", 128u);
+                s.dspark_rank = extract_u32(cfg, "dspark_markov_rank", extract_u32(cfg, "dspark_rank", matched->default_dspark_rank));
+                s.dspark_noise_tok = extract_u32(cfg, "dspark_noise_token_id", matched->default_dspark_noise_tok);
+                if (s.dspark_tap_layers.empty() && s.layers >= 3u) {
+                    s.dspark_tap_layers = { s.layers - 3u, s.layers - 2u, s.layers - 1u };
+                }
+            } else if (matched->default_dspark_layers > 0u) {
+                s.dspark_layers = matched->default_dspark_layers;
+                s.dspark_rank = matched->default_dspark_rank;
+                s.dspark_noise_tok = matched->default_dspark_noise_tok;
+            }
         } else {
             s.family = ModelFamily::GenericFp4Moe;
             std::string mlp_act = extract_str(cfg, "mlp_hidden_act");

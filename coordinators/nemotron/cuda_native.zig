@@ -180,8 +180,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     own.living = try slide.loadLiving(gpa, io, e, dir); // before the lanes' costs are measured: they decode through it
     errdefer if (own.living) |*s| s.deinit();
     try own.lanes.measure(io, dir);
+    _ = afd_mod.sampleGpuVramPeak();
     own.taps = .{engine.finalTap(e.c)};
     var facts = own.lanes.facts();
+    const admission = @import("cuda_admission.zig");
+    if (admission.sharedDepthRate(e.afd != null, head != null, e.c.wide_rounds, o.mtp_confidence != null)) |rate| {
+        facts.depth_rate = rate;
+        std.log.info("nemotron: shared MTP uses live row costs and depth_rate={d:.2}", .{rate});
+    }
     facts.draft_kv = if (head) |h| .{ .bytes = 2 * h.kvBytes(), .dtype = .bf16 } else null;
     return .{
         .backend = own.lanes.backend(),
@@ -313,4 +319,154 @@ test "pocket usage: final learner capability controls native capture" {
     try std.testing.expect(!own.lanes.usage_enabled);
     setUsageEnabled(&own, true);
     try std.testing.expect(own.lanes.usage_enabled);
+}
+
+/// Only the routed projection tensors are replaced by a placement estimate.
+/// Shared and unrelated tensors stay fully charged to the coordinator.
+fn isRoutedTensor(name: []const u8, kinds: []const @import("config.zig").Kind, experts: usize) bool {
+    var it = std.mem.splitScalar(u8, name, '.');
+    if (!std.mem.eql(u8, it.next() orelse return false, "backbone") or
+        !std.mem.eql(u8, it.next() orelse return false, "layers")) return false;
+    const i = std.fmt.parseUnsigned(usize, it.next() orelse return false, 10) catch return false;
+    if (i >= kinds.len or kinds[i] != .moe or
+        !std.mem.eql(u8, it.next() orelse return false, "mixer") or
+        !std.mem.eql(u8, it.next() orelse return false, "experts")) return false;
+    const e = std.fmt.parseUnsigned(usize, it.next() orelse return false, 10) catch return false;
+    if (e >= experts) return false;
+    const projection = it.next() orelse return false;
+    if (!std.mem.eql(u8, projection, "up_proj") and !std.mem.eql(u8, projection, "down_proj")) return false;
+    const leaf = it.next() orelse return false;
+    return it.next() == null and (std.mem.eql(u8, leaf, "weight") or std.mem.eql(u8, leaf, "weight_scale"));
+}
+
+/// MTP layer-1 routed expert weights (`mtp.layers.1.mixer.experts.{e}.{up,down}_proj.weight`).
+/// `cuda_latent.load` packs MTP routed experts into NVFP4 regardless of backbone BF16 precision.
+fn isMtpRoutedTensor(name: []const u8, experts: usize) bool {
+    var it = std.mem.splitScalar(u8, name, '.');
+    if (!std.mem.eql(u8, it.next() orelse return false, "mtp") or
+        !std.mem.eql(u8, it.next() orelse return false, "layers") or
+        !std.mem.eql(u8, it.next() orelse return false, "1") or
+        !std.mem.eql(u8, it.next() orelse return false, "mixer") or
+        !std.mem.eql(u8, it.next() orelse return false, "experts")) return false;
+    const e = std.fmt.parseUnsigned(usize, it.next() orelse return false, 10) catch return false;
+    if (e >= experts) return false;
+    const projection = it.next() orelse return false;
+    if (!std.mem.eql(u8, projection, "up_proj") and !std.mem.eql(u8, projection, "down_proj")) return false;
+    const leaf = it.next() orelse return false;
+    return it.next() == null and (std.mem.eql(u8, leaf, "weight") or std.mem.eql(u8, leaf, "weight_scale"));
+}
+
+/// `cuda_latent.tableSlice` packs NVFP4 projections at 9 bytes per 16 weights + 1 f32 scale,
+/// or native BF16 projections via `Bf16Experts` at 2 bytes per weight (`up + down`).
+fn expertTableBytes(count: usize, dims: usize, width: usize, shares: usize, own: usize, is_bf16: bool) !u64 {
+    if (shares == 0 or own == 0 or own > shares or width == 0 or dims == 0 or count == 0 or
+        width % shares != 0 or width / shares % 32 != 0 or dims % 32 != 0) return error.UnexpectedTensor;
+    if (is_bf16) {
+        const elems = try std.math.mul(u64, dims, width / shares);
+        const one = try std.math.mul(u64, elems, 2); // 2 bytes per bf16 weight
+        return std.math.mul(u64, try std.math.mul(u64, one, 2), try std.math.mul(u64, count, own));
+    }
+    const blocks = try std.math.mul(u64, dims / 16, width / shares);
+    const one = try std.math.add(u64, try std.math.mul(u64, blocks, 9), @sizeOf(f32));
+    return std.math.mul(u64, try std.math.mul(u64, one, 2), try std.math.mul(u64, count, own));
+}
+
+fn rankTableBytes(kinds: []const @import("config.zig").Kind, local_mask: u128, r1_full_mask: u128, rank: u32, part: u64, full: u64, shared: u64, mtp_part: u64) !u64 {
+    // The expert-only worker can also load the MTP tables even if the
+    // coordinator did not request a drafter. Budget them unconditionally.
+    var bytes: u64 = if (rank == 0) 0 else try std.math.add(u64, mtp_part, shared);
+    for (kinds, 0..) |kind, i| {
+        if (kind != .moe) continue;
+        const bit = @as(u128, 1) << @intCast(i);
+        if (rank == 1 and (r1_full_mask & bit) != 0) {
+            bytes = try std.math.add(u64, bytes, full); // tablesFull skips shared experts
+        } else {
+            if ((local_mask & bit) != 0) bytes = try std.math.add(u64, bytes, part);
+            if (rank > 0) bytes = try std.math.add(u64, bytes, shared);
+        }
+    }
+    return bytes;
+}
+
+/// CUDA admission uses this rank's allocations. Device and live allocation
+/// limits remain independent checks. A sliced file must never earn credit
+/// for remote tensors that are already absent from its headers.
+pub fn weightShare(_: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, _: bool, rank: u32, world: u32) !u64 {
+    const afd = @import("cuda_afd.zig");
+    if (!afd.isEnabled()) return total;
+    if (world > 2) return total;
+    // Do not let the engine arena retain the large ModelOpt configuration,
+    // shard index or header maps. Each parser frees its temporary pages.
+    const scratch = std.heap.page_allocator;
+    var c = try @import("config.zig").Config.read(scratch, io, dir);
+    if (!c.isSuperModelopt() or c.omni or c.salm or c.held != null) return total;
+    try afd.validateEnv(c);
+    try @import("cuda_latent.zig").placeAt(&c, .{ .rank = rank, .world = world });
+    const kinds = c.kinds[0..c.layers];
+    const is_bf16 = c.local_quant == .bf16;
+    const part = try expertTableBytes(c.experts, c.latent, c.expert_width, c.shares, c.ownShares(), is_bf16);
+    const full = try expertTableBytes(c.experts, c.latent, c.expert_width, 1, 1, is_bf16);
+    const mtp_part = try expertTableBytes(c.experts, c.latent, c.expert_width, c.shares, c.ownShares(), false);
+    // BF16 shared_experts use `shared_dense` (rank 0 only, already counted in non-routed base).
+    const shared = if (is_bf16) @as(u64, 0) else try expertTableBytes(1, c.hidden, c.shared_width, c.shares, c.ownShares(), false);
+
+    var local_mask: u128 = 0;
+    var r1_full_mask: u128 = 0;
+    for (kinds, 0..) |kind, i| {
+        if (kind != .moe) continue;
+        const bit = @as(u128, 1) << @intCast(i);
+        if (afd.isLocalLayer(i)) local_mask |= bit;
+        if (afd.isRank1FullLayer(i)) r1_full_mask |= bit;
+    }
+
+    var charge = try rankTableBytes(kinds, local_mask, r1_full_mask, rank, part, full, shared, mtp_part);
+    if (rank == 0) {
+        var routed: u64 = 0;
+        var mtp_routed: u64 = 0;
+        var scanned: u64 = 0;
+        const paths = try core.checkpoint.shardFiles(scratch, io, dir);
+        defer core.checkpoint.freeShardFiles(scratch, paths);
+        for (paths) |path| {
+            var header = try core.safetensors.Metadata.read(scratch, io, path);
+            defer header.deinit();
+            for (header.names.keys(), header.names.values()) |name, entry| {
+                const n = entry.end - entry.begin;
+                scanned = try std.math.add(u64, scanned, n);
+                if (isRoutedTensor(name, kinds, c.experts)) {
+                    routed = try std.math.add(u64, routed, n);
+                } else if (isMtpRoutedTensor(name, c.experts)) {
+                    mtp_routed = try std.math.add(u64, mtp_routed, n);
+                }
+            }
+        }
+        if (scanned != total) return error.UnexpectedTensor;
+        const base_no_routed = total - routed - mtp_routed;
+        const mtp_charge = if (mtp_routed > 0) mtp_part else @as(u64, 0);
+        charge = try std.math.add(u64, charge, try std.math.add(u64, base_no_routed, mtp_charge));
+    }
+    std.log.info("nemotron: admission rank {d}/{d}, bf16={}, local_moe={d}, r1_full={d}, weights {d} of {d} bytes", .{
+        rank, world, is_bf16, @popCount(local_mask), @popCount(r1_full_mask), charge, total,
+    });
+    return charge;
+}
+
+test "Nemotron admission charges split, peer-only, remote, BF16 and MTP tables separately" {
+    const kinds = [_]@import("config.zig").Kind{ .mamba, .moe, .attention, .moe, .moe };
+    // local_mask = layer 1 (bit 1), r1_full_mask = layer 3 (bit 3)
+    try std.testing.expectEqual(@as(u64, 10), try rankTableBytes(&kinds, 1 << 1, 1 << 3, 0, 10, 20, 1, 10));
+    try std.testing.expectEqual(@as(u64, 43), try rankTableBytes(&kinds, 1 << 1, 1 << 3, 1, 10, 20, 1, 10));
+    // Non-contiguous mask: layers 1 and 4 local on symmetric TP=2 BF16 (shared=0, mtp=3)
+    try std.testing.expectEqual(@as(u64, 20), try rankTableBytes(&kinds, (1 << 1) | (1 << 4), 0, 0, 10, 20, 0, 3));
+    try std.testing.expectEqual(@as(u64, 23), try rankTableBytes(&kinds, (1 << 1) | (1 << 4), 0, 1, 10, 20, 0, 3));
+    try std.testing.expectEqual(@as(u64, 2 * (32 * 32 / 16 * 9 + 4)), try expertTableBytes(1, 32, 64, 2, 1, false));
+    try std.testing.expectEqual(@as(u64, 2 * (32 * 32 * 2)), try expertTableBytes(1, 32, 64, 2, 1, true));
+    try std.testing.expectError(error.UnexpectedTensor, expertTableBytes(1, 32, 96, 2, 1, false));
+    try std.testing.expectError(error.Overflow, expertTableBytes(std.math.maxInt(usize), 32, 64, 2, 1, false));
+    try std.testing.expect(isRoutedTensor("backbone.layers.1.mixer.experts.1.down_proj.weight_scale", &kinds, 2));
+    try std.testing.expect(isMtpRoutedTensor("mtp.layers.1.mixer.experts.1.up_proj.weight", 2));
+    try std.testing.expect(isMtpRoutedTensor("mtp.layers.1.mixer.experts.1.down_proj.weight_scale", 2));
+    try std.testing.expect(!isMtpRoutedTensor("mtp.layers.1.mixer.shared_experts.up_proj.weight", 2));
+    for ([_][]const u8{ "mtp.layers.1.mixer.experts.1.up_proj.weight", "backbone.layers.1.mixer.shared_experts.up_proj.weight", "backbone.layers.0.mixer.experts.1.up_proj.weight", "backbone.layers.1.mixer.experts.2.up_proj.weight", "backbone.layers.1.mixer.experts.1.up_proj.weight.bak" }) |name| {
+        try std.testing.expect(!isRoutedTensor(name, &kinds, 2));
+    }
 }

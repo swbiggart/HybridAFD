@@ -29,7 +29,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable
+from collections.abc import Mapping, Sequence
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -118,7 +119,7 @@ SOLVER_PRIORS: dict[str, float] = {
     "gpu_pf_attn_eff": 0.22,
     "gpu_pf_moe_eff": 0.24,
     "mac_pf_eff": 0.42,
-    "mac_nax_fp4_speedup": 1.75,
+    "mac_nax_fp4_speedup": 1.85,
     "pf_attn_proj_flops_mult": 6.0,
     "pf_mla_proj_flops_mult": 18.0,
     "pf_overlap_rem_frac": 0.56,
@@ -269,7 +270,7 @@ def compute_kv_budget_gib(
     max_context: int,
     *,
     paged_kv: bool = False,
-    kv_pool_tokens: Optional[int] = None,
+    kv_pool_tokens: int | None = None,
     kv_replicated_mult: float = 1.0,
 ) -> dict[str, Any]:
     """Compute KV cache VRAM footprint for either D26 pooled paged KV or legacy discrete slabs.
@@ -353,7 +354,7 @@ def usable_mac_wired_gib(mac_ram_gib: float) -> float:
     return max(0.0, round(r * 0.75, 2))
 
 
-def mac_feasibility_scratch_gib(priors: Optional[Mapping[str, float]] = None) -> float:
+def mac_feasibility_scratch_gib(priors: Mapping[str, float] | None = None) -> float:
     """Unified Metal wired-memory feasibility scratch reserve (`1.5 GiB`, 0 MB swap guard).
 
     Shared single source of truth imported by `cli/afd_adapter.py`, `cli/plan_cmd.py`,
@@ -449,6 +450,16 @@ _MODEL_ARCH_DEFAULTS: dict[str, dict[str, Any]] = {
         "prefill_chunk_tokens": 2048,  # third_party/tensorfold/zig/src/families/nemotron/cuda_state.zig:16 (prefill_rows = 2048)
         "supports_pingpong": True,
         "supports_asym_tp2": True,    # coordinators/nemotron/cuda_afd.zig:168-183 & cuda_worker.zig:1 (rank1 expert worker)
+        "shape_slug": "nemotron3_super",
+        "e_pool_tuner": 96,
+        "no_gate": True,
+    },
+    "nemotron-3-super-120b-bf16": {
+        "vocab_size": 131072,
+        "attn_kind": "mamba_gqa",
+        "prefill_chunk_tokens": 2048,  # third_party/tensorfold/zig/src/families/nemotron/cuda_state.zig:16 (prefill_rows = 2048)
+        "supports_pingpong": True,
+        "supports_asym_tp2": False,   # symmetric TP=2 BF16+NVFP4 dual-quant sandwich
         "shape_slug": "nemotron3_super",
         "e_pool_tuner": 96,
         "no_gate": True,
@@ -718,7 +729,7 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
 
     non_layer_bytes = int(round(base_coord_gib * (1024 ** 3)))
     total_weight_bytes = int(round(total_gib * (1024 ** 3)))
-    total_active_bytes = non_layer_bytes + sum(l["active_decode_bytes"] for l in layers_list)
+    total_active_bytes = non_layer_bytes + sum(layer["active_decode_bytes"] for layer in layers_list)
 
     return {
         "slug": slug,
@@ -792,7 +803,7 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
 #   t_moe(n_uniq, pairs) = t0 + a * active_bytes_gb(n_uniq) + b * pairs
 #   subject to t0 >= 0, a >= 0, b >= 0
 # =============================================================================
-def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> Optional[list[float]]:
+def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float] | None:
     """Exact Gaussian elimination with partial pivoting for small (<= 3x3) SPD systems."""
     n = len(rhs)
     if n == 0:
@@ -820,8 +831,8 @@ def fit_nnls_2term(
     points: Sequence[Mapping[str, Any]],
     bytes_per_expert_gb: float,
     *,
-    peak_observed_gbps: Optional[float] = None,
-    e_pool: Optional[int] = None,
+    peak_observed_gbps: float | None = None,
+    e_pool: int | None = None,
     ridge_lambda: float = NNLS_RIDGE_LAMBDA,
 ) -> dict[str, float]:
     """Fit relative-weighted (`1/y_i^2`) NNLS `t_us = t0 + a * active_gb + b * pairs` (`t0, a, b >= 0`).
@@ -922,7 +933,7 @@ def nnls_loocv_relative_errors(
     points: Sequence[Mapping[str, Any]],
     bytes_per_expert_gb: float,
     *,
-    e_pool: Optional[int] = None,
+    e_pool: int | None = None,
     ridge_lambda: float = NNLS_RIDGE_LAMBDA,
 ) -> list[float]:
     """Compute leave-one-batch-out relative errors (%) for an NNLS `(n_uniq, pairs)` dataset."""
@@ -986,7 +997,7 @@ def select_offload_mode(
     mac_free_gib: float,
     *,
     requested: str = "auto",
-) -> tuple[str, Optional[str]]:
+) -> tuple[str, str | None]:
     """Resolve canonical offload mode (`auto|rtx_ram|l14_nvme|nvme|mac_ram`) against per-table thresholds."""
     req = str(requested or "auto").strip().lower()
     if req not in CANONICAL_OFFLOAD_MODES:
@@ -1222,8 +1233,8 @@ def _normalize_quant_family(raw: str) -> str:
 def _extract_mac_nnls_models(
     mac_node: Mapping[str, Any],
     graph: Mapping[str, Any],
-    tuning_digests: Optional[Mapping[str, Any]],
-) -> Optional[tuple[dict[str, float], dict[str, float], float]]:
+    tuning_digests: Mapping[str, Any] | None,
+) -> tuple[dict[str, float], dict[str, float], float] | None:
     """Extract fitted `(gu_model, dc_model, floor_gbps)` from tuning digest if matching BOTH `(quant, shape)`."""
     digest = None
     nid = str(mac_node.get("id") or "mac0")
@@ -1274,7 +1285,7 @@ def _extract_mac_nnls_models(
     return gu_model, dc_model, floor
 
 
-def _split_moe_counts(graph: Mapping[str, Any], k0: int, k1: Optional[int] = None) -> dict[str, int]:
+def _split_moe_counts(graph: Mapping[str, Any], k0: int, k1: int | None = None) -> dict[str, int]:
     """Map canonical backbone cutoffs `(k0, k1)` -> exact local/remote MoE & backbone layer counts."""
     moe_indices = graph.get("moe_layer_indices")
     if isinstance(moe_indices, Sequence) and not isinstance(moe_indices, (str, bytes)) and len(moe_indices) > 0:
@@ -1312,8 +1323,8 @@ class AfdTopologyAdapter:
     def __init__(
         self,
         *,
-        priors: Optional[Mapping[str, float]] = None,
-        host_calibration: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        priors: Mapping[str, float] | None = None,
+        host_calibration: Mapping[str, Mapping[str, Any]] | None = None,
         use_measured_calibration: bool = True,
     ) -> None:
         self._explicit_priors: frozenset[str] = frozenset(str(k) for k in (priors or {}).keys())
@@ -1713,7 +1724,7 @@ class AfdTopologyAdapter:
         cap_gib: float,
         *,
         is_unified_gpu: bool = False,
-        constraints: Optional[Mapping[str, Any]] = None,
+        constraints: Mapping[str, Any] | None = None,
     ) -> float:
         """Principled per-rank CUDA VRAM safety reserve (driver floor + proportional allocator/OS headroom)."""
         if constraints and constraints.get("cuda_margin_gib") is not None:
@@ -1729,7 +1740,7 @@ class AfdTopologyAdapter:
         fabric: Sequence[Mapping[str, Any]],
         graph: Mapping[str, Any],
         constraints: Mapping[str, Any],
-    ) -> tuple[bool, Optional[str]]:
+    ) -> tuple[bool, str | None]:
         if _is_gguf_graph(graph):
             return False, "ERR_UNSUPPORTED_MODEL: GGUF format unsupported"
         gpus, macs = _extract_node_roles(cluster)
@@ -1772,7 +1783,7 @@ class AfdTopologyAdapter:
         cluster: Mapping[str, Any],
         fabric: Sequence[Mapping[str, Any]],
         graph: Mapping[str, Any],
-        tuning_digests: Optional[Mapping[str, Any]] = None,
+        tuning_digests: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         gpus, macs = _extract_node_roles(cluster)
         gpu0 = gpus[0] if gpus else {}
@@ -2003,7 +2014,7 @@ class AfdTopologyAdapter:
         # Speculative C=1 (strictly from models/catalog.json drafter parameters — zero hardcoded family triples!)
         has_active_spec = bool(candidate.get("drafter_enabled")) and bool(drafter_info.get("active_speculative"))
         batch_spec_enabled = has_active_spec and bool(drafter_info.get("batch_speculative", False))
-        c1_spec_tok_s: Optional[float] = None
+        c1_spec_tok_s: float | None = None
         accept_prior = 1.0
         accept_band_pct = 0.0
         vw_c1 = float(drafter_info.get("verify_width") or 1.0)
@@ -2420,14 +2431,13 @@ def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
     is_wifi = False
     media = "wired"
     link_gbps = 0.0
-    driver: Optional[str] = None
+    driver: str | None = None
     is_tb5_pcie = False
     if sys_name == "linux":
         try:
             proc = subprocess.run(
                 ["ip", "route", "get", remote_ip],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 timeout=3.0,
                 check=False,
@@ -2451,8 +2461,7 @@ def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
         try:
             proc = subprocess.run(
                 ["route", "-n", "get", remote_ip],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 timeout=3.0,
                 check=False,
@@ -2460,7 +2469,7 @@ def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
             m = re.search(r"interface:\s+(\S+)", proc.stdout or "")
             if m:
                 iface = m.group(1)
-                p2 = subprocess.run(["ifconfig", iface], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3.0, check=False)
+                p2 = subprocess.run(["ifconfig", iface], capture_output=True, text=True, timeout=3.0, check=False)
                 if_out = p2.stdout or ""
                 m_mtu = re.search(r"mtu\s+(\d+)", if_out)
                 if m_mtu:
@@ -2469,8 +2478,7 @@ def detect_local_egress_nic(remote_ip: str) -> dict[str, Any]:
                 try:
                     p3 = subprocess.run(
                         ["ioreg", "-r", "-c", "AppleEthernetMLX5", "-d", "4"],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        capture_output=True,
                         text=True,
                         timeout=2.0,
                         check=False,
@@ -2539,7 +2547,7 @@ class AfdFabricTransport:
         *,
         quant: str = "",
         shape: str = "",
-        timeout_s: Optional[float] = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         to = float(timeout_s or self._timeout_s)
         sock, meta = self._connect_and_hello(host, port, to)
@@ -2663,7 +2671,7 @@ class AfdFabricTransport:
 class AfdMetalKernelRunner:
     """Layer 4 `KernelRunner` wrapper delegating to `metal/tune_metal.mm`."""
 
-    def __init__(self, *, quant: str = "mxfp4", driver_bin: Optional[Path] = None) -> None:
+    def __init__(self, *, quant: str = "mxfp4", driver_bin: Path | None = None) -> None:
         self.quant = quant
         self.driver_bin = driver_bin or (REPO_ROOT / ".build" / "bin" / "hybridafd-tune-metal")
 
@@ -2697,7 +2705,7 @@ class AfdMetalKernelRunner:
             "--iters",
             str(int(rounds)),
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return {"round_us": [], "parity_ok": False, "error": proc.stderr.strip()}
         rep = json.loads(proc.stdout)
@@ -2711,7 +2719,7 @@ class AfdMetalKernelRunner:
 class AfdCudaKernelRunner:
     """Layer 4 `KernelRunner` wrapper delegating to `cuda/tune_kernels.cu`."""
 
-    def __init__(self, *, arch: str = "auto", driver_bin: Optional[Path] = None) -> None:
+    def __init__(self, *, arch: str = "auto", driver_bin: Path | None = None) -> None:
         self.arch = arch
         self.driver_bin = driver_bin or (REPO_ROOT / ".build" / "bin" / "hybridafd-tune-cuda")
 
@@ -2760,7 +2768,7 @@ _GPU_AUTO_SKU_RULES: tuple[tuple[tuple[str, ...], float, float, str], ...] = (
 )
 
 
-def _infer_gpu_sku_from_vram_and_arch(vram_gib: float, gpu_arch: Optional[str]) -> Optional[str]:
+def _infer_gpu_sku_from_vram_and_arch(vram_gib: float, gpu_arch: str | None) -> str | None:
     """Auto-resolve unambiguous `(vram_gib, gpu_arch)` to a bundled NVIDIA Silicon Receipt SKU."""
     v = float(vram_gib)
     arch = str(gpu_arch or "").strip().lower()
@@ -2789,15 +2797,15 @@ def build_offline_cluster_and_fabric(
     gpu_count: int = 1,
     mac_count: int = 1,
     host_ram_gib: float = 64.0,
-    gpu_sku: Optional[str] = None,
-    mac_sku: Optional[str] = None,
-    gpu_arch: Optional[str] = None,
-    link_class: Optional[str] = None,
+    gpu_sku: str | None = None,
+    mac_sku: str | None = None,
+    gpu_arch: str | None = None,
+    link_class: str | None = None,
     link_gbps: float = 10.0,
-    link_topology: Optional[str] = None,
-    lock_doc: Optional[Mapping[str, Any]] = None,
-    model_shape_slug: Optional[str] = None,
-    model_quant_family: Optional[str] = None,
+    link_topology: str | None = None,
+    lock_doc: Mapping[str, Any] | None = None,
+    model_shape_slug: str | None = None,
+    model_quant_family: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Resolve 3-tier offline cluster + fabric + calibration tier (`lock_digest`, `sku_only`, `arch_fallback`)."""
     if lock_doc is not None:
@@ -2970,7 +2978,9 @@ def _select_local_layers(model: Mapping[str, Any], k: int) -> list[int]:
 def _placement_spec(model: Mapping[str, Any], local_indices: Sequence[int]) -> str:
     policy = model["placement_policy"]
     k = len(local_indices)
-    if model_supports_layer_mask(dict(model)):
+    m_dict = dict(model)
+    is_sparse_moe = len(model_moe_layer_indices(m_dict)) < model_backbone_layers(m_dict)
+    if model_supports_layer_mask(m_dict) and not is_sparse_moe:
         mask_str = format_layer_mask_ranges(list(local_indices))
         return f"mask:{mask_str}" if mask_str else "mask:none"
     if policy == "3bit_first":
@@ -3002,11 +3012,11 @@ def evaluate_model(
     optimize: str = "balanced",
     runtime: str = "binary",
     engram_offload: str = "auto",
-    rtx_weights: Optional[str] = None,
-    mac_weights: Optional[str] = None,
+    rtx_weights: str | None = None,
+    mac_weights: str | None = None,
     from_hf: bool = False,
-    rtx_weights_info: Optional[Mapping[str, Any]] = None,
-    mac_weights_info: Optional[Mapping[str, Any]] = None,
+    rtx_weights_info: Mapping[str, Any] | None = None,
+    mac_weights_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one catalog model against probed Mac + Linux GPU hardware (unified constants)."""
     if engram_offload not in ALLOWED_ENGRAM_OFFLOADS:
@@ -3153,8 +3163,8 @@ def evaluate_model(
             "mac_headroom_gib": round(mac_wired_cap - ((total_routed_gib - local_gib) + MAC_SCRATCH_GIB), 2),
         }
 
-    resolved_engram_offload: Optional[str] = None
-    engram_mode: Optional[str] = None
+    resolved_engram_offload: str | None = None
+    engram_mode: str | None = None
     mac_spare_after_moe_gib = round(max(0.0, mac_ram - chosen["mac_wired_gib"]), 2)
     if engram_gib > 0:
         supports_mac_engram = bool(model.get("supports_mac_engram", True))
@@ -3311,7 +3321,9 @@ def evaluate_model(
             "local_layers": chosen["k"],
             "local_layer_mask": (
                 format_layer_mask_ranges(chosen["local_layers"])
-                if model_supports_layer_mask(dict(model)) and chosen["local_layers"]
+                if model_supports_layer_mask(dict(model))
+                and len(model_moe_layer_indices(dict(model))) >= model_backbone_layers(dict(model))
+                and chosen["local_layers"]
                 else None
             ),
             "remote_layers": chosen["remote_layers"],
@@ -3366,8 +3378,8 @@ def build_plan(
     optimize: str = "balanced",
     runtime: str = "binary",
     engram_offload: str = "auto",
-    rtx_weights: Optional[str] = None,
-    mac_weights: Optional[str] = None,
+    rtx_weights: str | None = None,
+    mac_weights: str | None = None,
     from_hf: bool = False,
     no_ssh: bool = False,
 ) -> dict[str, Any]:
@@ -3575,10 +3587,10 @@ def _validate_http_url(raw: str, *, flag_name: str = "--verify-url") -> str:
 
 
 def parse_verify_urls(
-    raw: Optional[str | Mapping[Any, str]],
+    raw: str | Mapping[Any, str] | None,
     *,
     flag_name: str = "--verify-url",
-) -> tuple[Optional[str], Optional[dict[int, str]]]:
+) -> tuple[str | None, dict[int, str] | None]:
     """Parse single URL or per-K endpoint mapping (`6=http://...,8=http://...` or JSON dict)."""
     if raw is None:
         return None, None
@@ -3648,11 +3660,11 @@ def select_shootout_k_candidates(
     graph: Mapping[str, Any],
     *,
     incumbent_k: int,
-    explicit_ks: Optional[Sequence[int]] = None,
+    explicit_ks: Sequence[int] | None = None,
     max_candidates: int = 3,
     within_pct: float = 5.0,
     goal: str = "balanced",
-    tuning_digests: Optional[Mapping[str, Any]] = None,
+    tuning_digests: Mapping[str, Any] | None = None,
 ) -> tuple[list[int], dict[int, dict[str, Any]]]:
     """Select feasible candidate K cutoffs around the analytical incumbent for `--live-verify-full`.
 
@@ -3780,8 +3792,8 @@ def build_direct_hf_k_commands(
 def _http_json(
     url: str,
     *,
-    payload: Optional[Mapping[str, Any]] = None,
-    headers: Optional[Mapping[str, str]] = None,
+    payload: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -3804,7 +3816,7 @@ def _http_json(
     return parsed
 
 
-def _derive_stats_url(base_url: str, explicit_stats_url: Optional[str] = None) -> str:
+def _derive_stats_url(base_url: str, explicit_stats_url: str | None = None) -> str:
     if explicit_stats_url:
         return explicit_stats_url.rstrip("/")
     from urllib.parse import urlparse, urlunparse
@@ -3825,7 +3837,7 @@ def _extract_swap_used_mb(stats: Mapping[str, Any]) -> Any:
     return None
 
 
-def _assert_draft_off_stats(stats: Mapping[str, Any], *, expected_k: Optional[int] = None) -> None:
+def _assert_draft_off_stats(stats: Mapping[str, Any], *, expected_k: int | None = None) -> None:
     """Fail closed if `/afd_stats` disagrees with candidate `K`, lacks explicit `draft=OFF`, or shows swap."""
     if not isinstance(stats, Mapping):
         raise HybridAFDError("ERR_LIVE_VERIFY_FAILED", "`--live-verify-full` received non-mapping /afd_stats payload.")
@@ -3873,10 +3885,10 @@ def _assert_draft_off_stats(stats: Mapping[str, Any], *, expected_k: Optional[in
 def probe_coordinator_step_us(
     base_url: str,
     *,
-    stats_url: Optional[str] = None,
-    expected_k: Optional[int] = None,
+    stats_url: str | None = None,
+    expected_k: int | None = None,
     steps: int = DEFAULT_VERIFY_FULL_STEPS,
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Fail-closed `draft=OFF` step probe: validates `/afd_stats` before & after `/v1/chat/completions`."""
@@ -3905,7 +3917,7 @@ def probe_coordinator_step_us(
     comp_tokens = int(usage.get("completion_tokens") or steps)
 
     # Prefer direct decode_step_us / c1_step_us reported by coordinator /afd_stats when available
-    step_us: Optional[float] = None
+    step_us: float | None = None
     for key in ("decode_step_us", "c1_step_us", "step_latency_us"):
         v = post_stats.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0.0:
@@ -3939,21 +3951,21 @@ def run_live_verify_full(
     incumbent_k: int,
     worker_host: str,
     worker_port: int,
-    weights_dir: Optional[str] = None,
-    explicit_ks: Optional[Sequence[int]] = None,
+    weights_dir: str | None = None,
+    explicit_ks: Sequence[int] | None = None,
     rounds: int = DEFAULT_VERIFY_FULL_ROUNDS,
     steps: int = DEFAULT_VERIFY_FULL_STEPS,
     hysteresis_pct: float = DEFAULT_HYSTERESIS_PCT,
     epsilon_us: float = DEFAULT_EPSILON_US,
     goal: str = "balanced",
-    tuning_digests: Optional[Mapping[str, Any]] = None,
-    verify_url: Optional[str | Mapping[Any, str]] = None,
-    stats_url: Optional[str | Mapping[Any, str]] = None,
-    api_key: Optional[str] = None,
+    tuning_digests: Mapping[str, Any] | None = None,
+    verify_url: str | Mapping[Any, str] | None = None,
+    stats_url: str | Mapping[Any, str] | None = None,
+    api_key: str | None = None,
     dry_run: bool = False,
-    step_probe_fn: Optional[Callable[[int, int, Mapping[str, str]], float | Mapping[str, Any]]] = None,
-    worker_info: Optional[Mapping[str, Any]] = None,
-    on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+    step_probe_fn: Callable[[int, int, Mapping[str, str]], float | Mapping[str, Any]] | None = None,
+    worker_info: Mapping[str, Any] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Phase 2 opt-in `--live-verify-full`: deterministic `draft=OFF` ABBA K shootout.
 
@@ -4206,7 +4218,7 @@ def rebuild_plan_for_candidate(
     candidate: Mapping[str, Any],
     base_plan: Mapping[str, Any],
     goal: str = "balanced",
-    tuning_digests: Optional[Mapping[str, Any]] = None,
+    tuning_digests: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rebuild placement plan assignments, adapter_config, and predicted_benchmark for a shootout winner."""
     from fabrictune.solver import score_goal  # noqa: E402

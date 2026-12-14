@@ -56,8 +56,8 @@ pub fn Gpu(comptime C: type) type {
             mat: Model.Matrix,
         };
         pub const max_graph_items: usize = 8;
-        pub const max_graph_rows: usize = 16;
-        pub const graph_cache_cap: usize = 24;
+        pub const max_graph_rows: usize = 64;
+        pub const graph_cache_cap: usize = 128;
         pub const seg_graph_cache_cap: usize = 1024;
         pub const SegGraph = seg_graph;
         pub const SegGraphBackend = struct {
@@ -202,6 +202,9 @@ pub fn Gpu(comptime C: type) type {
         graph_pos_ptr: u64 = 0,
         graph_seg_idx: usize = 0,
         graph_cache: [graph_cache_cap]GraphEntry = @splat(.{}),
+        graph_miss_ring: [16]GraphKey = @splat(.{}),
+        graph_miss_used: [16]bool = @splat(false),
+        graph_miss_pos: usize = 0,
         seg_graphs: seg_graph.SegmentGraphCache(C.graph.Exec, seg_graph_cache_cap) = .{},
         graph_lru: u64 = 0,
         graph_host_buf: ?C.HostBuffer = null,
@@ -259,6 +262,7 @@ pub fn Gpu(comptime C: type) type {
                 out.afd_mod = try C.Module.load(b.driver, qwen4_fatbins.qwen4_afd);
             }
             if (out.afd_mod) |hm| {
+                try b.preparePageCheck(try hm.function("qwen4_kv_page_mismatch"));
                 out.gemm_bf16_fn = hm.function("qwen4_gemm_bf16") catch null;
                 out.gemm_narrow_fn = hm.function("qwen4_gemm_bf16_narrow") catch null;
                 out.gemm_splitk_fn = hm.function("qwen4_gemm_bf16_splitk") catch null;
@@ -436,10 +440,10 @@ pub fn Gpu(comptime C: type) type {
             if (c.ple_count > 0) out.lexical = try Ple.load(b.driver, images.ple, c);
             return out;
         }
-        pub fn loadMoe(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader) !void {
+        pub fn loadMoeWithContract(g: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, config_text: []const u8, reader: *@import("reader.zig").Reader) !void {
             if (!g.c.is_moe) return;
             const afd_m = g.afd_mod orelse return error.Qwen4AfdModuleMissing;
-            g.moe = try Moe.load(a, g.backend, reader, g.c, afd_m, g.fast_mod);
+            g.moe = try Moe.load(a, g.backend, reader, g.c, afd_m, g.fast_mod, io, dir, config_text);
         }
         /// Allocate persistent HC writeback stash buffers independently of packed projection eligibility.
         fn prepareHcStash(g: *Self) void {
@@ -698,6 +702,15 @@ pub fn Gpu(comptime C: type) type {
                 try ev.record(g.backend.stream);
                 g.graph_stage_pending = true;
             }
+        }
+        pub fn shouldCaptureGraph(g: *Self, key: GraphKey) bool {
+            for (g.graph_miss_ring, g.graph_miss_used) |mk, used| {
+                if (used and mk.eql(key)) return true;
+            }
+            g.graph_miss_ring[g.graph_miss_pos] = key;
+            g.graph_miss_used[g.graph_miss_pos] = true;
+            g.graph_miss_pos = (g.graph_miss_pos + 1) % g.graph_miss_ring.len;
+            return false;
         }
         pub fn findGraph(g: *Self, key: GraphKey) ?*GraphEntry {
             for (&g.graph_cache) |*ent| {

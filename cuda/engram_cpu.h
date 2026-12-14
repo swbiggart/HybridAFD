@@ -491,6 +491,47 @@ public:
         loaded = true;
     }
 
+    // A sequential scan can evict its own earlier pages before the first
+    // token. Survey all resident tables together after the last scan. This
+    // is a page-cache snapshot, not a guarantee against later eviction.
+    struct PageSurvey {
+        uint64_t pages = 0;
+        uint64_t missing = 0;
+    };
+
+    // Count what mincore observed before any repair. Only an independent
+    // read-only survey can confirm that the requested pages stayed resident.
+    bool survey_resident_tables(PageSurvey& out, uint64_t refault_limit = 0) const {
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) return false;
+        const size_t stride = static_cast<size_t>(page);
+        PageSurvey sample;
+#if defined(__APPLE__)
+        char flags[4096];
+#else
+        unsigned char flags[4096];
+#endif
+        for (const LayerMeta& layer : layers) {
+            if (layer.disk_mode || !layer.mmap_base) continue;
+            for (size_t start = 0; start < layer.mmap_size; start += sizeof(flags) * stride) {
+                const size_t bytes = std::min(sizeof(flags) * stride, layer.mmap_size - start);
+                if (::mincore(layer.mmap_base + start, bytes, flags) != 0) return false;
+                const size_t n = (bytes + stride - 1) / stride;
+                sample.pages += n;
+                for (size_t j = 0; j < n; ++j) {
+                    if (flags[j] & 1u) continue;
+                    if (sample.missing < refault_limit) {
+                        const volatile uint8_t* base = layer.mmap_base;
+                        (void)base[start + j * stride];
+                    }
+                    ++sample.missing;
+                }
+            }
+        }
+        out = sample;
+        return true;
+    }
+
     void load(const std::string& dir, bool prefault = true, bool async_l14_disk = false,
               const std::string& l14_override_path = "", bool async_l1_disk = false) {
         close_all();
@@ -557,31 +598,59 @@ public:
 
         if (prefault && total_engram_bytes > 0) {
             auto t0 = std::chrono::steady_clock::now();
-            const int nthreads = 24;
-            std::atomic<uint64_t> checksum{0};
-            uint64_t pf_bytes = 0;
-            for (uint32_t li = 0; li < NUM_LAYERS; ++li) {
-                if (layers[li].disk_mode) continue;
-                const uint8_t* base = layers[li].mmap_base;
-                const size_t sz = layers[li].mmap_size;
-                pf_bytes += sz;
-                madvise(const_cast<uint8_t*>(base), sz, MADV_SEQUENTIAL);
+            // Keep normal readahead while faulting in. MADV_SEQUENTIAL
+            // invites immediate reclaim of L1 as we walk L14. Restore
+            // random access before serving the indexed lookups.
+            const auto visit = [](LayerMeta& layer) {
+                const size_t sz = layer.mmap_size;
+                const uint8_t* base = layer.mmap_base;
+                (void)::madvise(layer.mmap_base, sz, MADV_NORMAL);
+                std::atomic<uint64_t> sum{0};
                 std::vector<std::thread> ths;
-                for (int t = 0; t < nthreads; ++t) {
-                    size_t beg = (sz * t / nthreads) & ~4095ULL;
-                    size_t end = (t + 1 == nthreads) ? sz : ((sz * (t + 1) / nthreads) & ~4095ULL);
+                for (uint32_t t = 0; t < PREFETCH_THREADS; ++t) {
+                    const size_t beg = (sz * t / PREFETCH_THREADS) & ~4095ULL;
+                    const size_t end = (t + 1 == PREFETCH_THREADS) ? sz :
+                        ((sz * (t + 1) / PREFETCH_THREADS) & ~4095ULL);
                     ths.emplace_back([&, beg, end]() {
                         uint64_t s = 0;
                         for (size_t off = beg; off < end; off += 4096) s += base[off];
-                        checksum.fetch_add(s, std::memory_order_relaxed);
+                        sum.fetch_add(s, std::memory_order_relaxed);
                     });
                 }
                 for (auto& th : ths) th.join();
-                madvise(const_cast<uint8_t*>(base), sz, MADV_RANDOM);
+                (void)::madvise(layer.mmap_base, sz, MADV_RANDOM);
+                return sum.load(std::memory_order_relaxed);
+            };
+            uint64_t checksum = 0;
+            for (LayerMeta& layer : layers) {
+                if (!layer.disk_mode) checksum += visit(layer);
+            }
+            PageSurvey sample;
+            bool measured = survey_resident_tables(sample);
+            const bool revisit = measured && sample.missing > 0;
+            // A second full scan can itself displace a few sparse pages.
+            // Reserve the parallel walk for large gaps, then read only
+            // missing pages under MADV_RANDOM, bounded across both tables.
+            constexpr uint64_t sparse_limit = 8192;
+            if (revisit && sample.missing > sparse_limit) {
+                for (LayerMeta& layer : layers) {
+                    if (!layer.disk_mode) (void)visit(layer);
+                }
+                measured = survey_resident_tables(sample);
+            }
+            if (measured && sample.missing && sample.missing <= sparse_limit) {
+                PageSurvey before;
+                measured = survey_resident_tables(before, sparse_limit) && survey_resident_tables(sample);
+            }
+            if (measured) {
+                fprintf(stderr, "[engram] after prefault: pages=%llu missing=%llu retry=%d\n",
+                        (unsigned long long)sample.pages, (unsigned long long)sample.missing, int(revisit));
+            } else {
+                fprintf(stderr, "[engram] page residency unavailable\n");
             }
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             fprintf(stderr, "[engram] pre-faulted %.2f GiB into host RAM in %.2fs (chk=%llu)\n",
-                    pf_bytes / double(1ULL << 30), sec, (unsigned long long)checksum.load());
+                    total_engram_bytes / double(1ULL << 30), sec, (unsigned long long)checksum);
         }
         if (any_disk_mode()) {
             start_prefetch_pool();

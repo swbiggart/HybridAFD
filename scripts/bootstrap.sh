@@ -8,12 +8,38 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/.build/tf-patched"
 
+OVERLAY_QUANT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --overlay-quant) OVERLAY_QUANT="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown arg: $1 (expected --out <dir>)" >&2; exit 2 ;;
   esac
 done
+
+# Only an explicitly selected quant may contribute an overlay. Its driver and
+# sources must be part of that quant's fingerprint, even in a local build.
+OVERLAY=""
+if [[ -n "$OVERLAY_QUANT" ]]; then
+  OVERLAY="$(python3 - "$REPO_ROOT" "$OVERLAY_QUANT" <<'CHECK_OVERLAY'
+import json
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+catalog = json.loads((root / "models" / "catalog.json").read_bytes())
+deps = catalog["kernel_deps"].get(sys.argv[2], [])
+choices = [x for x in deps if re.fullmatch(r"scripts/[a-z][a-z0-9_]*_overlay[.]sh", x)]
+if len(choices) != 1:
+    sys.exit("Missing or ambiguous overlay for requested quant")
+path = root / choices[0]
+if not path.is_file() or path.resolve() != path or choices[0] not in catalog["kernel_dep_roles"]["numerics"]:
+    sys.exit("Invalid or untracked build overlay")
+print(path)
+CHECK_OVERLAY
+  )"
+fi
 
 PIN_FILE="${REPO_ROOT}/third_party/TENSORFOLD_PIN"
 if [[ ! -f "${PIN_FILE}" ]]; then
@@ -130,5 +156,9 @@ for coord_dir in "${REPO_ROOT}/coordinators/"*; do
     done
   fi
 done
+
+if [[ -n "$OVERLAY" ]]; then
+  bash "$OVERLAY" "$OUT_DIR"
+fi
 
 echo "[bootstrap] Ready: ${OUT_DIR}"

@@ -14,6 +14,7 @@ const state = @import("cuda_state.zig");
 const follow = @import("cuda_follow.zig");
 const mm_lanes = @import("cuda_lanes.zig");
 const vision_mod = @import("cuda_vision.zig");
+const afd = @import("cuda_afd.zig");
 
 /// config.json's name in the release and its published packs (the family is minimax_m3).
 pub const model_type = "minimax_m3_vl";
@@ -152,7 +153,66 @@ fn draftBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
     return raw;
 }
 
-/// Bytes this rank's weights take: its share of the split axes; the embeddings, the routers and dspark/ counted whole.
+fn parseDecimal(text: []const u8) ?usize {
+    if (text.len == 0) return null;
+    if (text.len > 1 and text[0] == '0') return null;
+    for (text) |ch| if (ch < '0' or ch > '9') return null;
+    return std.fmt.parseInt(usize, text, 10) catch null;
+}
+
+/// True iff `name` is a routed-expert tensor belonging to a remote HybridAFD MoE layer
+/// (i.e. a tensor skipped by `cuda_weights.Loader.moe` when `!afd.isLocalLayer(i)`).
+fn isRemoteRoutedTensor(name: []const u8, c: *const cfg.Config, local_mask: u64) bool {
+    const layer_prefix = weights.prefix ++ "model.layers.";
+    if (!std.mem.startsWith(u8, name, layer_prefix)) return false;
+    const after_layer = name[layer_prefix.len..];
+    const dot1 = std.mem.indexOfScalar(u8, after_layer, '.') orelse return false;
+    const li = parseDecimal(after_layer[0..dot1]) orelse return false;
+    if (li >= c.layers or li >= 64 or !c.layer[li].moe) return false;
+    if (((local_mask >> @intCast(li)) & 1) != 0) return false;
+    const mid = ".block_sparse_moe.experts.";
+    const after_li = after_layer[dot1..];
+    if (!std.mem.startsWith(u8, after_li, mid)) return false;
+    const after_exp = after_li[mid.len..];
+    const dot2 = std.mem.indexOfScalar(u8, after_exp, '.') orelse return false;
+    const ei = parseDecimal(after_exp[0..dot2]) orelse return false;
+    if (ei >= c.experts) return false;
+    const tail = after_exp[dot2 + 1 ..];
+    const dot3 = std.mem.indexOfScalar(u8, tail, '.') orelse return false;
+    const proj = tail[0..dot3];
+    if (!std.mem.eql(u8, proj, "w1") and !std.mem.eql(u8, proj, "w2") and !std.mem.eql(u8, proj, "w3")) return false;
+    const leaf = tail[dot3 + 1 ..];
+    const allowed = [_][]const u8{
+        "weight", "weight_scale", "weight_scale_2", "input_scale",
+        "trellis", "suh", "svh", "mcg", "mul1",
+    };
+    for (allowed) |ok| if (std.mem.eql(u8, leaf, ok)) return true;
+    return false;
+}
+
+/// Exact byte total of remote routed-expert tensors actually present in the checkpoint's
+/// non-vision safetensors headers. Pre-sliced checkpoints that already omit remote layers
+/// return 0 so they never earn double-credit during CUDA memory admission.
+fn remoteRoutedBytes(io: std.Io, dir: []const u8, c: *const cfg.Config, local_mask: u64) !u64 {
+    const scratch = std.heap.page_allocator;
+    const files = try core.checkpoint.shardFiles(scratch, io, dir);
+    defer core.checkpoint.freeShardFiles(scratch, files);
+    var remote: u64 = 0;
+    for (files) |path| {
+        if (std.mem.indexOf(u8, std.fs.path.basename(path), "vision") != null) continue;
+        var header = try core.safetensors.Metadata.read(scratch, io, path);
+        defer header.deinit();
+        for (header.names.keys(), header.names.values()) |name, entry| {
+            if (isRemoteRoutedTensor(name, c, local_mask)) {
+                remote = try std.math.add(u64, remote, entry.end - entry.begin);
+            }
+        }
+    }
+    return remote;
+}
+
+/// Bytes this rank's weights take: its share of the split axes (excluding remote HybridAFD routed
+/// experts present in the checkpoint); the embeddings, the routers and dspark/ counted whole.
 pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, drafts: bool, rank: u32, world: u32) u64 {
     _ = drafts; // dspark/ is counted whole (drafts are on by default)
     const p = checked(.{ .rank = rank, .world = world }) catch return total;
@@ -160,9 +220,24 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
     const f = (shard.Share.of(&c, p.rank, p.world) catch return total).part(&c);
     var moe: u64 = 0;
     for (c.layer[0..c.layers]) |l| moe += @intFromBool(l.moe);
-    const whole = @as(u64, c.vocab) * c.hidden * 2 + moe * (@as(u64, c.experts) * c.hidden + c.experts) * 4 + (draftBytes(a, io, dir) catch 0);
-    if (total < whole) return total;
-    return @intCast(@as(u128, total - whole) * f[0] / f[1] + whole);
+    const draft = draftBytes(a, io, dir) catch 0;
+    const whole = @as(u64, c.vocab) * c.hidden * 2 + moe * (@as(u64, c.experts) * c.hidden + c.experts) * 4 + draft;
+    var local_total = total;
+    var remote: u64 = 0;
+    const mask_opt = afd.configuredLocalMask();
+    if (mask_opt) |local_mask| {
+        const text_budget = total -| draft;
+        const scanned = remoteRoutedBytes(io, dir, &c, local_mask) catch 0;
+        if (scanned > 0 and scanned <= text_budget) {
+            remote = scanned;
+            local_total = total - remote;
+        }
+    }
+    const charge: u64 = if (local_total < whole) local_total else @intCast(@as(u128, local_total - whole) * f[0] / f[1] + whole);
+    if (mask_opt) |local_mask| {
+        std.log.info("minimax_m3: admission rank {d}/{d}, local_mask=0x{x}, weights {d} of {d} bytes (remote_routed={d})", .{ p.rank, p.world, local_mask, charge, total, remote });
+    }
+    return charge;
 }
 
 /// Slots for `context` plus a verify window, whole index blocks.
@@ -289,6 +364,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     own.lanes.priority_copies = priority_copies;
     var facts = own.lanes.facts();
     facts.draft_kv = if (own.e.drafter) |d| .{ .bytes = @import("cuda_dspark.zig").Caches.bytes(d.w.c.layers, d.w.c.kv_heads / own.e.share.world, own.e.capacity), .dtype = .bf16 } else null;
+    _ = @import("cuda_afd.zig").global_stats.sampleGpuVramPeak();
     const fixed_stream_bytes = own.e.seqFixedBytes();
     const kv_layout = state.kvLayout(&own.e.c, own.e.share.kv.len(), own.e.capacity, fixed_stream_bytes);
     return .{
@@ -409,4 +485,31 @@ test "MiniMax's place is the launch's; the tower counts only on the last rank" {
     try std.testing.expectEqual(Place{ .rank = 1, .world = 2 }, try place(.{ .rank = @as(u32, 1), .tp = @as(u32, 2) }));
     try std.testing.expectError(error.NoRank, place(.{ .rank = @as(u32, 2), .tp = @as(u32, 2) }));
     try std.testing.expectEqual(@as(u64, 0), try visionBytes(std.testing.allocator, std.testing.io, "missing", 0, 2));
+}
+
+test "MiniMax AFD admission identifies only remote routed-expert tensors" {
+    var c: cfg.Config = .{};
+    c.layers = 60;
+    c.experts = 128;
+    for (0..60) |i| c.layer[i] = .{ .sparse = false, .moe = (i >= 3) };
+    // K=17 => layers 0..16 local (bits 0..16 set), layers 17..59 remote
+    const mask_k17: u64 = (@as(u64, 1) << 17) - 1;
+    try std.testing.expect(isRemoteRoutedTensor("language_model.model.layers.17.block_sparse_moe.experts.0.w1.weight", &c, mask_k17));
+    try std.testing.expect(isRemoteRoutedTensor("language_model.model.layers.59.block_sparse_moe.experts.127.w3.weight_scale_2", &c, mask_k17));
+    try std.testing.expect(isRemoteRoutedTensor("language_model.model.layers.20.block_sparse_moe.experts.5.w2.trellis", &c, mask_k17));
+    // Local MoE layer, dense layer, shared expert, router, out-of-range, leading zero, unknown suffix -> all false
+    for ([_][]const u8{
+        "language_model.model.layers.16.block_sparse_moe.experts.0.w1.weight",
+        "language_model.model.layers.2.block_sparse_moe.experts.0.w1.weight",
+        "language_model.model.layers.17.block_sparse_moe.shared_experts.gate_proj.weight",
+        "language_model.model.layers.17.block_sparse_moe.gate.weight",
+        "language_model.model.layers.60.block_sparse_moe.experts.0.w1.weight",
+        "language_model.model.layers.17.block_sparse_moe.experts.128.w1.weight",
+        "language_model.model.layers.017.block_sparse_moe.experts.0.w1.weight",
+        "language_model.model.layers.17.block_sparse_moe.experts.0.w1.weight.bak",
+        "language_model.model.layers.17.block_sparse_moe.experts.0.w4.weight",
+        "vision_tower.layers.17.block_sparse_moe.experts.0.w1.weight",
+    }) |name| {
+        try std.testing.expect(!isRemoteRoutedTensor(name, &c, mask_k17));
+    }
 }

@@ -2,6 +2,10 @@
 
 All notable changes to HybridAFD are documented in this file.
 
+## [0.4.0] - Unreleased
+
+- v0.4.0 engine, catalog, CLI, and 29 live-certified receipts (full release notes follow in the docs PR).
+
 ## [0.3.0] - 2026-12-10
 
 ### 9-Family Portfolio (`18` Hybrid Profiles = `16` Matrix Anchors + `2` Non-Anchor `Inkling-2-Mini`, Plus `9` Standalone Baselines), Shared Coordinator Kit, Growing Paged KV, Metal 4 NAX Prefill & Adaptive Hop-Latency Optimization

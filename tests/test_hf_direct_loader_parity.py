@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
 import shutil
 import struct
@@ -164,7 +163,10 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             return
         cls._tmp_build = tempfile.TemporaryDirectory(prefix="hf_direct_parity_")
         bdir = Path(cls._tmp_build.name)
-        shutil.copy2(REPO_ROOT / "metal" / "common" / "hf_direct_loader.zig", bdir / "hf_direct_loader.zig")
+        # The loader's EP=2 regression test uses the dispatch table's actual ABI.
+        # Zig resolves file imports even in a harness that only builds an executable.
+        for module in ("hf_direct_loader.zig", "pso_spec.zig"):
+            shutil.copy2(REPO_ROOT / "metal" / "common" / module, bdir / module)
         harness_zig = bdir / "parity_harness.zig"
         harness_zig.write_text(ZIG_HARNESS_SRC, encoding="utf-8")
         out_bin = bdir / "parity_harness"
@@ -229,28 +231,28 @@ class TestHfDirectLoaderParity(unittest.TestCase):
 
     def test_01_bf16_fused_parity_vs_slicer(self) -> None:
         rng = random.Random(0xBF160001)
-        E, H, I = 4, 256, 128
-        one_gu = I * H * 2
+        E, H, inner_dim = 4, 256, 128
+        one_gu = inner_dim * H * 2
         raw_gu = _rand_bytes(rng, E * 2 * one_gu)
-        raw_dn = _rand_bytes(rng, E * H * I * 2)
+        raw_dn = _rand_bytes(rng, E * H * inner_dim * 2)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src = root / "hf_bf16"
             src.mkdir()
             (src / "config.json").write_text(
-                json.dumps({"num_hidden_layers": 4, "num_experts": E, "hidden_size": H, "moe_intermediate_size": I}),
+                json.dumps({"num_hidden_layers": 4, "num_experts": E, "hidden_size": H, "moe_intermediate_size": inner_dim}),
                 encoding="utf-8",
             )
             # Multi-shard checkpoint with non-expert dummy + layers 0..3 (test loading layer 2)
             _write_safetensors(src / "model-00001-of-00002.safetensors", [
                 ("model.language_model.embed_tokens.weight", "BF16", [2, 4], b"\x00" * 16),
-                ("model.language_model.layers.0.mlp.experts.gate_up_proj", "BF16", [E, 2 * I, H], raw_gu),
-                ("model.language_model.layers.2.mlp.experts.gate_up_proj", "BF16", [E, 2 * I, H], raw_gu),
+                ("model.language_model.layers.0.mlp.experts.gate_up_proj", "BF16", [E, 2 * inner_dim, H], raw_gu),
+                ("model.language_model.layers.2.mlp.experts.gate_up_proj", "BF16", [E, 2 * inner_dim, H], raw_gu),
             ])
             _write_safetensors(src / "model-00002-of-00002.safetensors", [
-                ("model.language_model.layers.0.mlp.experts.down_proj", "BF16", [E, H, I], raw_dn),
-                ("model.language_model.layers.2.mlp.experts.down_proj", "BF16", [E, H, I], raw_dn),
+                ("model.language_model.layers.0.mlp.experts.down_proj", "BF16", [E, H, inner_dim], raw_dn),
+                ("model.language_model.layers.2.mlp.experts.down_proj", "BF16", [E, H, inner_dim], raw_dn),
             ])
             index_obj = {
                 "metadata": {"total_size": 1},
@@ -270,7 +272,7 @@ class TestHfDirectLoaderParity(unittest.TestCase):
                 cache = qwen4_slicer.ShardReaderCache(src, index_obj["weight_map"])
                 cache.preload_headers({"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"})
                 try:
-                    shard_name, _ = qwen4_slicer.slice_mac_layer_bf16(cache, mac_out, 2, E, H, I)
+                    shard_name, _ = qwen4_slicer.slice_mac_layer_bf16(cache, mac_out, 2, E, H, inner_dim)
                 finally:
                     cache.close()
                 sliced_t = _read_safetensors_tensors(mac_out / shard_name)
@@ -284,17 +286,17 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             splan = role_slicer.plan_role_shards(index_obj, role="mac-moe", local_layers=2)
             self.assertEqual(splan["shards"], ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
 
-            res1 = self._run_zig_harness(src, "bf16", 2, 4, E, H, I, threads=1, chunk_bytes=4096)
-            res4 = self._run_zig_harness(src, "bf16", 2, 4, E, H, I, threads=4, chunk_bytes=4096)
+            res1 = self._run_zig_harness(src, "bf16", 2, 4, E, H, inner_dim, threads=1, chunk_bytes=4096)
+            res4 = self._run_zig_harness(src, "bf16", 2, 4, E, H, inner_dim, threads=4, chunk_bytes=4096)
             self.assertEqual(res1["layout"], "official_bf16_fused")
             self.assertEqual(res1["sha256"], ref_sha)
             self.assertEqual(res4["sha256"], ref_sha)
 
     def test_02_fp8_b128_split_parity_vs_slicer(self) -> None:
         rng = random.Random(0xF8B10002)
-        E, H, I = 4, 256, 128
-        one_w = I * H
-        one_s = (I // 128) * (H // 128) * 4
+        E, H, inner_dim = 4, 256, 128
+        one_w = inner_dim * H
+        one_s = (inner_dim // 128) * (H // 128) * 4
         wg_list = [_rand_bytes(rng, one_w) for _ in range(E)]
         sg_list = [_rand_bytes(rng, one_s) for _ in range(E)]
         wu_list = [_rand_bytes(rng, one_w) for _ in range(E)]
@@ -307,7 +309,7 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             src = root / "hf_fp8"
             src.mkdir()
             (src / "config.json").write_text(
-                json.dumps({"num_hidden_layers": 4, "num_experts": E, "hidden_size": H, "moe_intermediate_size": I}),
+                json.dumps({"num_hidden_layers": 4, "num_experts": E, "hidden_size": H, "moe_intermediate_size": inner_dim}),
                 encoding="utf-8",
             )
             shard0_tensors: list[tuple[str, str, list[int], bytes]] = []
@@ -319,12 +321,12 @@ class TestHfDirectLoaderParity(unittest.TestCase):
                     target = shard0_tensors if (e % 2 == 0) else shard1_tensors
                     sname = "model-00001-of-00002.safetensors" if (e % 2 == 0) else "model-00002-of-00002.safetensors"
                     entries = [
-                        (f"{pfx}.gate_proj.weight", "F8_E4M3", [I, H], wg_list[e]),
-                        (f"{pfx}.gate_proj.weight_scale_inv", "F32", [I // 128, H // 128], sg_list[e]),
-                        (f"{pfx}.up_proj.weight", "F8_E4M3", [I, H], wu_list[e]),
-                        (f"{pfx}.up_proj.weight_scale_inv", "F32", [I // 128, H // 128], su_list[e]),
-                        (f"{pfx}.down_proj.weight", "F8_E4M3", [H, I], wd_list[e]),
-                        (f"{pfx}.down_proj.weight_scale_inv", "F32", [H // 128, I // 128], sd_list[e]),
+                        (f"{pfx}.gate_proj.weight", "F8_E4M3", [inner_dim, H], wg_list[e]),
+                        (f"{pfx}.gate_proj.weight_scale_inv", "F32", [inner_dim // 128, H // 128], sg_list[e]),
+                        (f"{pfx}.up_proj.weight", "F8_E4M3", [inner_dim, H], wu_list[e]),
+                        (f"{pfx}.up_proj.weight_scale_inv", "F32", [inner_dim // 128, H // 128], su_list[e]),
+                        (f"{pfx}.down_proj.weight", "F8_E4M3", [H, inner_dim], wd_list[e]),
+                        (f"{pfx}.down_proj.weight_scale_inv", "F32", [H // 128, inner_dim // 128], sd_list[e]),
                     ]
                     target.extend(entries)
                     for k, _, _, _ in entries:
@@ -340,7 +342,7 @@ class TestHfDirectLoaderParity(unittest.TestCase):
                 cache = qwen4_slicer.ShardReaderCache(src, weight_map)
                 cache.preload_headers(set(weight_map.values()))
                 try:
-                    shard_name, _ = qwen4_slicer.slice_mac_layer_fp8(cache, mac_out, 3, E, H, I)
+                    shard_name, _ = qwen4_slicer.slice_mac_layer_fp8(cache, mac_out, 3, E, H, inner_dim)
                 finally:
                     cache.close()
                 st = _read_safetensors_tensors(mac_out / shard_name)
@@ -348,17 +350,17 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             else:
                 ref_sha = _sha256_parts(wg_list + sg_list + wu_list + su_list + wd_list + sd_list)
 
-            res1 = self._run_zig_harness(src, "fp8", 3, 4, E, H, I, threads=1, chunk_bytes=4096)
-            res4 = self._run_zig_harness(src, "fp8", 3, 4, E, H, I, threads=4, chunk_bytes=4096)
+            res1 = self._run_zig_harness(src, "fp8", 3, 4, E, H, inner_dim, threads=1, chunk_bytes=4096)
+            res4 = self._run_zig_harness(src, "fp8", 3, 4, E, H, inner_dim, threads=4, chunk_bytes=4096)
             self.assertEqual(res1["layout"], "official_fp8_split")
             self.assertEqual(res1["sha256"], ref_sha)
             self.assertEqual(res4["sha256"], ref_sha)
 
     def test_03_mxfp4_g32_parity_vs_slicer(self) -> None:
         rng = random.Random(0x4D580003)
-        E, H, I = 4, 128, 64
-        gu_w, gu_s = I * (H // 2), I * (H // 32)
-        dn_w, dn_s = H * (I // 2), H * (I // 32)
+        E, H, inner_dim = 4, 128, 64
+        gu_w, gu_s = inner_dim * (H // 2), inner_dim * (H // 32)
+        dn_w, dn_s = H * (inner_dim // 2), H * (inner_dim // 32)
         wg = [_rand_bytes(rng, gu_w) for _ in range(E)]
         sg = [_rand_bytes(rng, gu_s) for _ in range(E)]
         wu = [_rand_bytes(rng, gu_w) for _ in range(E)]
@@ -377,12 +379,12 @@ class TestHfDirectLoaderParity(unittest.TestCase):
                 for lyr, target, sname in ((0, s0, "model-layer-00.safetensors"), (2, s1, "model-layer-02.safetensors")):
                     pfx = f"layers.{lyr}.ffn.experts.{e}"
                     ents = [
-                        (f"{pfx}.w1.weight", "I8", [I, H // 2], wg[e]),
-                        (f"{pfx}.w1.scale", "F8_E8M0", [I, H // 32], sg[e]),
-                        (f"{pfx}.w3.weight", "I8", [I, H // 2], wu[e]),
-                        (f"{pfx}.w3.scale", "F8_E8M0", [I, H // 32], su[e]),
-                        (f"{pfx}.w2.weight", "I8", [H, I // 2], wd[e]),
-                        (f"{pfx}.w2.scale", "F8_E8M0", [H, I // 32], sd[e]),
+                        (f"{pfx}.w1.weight", "I8", [inner_dim, H // 2], wg[e]),
+                        (f"{pfx}.w1.scale", "F8_E8M0", [inner_dim, H // 32], sg[e]),
+                        (f"{pfx}.w3.weight", "I8", [inner_dim, H // 2], wu[e]),
+                        (f"{pfx}.w3.scale", "F8_E8M0", [inner_dim, H // 32], su[e]),
+                        (f"{pfx}.w2.weight", "I8", [H, inner_dim // 2], wd[e]),
+                        (f"{pfx}.w2.scale", "F8_E8M0", [H, inner_dim // 32], sd[e]),
                     ]
                     target.extend(ents)
                     for k, _, _, _ in ents:
@@ -399,17 +401,17 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             sufs = ("w1.weight", "w1.scale", "w3.weight", "w3.scale", "w2.weight", "w2.scale")
             ref_sha = _sha256_parts([sliced[f"layers.2.ffn.experts.{e}.{suf}"] for suf in sufs for e in range(E)])
 
-            res1 = self._run_zig_harness(src, "mxfp4", 2, 4, E, H, I, threads=1, chunk_bytes=4096)
-            res4 = self._run_zig_harness(src, "mxfp4", 2, 4, E, H, I, threads=4, chunk_bytes=4096)
+            res1 = self._run_zig_harness(src, "mxfp4", 2, 4, E, H, inner_dim, threads=1, chunk_bytes=4096)
+            res4 = self._run_zig_harness(src, "mxfp4", 2, 4, E, H, inner_dim, threads=4, chunk_bytes=4096)
             self.assertEqual(res1["layout"], "official_mxfp4_split")
             self.assertEqual(res1["sha256"], ref_sha)
             self.assertEqual(res4["sha256"], ref_sha)
 
     def test_04_nvfp4_g16_gated_and_nogate_parity_vs_slicer(self) -> None:
         rng = random.Random(0x4E560004)
-        E, H, I = 3, 128, 64
-        gu_w, gu_s = I * (H // 2), I * (H // 16)
-        dn_w, dn_s = H * (I // 2), H * (I // 16)
+        E, H, inner_dim = 3, 128, 64
+        gu_w, gu_s = inner_dim * (H // 2), inner_dim * (H // 16)
+        dn_w, dn_s = H * (inner_dim // 2), H * (inner_dim // 16)
 
         # (a) Gated MiniMax-M3 NVFP4 with FP32 weight_scale_2
         wg = [_rand_bytes(rng, gu_w) for _ in range(E)]
@@ -430,14 +432,14 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             for e in range(E):
                 pfx = f"language_model.model.layers.4.block_sparse_moe.experts.{e}"
                 ents = [
-                    (f"{pfx}.w1.weight", "U8", [I, H // 2], wg[e]),
-                    (f"{pfx}.w1.weight_scale", "F8_E4M3", [I, H // 16], sg[e]),
+                    (f"{pfx}.w1.weight", "U8", [inner_dim, H // 2], wg[e]),
+                    (f"{pfx}.w1.weight_scale", "F8_E4M3", [inner_dim, H // 16], sg[e]),
                     (f"{pfx}.w1.weight_scale_2", "F32", [], s2_g[e]),
-                    (f"{pfx}.w3.weight", "U8", [I, H // 2], wu[e]),
-                    (f"{pfx}.w3.weight_scale", "F8_E4M3", [I, H // 16], su[e]),
+                    (f"{pfx}.w3.weight", "U8", [inner_dim, H // 2], wu[e]),
+                    (f"{pfx}.w3.weight_scale", "F8_E4M3", [inner_dim, H // 16], su[e]),
                     (f"{pfx}.w3.weight_scale_2", "F32", [], s2_u[e]),
-                    (f"{pfx}.w2.weight", "U8", [H, I // 2], wd[e]),
-                    (f"{pfx}.w2.weight_scale", "F8_E4M3", [H, I // 16], sd[e]),
+                    (f"{pfx}.w2.weight", "U8", [H, inner_dim // 2], wd[e]),
+                    (f"{pfx}.w2.weight_scale", "F8_E4M3", [H, inner_dim // 16], sd[e]),
                     (f"{pfx}.w2.weight_scale_2", "F32", [], s2_d[e]),
                 ]
                 tensors.extend(ents)
@@ -453,8 +455,8 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             sufs = ("w1.weight", "w1.weight_scale", "w3.weight", "w3.weight_scale", "w2.weight", "w2.weight_scale", "w1.weight_scale_2", "w3.weight_scale_2", "w2.weight_scale_2")
             ref_sha = _sha256_parts([sliced[f"language_model.model.layers.4.block_sparse_moe.experts.{e}.{suf}"] for suf in sufs for e in range(E)])
 
-            res1 = self._run_zig_harness(src, "nvfp4", 4, 8, E, H, I, threads=1, chunk_bytes=4096)
-            res4 = self._run_zig_harness(src, "nvfp4", 4, 8, E, H, I, threads=4, chunk_bytes=4096)
+            res1 = self._run_zig_harness(src, "nvfp4", 4, 8, E, H, inner_dim, threads=1, chunk_bytes=4096)
+            res4 = self._run_zig_harness(src, "nvfp4", 4, 8, E, H, inner_dim, threads=4, chunk_bytes=4096)
             self.assertEqual(res1["layout"], "official_nvfp4_split")
             self.assertEqual(res1["sha256"], ref_sha)
             self.assertEqual(res4["sha256"], ref_sha)
@@ -467,11 +469,11 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             for e in range(E):
                 pfx = f"backbone.layers.1.mixer.experts.{e}"
                 ents = [
-                    (f"{pfx}.up_proj.weight", "U8", [I, H // 2], wu[e]),
-                    (f"{pfx}.up_proj.weight_scale", "F8_E4M3", [I, H // 16], su[e]),
+                    (f"{pfx}.up_proj.weight", "U8", [inner_dim, H // 2], wu[e]),
+                    (f"{pfx}.up_proj.weight_scale", "F8_E4M3", [inner_dim, H // 16], su[e]),
                     (f"{pfx}.up_proj.weight_scale_2", "F32", [], s2_u[e]),
-                    (f"{pfx}.down_proj.weight", "U8", [H, I // 2], wd[e]),
-                    (f"{pfx}.down_proj.weight_scale", "F8_E4M3", [H, I // 16], sd[e]),
+                    (f"{pfx}.down_proj.weight", "U8", [H, inner_dim // 2], wd[e]),
+                    (f"{pfx}.down_proj.weight_scale", "F8_E4M3", [H, inner_dim // 16], sd[e]),
                     (f"{pfx}.down_proj.weight_scale_2", "F32", [], s2_d[e]),
                 ]
                 ng_tensors.extend(ents)
@@ -480,7 +482,7 @@ class TestHfDirectLoaderParity(unittest.TestCase):
             _write_safetensors(src_ng / "model-00001-of-00001.safetensors", ng_tensors)
             (src_ng / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 1}, "weight_map": ng_wm}), encoding="utf-8")
             ng_ref_sha = _sha256_parts(wu + su + wd + sd + s2_u + s2_d)
-            res_ng = self._run_zig_harness(src_ng, "nvfp4", 1, 8, E, H, I, no_gate=True, threads=4, chunk_bytes=4096)
+            res_ng = self._run_zig_harness(src_ng, "nvfp4", 1, 8, E, H, inner_dim, no_gate=True, threads=4, chunk_bytes=4096)
             self.assertEqual(res_ng["layout"], "official_nvfp4_split")
             self.assertEqual(res_ng["sha256"], ng_ref_sha)
 

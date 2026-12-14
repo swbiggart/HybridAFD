@@ -40,7 +40,19 @@ test-segment-graph: $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I. test_segment_graph.cpp -o $(BUILD_DIR)/test_segment_graph
 	$(BUILD_DIR)/test_segment_graph
 
+ifneq ($(wildcard test_prefix_cache.cpp),)
+.PHONY: test-prefix-cache
+test-prefix-cache: $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I. test_prefix_cache.cpp -o $(BUILD_DIR)/test_prefix_cache
+	$(BUILD_DIR)/test_prefix_cache
+endif
 
+ifneq ($(wildcard test_engram_nvme.cpp),)
+.PHONY: test-engram-nvme
+test-engram-nvme: $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -I. test_engram_nvme.cpp -o $(BUILD_DIR)/test_engram_nvme -lpthread
+	$(BUILD_DIR)/test_engram_nvme
+endif
 
 clean:
 	rm -rf $(BUILD_DIR)

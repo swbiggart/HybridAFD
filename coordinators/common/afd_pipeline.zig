@@ -42,15 +42,22 @@ pub const LaneRange = struct {
     }
 };
 
+pub const DEFAULT_PINGPONG_MIN_ROWS: usize = 2;
+pub const DEFAULT_AFD3_PINGPONG_MIN_ROWS: usize = 16;
+
 pub const PipelineConfig = struct {
     enabled: bool = true,
-    min_rows: usize = 2,
+    min_rows: usize = DEFAULT_PINGPONG_MIN_ROWS,
     worker_cap_flags: u32 = afd_client.AFD_CAP_PINGPONG,
 
     pub fn fromEnv(worker_cap_flags: u32) PipelineConfig {
+        return fromEnvWithDefault(worker_cap_flags, DEFAULT_PINGPONG_MIN_ROWS);
+    }
+
+    pub fn fromEnvWithDefault(worker_cap_flags: u32, default_min_rows: usize) PipelineConfig {
         return .{
             .enabled = envPingPongEnabled(),
-            .min_rows = envMinRows(),
+            .min_rows = envMinRowsWithDefault(default_min_rows),
             .worker_cap_flags = worker_cap_flags,
         };
     }
@@ -90,11 +97,22 @@ pub fn envPingPongEnabled() bool {
     return if (std.c.getenv("TF_AFD_PINGPONG")) |p| parseEnvBool(std.mem.span(p), true) else true;
 }
 
-pub fn envMinRows() usize {
-    const raw = std.c.getenv("TF_AFD_PINGPONG_MIN_ROWS") orelse return 2;
-    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    const parsed = std.fmt.parseInt(usize, s, 10) catch return 2;
+pub fn parseMinRows(raw: ?[]const u8, default_min_rows: usize) usize {
+    const fallback = @max(@as(usize, 2), default_min_rows);
+    const s_raw = raw orelse return fallback;
+    const s = std.mem.trim(u8, s_raw, " \t\r\n");
+    if (s.len == 0) return fallback;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return fallback;
     return @max(@as(usize, 2), parsed);
+}
+
+pub fn envMinRowsWithDefault(default_min_rows: usize) usize {
+    const raw: ?[]const u8 = if (std.c.getenv("TF_AFD_PINGPONG_MIN_ROWS")) |p| std.mem.span(p) else null;
+    return parseMinRows(raw, default_min_rows);
+}
+
+pub fn envMinRows() usize {
+    return envMinRowsWithDefault(DEFAULT_PINGPONG_MIN_ROWS);
 }
 
 /// Partition `total_rows` across lane 0 and lane 1.
@@ -342,10 +360,15 @@ pub fn TwoLanePipeline(comptime Pending: type) type {
             try self.assertAllIdle();
             errdefer {
                 // Drain any in-flight lane RPC so TCP sockets never stay desynced on mid-step error!
+                // Prefer optional `drainMoe` hook when provided so aborted drains do not pollute stats.
                 for (0..2) |li| {
                     if (self.lanes[li].state == .rpc_in_flight) {
                         if (self.lanes[li].pending) |tok| {
-                            hooks.recvMoe(layer, lane_ranges[li], tok) catch {};
+                            if (@hasDecl(@TypeOf(hooks.*), "drainMoe")) {
+                                hooks.drainMoe(layer, lane_ranges[li], tok) catch {};
+                            } else {
+                                hooks.recvMoe(layer, lane_ranges[li], tok) catch {};
+                            }
                         }
                     }
                 }
@@ -598,4 +621,16 @@ test "TwoLanePipeline stepLayerTwoLane overlaps prep(1) behind rpc(0) and finish
     const cfg_ok: PipelineConfig = .{ .enabled = true, .min_rows = 2, .worker_cap_flags = afd_client.AFD_CAP_PINGPONG };
     try std.testing.expect(cfg_ok.canInterleave(4, false, false));
     try std.testing.expect(!cfg_ok.canInterleave(1, false, false));
+}
+
+test "parseMinRows reconciles explicit family defaults and clamps values below 2" {
+    try std.testing.expectEqual(@as(usize, 2), parseMinRows(null, DEFAULT_PINGPONG_MIN_ROWS));
+    try std.testing.expectEqual(@as(usize, 16), parseMinRows(null, DEFAULT_AFD3_PINGPONG_MIN_ROWS));
+    try std.testing.expectEqual(@as(usize, 64), parseMinRows(null, 64));
+    try std.testing.expectEqual(@as(usize, 2), parseMinRows(null, 0));
+    try std.testing.expectEqual(@as(usize, 16), parseMinRows("   ", 16));
+    try std.testing.expectEqual(@as(usize, 16), parseMinRows("not-a-number", 16));
+    try std.testing.expectEqual(@as(usize, 2), parseMinRows("1", 16));
+    try std.testing.expectEqual(@as(usize, 8), parseMinRows(" 8 \n", 16));
+    try std.testing.expectEqual(@as(usize, 32), parseMinRows("32", 2));
 }

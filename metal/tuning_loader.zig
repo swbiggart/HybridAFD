@@ -273,6 +273,83 @@ pub const SpecializedTable = struct {
     }
 };
 
+/// Declarative per-architecture expert defaults (non-`config.json` metadata).
+pub const ExpertArchRule = struct {
+    match_exact: ?[]const u8 = null,
+    match_substr: ?[]const u8 = null,
+    match_mlp_act: ?[]const u8 = null,
+    match_softcap_present: bool = false,
+    require_swiglu_limit: bool = false,
+    require_engram_or_v4: bool = false,
+    act_mode: u32 = 0,
+    use_swiglu_limit: bool = false,
+    default_act_limit: f32 = 0.0,
+    no_gate: bool = false,
+    expert_output_rms_norm: bool = false,
+    is_inkling2: bool = false,
+    default_gate_softcap: f32 = 0.0,
+    default_up_softcap: f32 = 0.0,
+    dense_blocks_key: ?[]const u8 = null,
+    dense_blocks_default: u32 = 0,
+};
+
+pub const EXPERT_ARCH_RULES = [_]ExpertArchRule{
+    .{
+        .match_exact = "ergo",
+        .act_mode = 3,
+        .no_gate = true,
+        .expert_output_rms_norm = true,
+        .dense_blocks_key = "num_dense_blocks",
+        .dense_blocks_default = 1,
+    },
+    .{
+        .match_mlp_act = "relu2",
+        .act_mode = 3,
+        .no_gate = true,
+    },
+    .{
+        .match_substr = "inkling2",
+        .match_softcap_present = true,
+        .act_mode = 4,
+        .is_inkling2 = true,
+        .default_gate_softcap = 4.0,
+        .default_up_softcap = 25.0,
+    },
+    .{
+        .match_substr = "minimax",
+        .act_mode = 2,
+        .use_swiglu_limit = true,
+    },
+    .{
+        .match_substr = "deepseek",
+        .require_engram_or_v4 = true,
+        .act_mode = 1,
+        .use_swiglu_limit = true,
+        .default_act_limit = 10.0,
+    },
+    .{
+        .match_substr = "hy_v4",
+        .require_swiglu_limit = true,
+        .act_mode = 1,
+        .use_swiglu_limit = true,
+        .default_act_limit = 10.0,
+    },
+    .{
+        .match_substr = "glm5_next",
+        .require_swiglu_limit = true,
+        .act_mode = 1,
+        .use_swiglu_limit = true,
+        .default_act_limit = 10.0,
+    },
+    .{
+        .match_substr = "glm_moe_dsa",
+        .require_swiglu_limit = true,
+        .act_mode = 1,
+        .use_swiglu_limit = true,
+        .default_act_limit = 10.0,
+    },
+};
+
 /// Runtime model geometry parsed dynamically from `<ckpt_dir>/config.json`
 /// (supports both top-level and nested `"text_config"` Hugging Face schemas).
 pub const RuntimeModelDims = struct {
@@ -400,44 +477,57 @@ pub const RuntimeModelDims = struct {
             TuningConfig.parseTopLevelJsonStr(text, "mlp_hidden_act") orelse "";
         const mtype = TuningConfig.parseTopLevelJsonStr(sub, "model_type") orelse
             TuningConfig.parseTopLevelJsonStr(text, "model_type") orelse "";
-        if (std.mem.eql(u8, mtype, "ergo")) {
-            d.act_mode = 3;
-            d.no_gate = true;
-            d.expert_output_rms_norm = true;
-            const n_dense = TuningConfig.parseTopLevelJsonUint(sub, "num_dense_blocks") orelse
-                TuningConfig.parseTopLevelJsonUint(text, "num_dense_blocks") orelse 1;
-            if (!d.has_layer_pattern and d.num_layers > n_dense and d.num_layers <= 128) {
-                d.has_layer_pattern = true;
-                var mask: u128 = 0;
-                var li: u32 = n_dense;
-                while (li < d.num_layers) : (li += 1) {
-                    mask |= (@as(u128, 1) << @intCast(li));
+        for (EXPERT_ARCH_RULES) |rule| {
+            const matched = blk: {
+                if (rule.match_exact) |ex| {
+                    if (!std.mem.eql(u8, mtype, ex)) break :blk false;
                 }
-                d.moe_layer_mask = mask;
+                if (rule.match_mlp_act) |ma| {
+                    if (!std.mem.eql(u8, mlp_act, ma)) break :blk false;
+                }
+                if (rule.match_substr) |sub_pat| {
+                    const hit_sub = std.mem.indexOf(u8, mtype, sub_pat) != null;
+                    const hit_cap = rule.match_softcap_present and (d.mlp_gate_softcap > 0.0 or d.mlp_up_softcap > 0.0);
+                    if (!hit_sub and !hit_cap) break :blk false;
+                }
+                if (rule.require_swiglu_limit and !has_swiglu_limit) break :blk false;
+                if (rule.require_engram_or_v4 and
+                    std.mem.indexOf(u8, text, "engram") == null and
+                    std.mem.indexOf(u8, mtype, "v4") == null)
+                {
+                    break :blk false;
+                }
+                break :blk true;
+            };
+            if (!matched) continue;
+            d.act_mode = rule.act_mode;
+            if (rule.no_gate) d.no_gate = true;
+            if (rule.expert_output_rms_norm) d.expert_output_rms_norm = true;
+            if (rule.is_inkling2) {
+                d.is_inkling2 = true;
+                if (d.mlp_gate_softcap <= 0.0) d.mlp_gate_softcap = rule.default_gate_softcap;
+                if (d.mlp_up_softcap <= 0.0) d.mlp_up_softcap = rule.default_up_softcap;
             }
-        } else if (std.mem.eql(u8, mlp_act, "relu2")) {
-            d.act_mode = 3;
-            d.no_gate = true;
-            // Preserve parsed routed_scaling_factor from config.json; coordinators that
-            // pre-multiply router weights on GPU signal AFD_FLAG_WTS_PRESCALED in the wire header.
-        } else if (std.mem.indexOf(u8, mtype, "inkling2") != null or
-            d.mlp_gate_softcap > 0.0 or d.mlp_up_softcap > 0.0)
-        {
-            d.is_inkling2 = true;
-            d.act_mode = 4;
-            if (d.mlp_gate_softcap <= 0.0) d.mlp_gate_softcap = 4.0;
-            if (d.mlp_up_softcap <= 0.0) d.mlp_up_softcap = 25.0;
-        } else if (std.mem.indexOf(u8, mtype, "minimax") != null) {
-            d.act_mode = 2;
-            d.act_limit = d.swiglu_limit;
-        } else if ((std.mem.indexOf(u8, mtype, "deepseek") != null and
-            (std.mem.indexOf(u8, text, "engram") != null or std.mem.indexOf(u8, mtype, "v4") != null)) or
-            (has_swiglu_limit and (std.mem.indexOf(u8, mtype, "hy_v4") != null or
-                std.mem.indexOf(u8, mtype, "glm5_next") != null or
-                std.mem.indexOf(u8, mtype, "glm_moe_dsa") != null)))
-        {
-            d.act_mode = 1;
-            d.act_limit = if (d.swiglu_limit > 0.0) d.swiglu_limit else 10.0;
+            if (rule.use_swiglu_limit) {
+                d.act_limit = if (rule.default_act_limit > 0.0)
+                    (if (d.swiglu_limit > 0.0) d.swiglu_limit else rule.default_act_limit)
+                else
+                    d.swiglu_limit;
+            }
+            if (rule.dense_blocks_key) |dk| {
+                const n_dense = TuningConfig.parseTopLevelJsonUint(sub, dk) orelse
+                    TuningConfig.parseTopLevelJsonUint(text, dk) orelse rule.dense_blocks_default;
+                if (!d.has_layer_pattern and d.num_layers > n_dense and d.num_layers <= 128) {
+                    d.has_layer_pattern = true;
+                    var mask: u128 = 0;
+                    var li: u32 = n_dense;
+                    while (li < d.num_layers) : (li += 1) {
+                        mask |= (@as(u128, 1) << @intCast(li));
+                    }
+                    d.moe_layer_mask = mask;
+                }
+            }
+            break;
         }
         return d;
     }
@@ -661,4 +751,60 @@ test "tuning_loader: RuntimeModelDims parses Ergo RMSNorm/ReLU2 and Inkling-2 So
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), ink.mlp_gate_softcap, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 25.0), ink.mlp_up_softcap, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), ink.routed_scale, 1e-6);
+}
+
+test "tuning_loader: declarative EXPERT_ARCH_RULES golden parity across all catalog model families" {
+    // 1. DeepSeek-V4.1 (deepseek-v41-flash / 2.9bpw)
+    const dsv = RuntimeModelDims.parseFromJson(
+        \\{"model_type":"deepseek_v4","num_hidden_layers":40,"hidden_size":4096,"moe_intermediate_size":2048,"n_routed_experts":256,"num_experts_per_tok":8,"vocab_size":129280,"engram_layer_ids":[2,14],"swiglu_limit":10.0}
+    );
+    try std.testing.expectEqual(@as(u32, 1), dsv.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), dsv.act_limit, 1e-6);
+    try std.testing.expect(!dsv.no_gate);
+
+    // 2. GLM-5.3 MXFP4 (glm_moe_dsa)
+    const glm_dsa = RuntimeModelDims.parseFromJson(
+        \\{"model_type":"glm_moe_dsa","num_hidden_layers":78,"first_k_dense_replace":3,"hidden_size":6144,"moe_intermediate_size":2048,"n_routed_experts":256,"num_experts_per_tok":8,"swiglu_limit":10.0}
+    );
+    try std.testing.expectEqual(@as(u32, 1), glm_dsa.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), glm_dsa.act_limit, 1e-6);
+    try std.testing.expect(!glm_dsa.isMoeLayer(2));
+    try std.testing.expect(glm_dsa.isMoeLayer(3));
+    try std.testing.expect(glm_dsa.isMoeLayer(77));
+
+    // 3. MiniMax-M3 / M2.5 (minimax_m3)
+    const mm = RuntimeModelDims.parseFromJson(
+        \\{"model_type":"minimax_m3","num_hidden_layers":60,"hidden_size":3072,"moe_intermediate_size":1536,"num_local_experts":256,"num_experts_per_tok":8,"swiglu_limit":7.0}
+    );
+    try std.testing.expectEqual(@as(u32, 2), mm.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), mm.act_limit, 1e-6);
+
+    // 4. Nemotron-3-Super-120B (88L latent MoE, bit 87 is MoE, hidden=latent=1024, relu2 no_gate)
+    const pat = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMME";
+    const nemo = RuntimeModelDims.parseFromJson(
+        "{\"model_type\":\"nemotron_h\",\"num_hidden_layers\":88,\"hidden_size\":4096,\"moe_latent_size\":1024,\"moe_intermediate_size\":2688,\"n_routed_experts\":512,\"num_experts_per_tok\":22,\"mlp_hidden_act\":\"relu2\",\"routed_scaling_factor\":5.0,\"hybrid_override_pattern\":\"" ++ pat ++ "\"}"
+    );
+    try std.testing.expectEqual(@as(u32, 88), nemo.num_layers);
+    try std.testing.expectEqual(@as(u32, 1024), nemo.hidden);
+    try std.testing.expectEqual(@as(u32, 2688), nemo.inter);
+    try std.testing.expectEqual(@as(u32, 3), nemo.act_mode);
+    try std.testing.expect(nemo.no_gate);
+    try std.testing.expect(!nemo.isMoeLayer(0));
+    try std.testing.expect(nemo.isMoeLayer(87));
+
+    // 5. Inkling2-Mini (inkling2_loop) + Qwen3.5/Qwen3-MoE/Qwen4 (SwiGLU default)
+    const ink_m = RuntimeModelDims.parseFromJson(
+        \\{"model_type":"inkling2_loop","num_hidden_layers":24,"hidden_size":2304,"moe_intermediate_size":1152,"num_experts":256,"num_experts_per_tok":8}
+    );
+    try std.testing.expect(ink_m.is_inkling2);
+    try std.testing.expectEqual(@as(u32, 4), ink_m.act_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), ink_m.mlp_gate_softcap, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), ink_m.mlp_up_softcap, 1e-6);
+
+    const qwen = RuntimeModelDims.parseFromJson(
+        \\{"model_type":"qwen3_moe","num_hidden_layers":62,"hidden_size":6144,"moe_intermediate_size":2560,"num_experts":160,"num_experts_per_tok":8}
+    );
+    try std.testing.expectEqual(@as(u32, 0), qwen.act_mode);
+    try std.testing.expect(!qwen.no_gate);
+    try std.testing.expect(!qwen.is_inkling2);
 }

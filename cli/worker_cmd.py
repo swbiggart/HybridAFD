@@ -20,11 +20,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from cli import expert_contract
 from cli.catalog import (
     Catalog,
     REPO_ROOT,
-    model_layer_stats,
-    model_local_layer_bounds,
+    model_layer_stats as model_layer_stats,
+    model_local_layer_bounds as model_local_layer_bounds,
     resolve_effective_local_layers,
 )
 from cli.download_cmd import validate_local_weights
@@ -32,7 +33,7 @@ from cli.errors import HybridAFDError
 from cli.ports import DEFAULT_RDMA_PORT, DEFAULT_WORKER_PORT
 from cli.schemas import TUNING_SCHEMA
 from cli.afd_adapter import mac_feasibility_scratch_gib
-from cli.plan_cmd import MAC_SCRATCH_GIB, mac_wired_cap_gib
+from cli.plan_cmd import MAC_SCRATCH_GIB as MAC_SCRATCH_GIB, mac_wired_cap_gib
 
 VALID_LINK_TOPOLOGIES = (
     "single_10gbe",
@@ -73,7 +74,7 @@ def _normalize_rdma_gid(raw: Any) -> str:
     try:
         idx = int(val)
     except ValueError:
-        raise HybridAFDError("ERR_INVALID_ARGS", f"--rdma-gid must be 'auto' or an integer in 0..255 (got {raw!r}).")
+        raise HybridAFDError("ERR_INVALID_ARGS", f"--rdma-gid must be 'auto' or an integer in 0..255 (got {raw!r}).") from None
     if not (0 <= idx <= 255):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--rdma-gid must be 'auto' or an integer in 0..255 (got {raw!r}).")
     return str(idx)
@@ -473,7 +474,10 @@ def run_worker_cmd(
     run_fn: Any = subprocess.run,
 ) -> dict[str, Any]:
     """Execute `./hybridafd worker` on Apple Silicon."""
+    remote_quant = getattr(args, "remote_quant", None)
     if bool(getattr(args, "probe_only", False)):
+        if remote_quant is not None:
+            raise HybridAFDError("ERR_INVALID_ARGS", "A probe-only worker cannot supply expert checkpoint evidence.")
         return _run_probe_only_worker(
             args,
             mac_probe_fn=mac_probe_fn,
@@ -492,6 +496,23 @@ def run_worker_cmd(
     cat = catalog or Catalog.load()
     model = cat.get_model(model_arg)
     slug = model["slug"]
+    local_quant = model.get("quant_family")
+    if remote_quant is not None:
+        if (not expert_contract.supports_pair(slug, str(local_quant or ""), remote_quant)
+                or not getattr(args, "direct_hf", False) or getattr(args, "unsafe_no_auth", False)):
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"Dual-quant worker ({slug} -> {remote_quant}) requires a supported pair, --direct-hf, and authentication.",
+            )
+        # Keep conservative per-layer Mac estimates for the remote quant without mutating the shared catalog object.
+        remote_overrides: dict[str, Any] = {"quant_family": remote_quant, "fp4_mode": remote_quant}
+        if slug == "nemotron-3-super-120b-bf16" and remote_quant == "nvfp4":
+            remote_overrides["mac_per_layer_gib"] = 1.477
+        elif slug == "qwen4-35b-bf16" and remote_quant == "fp8":
+            remote_overrides["mac_per_layer_gib"] = 0.75
+        elif slug == "qwen4-35b-fp8" and remote_quant == "bf16":
+            remote_overrides["mac_per_layer_gib"] = 1.5
+        model = dict(model, **remote_overrides)
     _validate_direct_hf(model, bool(getattr(args, "direct_hf", False)))
     raw_local_layers = getattr(args, "local_layers", None)
     if raw_local_layers is None and lock_defaults.get("local_layers") is not None:
@@ -545,6 +566,10 @@ def run_worker_cmd(
         ep_world = int(lock_defaults["ep_world"])
     else:
         ep_world = int(ep_world_raw or 1)
+    if remote_quant is not None and (ep_world != 1 or rank1_local_layers is not None or not remote_layers):
+        raise HybridAFDError("ERR_INVALID_ARGS", "Dual-quant worker requires EP=1, symmetric GPU placement, and remote experts.")
+    if remote_quant is not None and gpus == 2 and slug != "nemotron-3-super-120b-bf16":
+        raise HybridAFDError("ERR_INVALID_ARGS", f"Dual-quant worker with --gpus 2 is not supported for {slug}.")
     ep_rank = int(getattr(args, "ep_rank", 0) or 0)
     link_topo_raw = getattr(args, "link_topology", None)
     if link_topo_raw is None and lock_defaults.get("link_topology") in VALID_LINK_TOPOLOGIES:
@@ -646,6 +671,23 @@ def run_worker_cmd(
     # 2. Weights check
     if weights_dir.exists():
         wval = validate_local_weights(weights_dir, model, "mac")
+        if remote_quant is not None:
+            rq_id = {"mxfp4": 0, "nvfp4": 1, "fp8": 2, "bf16": 3, "fp8_pt": 4}.get(remote_quant, 1)
+            _, _, spec = expert_contract.identity_with_spec(weights_dir, rq_id)
+            arch = model.get("architecture") or {}
+            exp_layers = arch.get("total_backbone_layers") or model.get("layers")
+            exp_experts = arch.get("num_experts")
+            exp_topk = arch.get("num_experts_per_tok")
+            exp_vocab = arch.get("vocab_size")
+            if ((exp_layers is not None and spec["num_layers"] != exp_layers)
+                    or (exp_experts is not None and spec["num_experts"] != exp_experts)
+                    or (exp_topk is not None and spec["topk"] is not None and spec["topk"] != exp_topk)
+                    or (exp_vocab is not None and spec["vocabulary"] != exp_vocab)):
+                raise HybridAFDError(
+                    "ERR_WEIGHTS_MISMATCH",
+                    f"Checkpoint geometry does not match {slug} (layers={spec['num_layers']}, experts={spec['num_experts']}, topk={spec['topk']}, vocab={spec['vocabulary']}).",
+                    fix=f"Point --weights at the full checkpoint matching {slug}.",
+                )
         checks.append({"check": "weights", "status": "PASS", "detail": f"{wval['shard_count']} shards ({wval['total_gib']:.1f} GiB)"})
     else:
         if not dry_run:
@@ -786,11 +828,17 @@ def run_worker_cmd(
         f"{tok_prefix}./hybridafd serve --model {slug} --weights {serve_weights} "
         f"{layer_flag}{gpus_flag}{drafter_flag} --worker {bind_ip}:{port}{topo_flag}"
     )
+    if remote_quant is not None:
+        serve_cmd += f" --remote-quant {remote_quant}"
 
     payload: dict[str, Any] = {
         "ok": True,
         "mode": "dry_run" if dry_run else "running",
         "model": slug,
+        "local_quant": local_quant,
+        "remote_quant": qfam,
+        "experimental": remote_quant is not None,
+        "dual_quant": remote_quant is not None,
         "local_layers": local_layers,
         "local_layer_mask": local_layer_mask,
         "rank1_local_layers": rank1_local_layers,

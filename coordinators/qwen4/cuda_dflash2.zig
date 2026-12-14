@@ -274,9 +274,11 @@ pub fn DFlash2(comptime C: type) type {
         cfg: DFlash2Config,
         target_vocab: usize,
         max_drafts: usize,
-        draft_graphs: [4]?C.graph.Exec = @splat(null),
-        draft_graph_logits_ptr: [4]u64 = @splat(0),
-        draft_graph_head_ptr: [4]u64 = @splat(0),
+        draft_graphs: [MAX_S]?C.graph.Exec = @splat(null),
+        draft_graph_logits_ptr: [MAX_S]u64 = @splat(0),
+        draft_graph_head_ptr: [MAX_S]u64 = @splat(0),
+        draft_graph_warmed: [MAX_S]bool = @splat(false),
+        draft_graph_disabled: [MAX_S]bool = @splat(false),
         tap_mode: i32,
         tap_shift: i32,
         log_rounds: u64,
@@ -1075,10 +1077,12 @@ pub fn DFlash2(comptime C: type) type {
             const logits = try scratch.take(M_masked, self.target_vocab, .bf16);
             const logits_ptr = logits.buffer.ptr + logits.offset;
 
-            // 4-5. Execute 5-layer DFlash2 body + lm_head + top16 + hproj (CUDA Graph for S=1).
-            const use_df_graph = S == 1 and gpu.use_cuda_graphs and !gpu.prof.active;
-            if (use_df_graph) {
-                const gi = S - 1;
+            // 4-5. Execute 5-layer DFlash2 body + lm_head + top16 + hproj (CUDA Graph for S=1..MAX_S).
+            // For S >= 2 (M >= 16), run one eager pass first so cuBLASLt heuristic plans are cached
+            // outside stream capture before capturing `draft_graphs[S - 1]`.
+            const gi = S - 1;
+            const use_df_graph = S >= 1 and S <= MAX_S and gpu.use_cuda_graphs and !gpu.prof.active and !self.draft_graph_disabled[gi];
+            if (use_df_graph and (S == 1 or self.draft_graph_warmed[gi])) {
                 if (self.draft_graphs[gi] != null and
                     self.draft_graph_logits_ptr[gi] == logits_ptr and
                     self.draft_graph_head_ptr[gi] == model.head.weight.ptr)
@@ -1090,28 +1094,58 @@ pub fn DFlash2(comptime C: type) type {
                         old_g.deinit();
                         self.draft_graphs[gi] = null;
                     }
-                    try C.graph.beginCapture(self.backend.stream, .thread_local);
-                    var capturing = true;
-                    errdefer if (capturing) {
-                        if (C.graph.endCapture(self.backend.stream)) |cg_abort| {
-                            var cg_mut = cg_abort;
-                            cg_mut.deinit();
-                        } else |_| {}
+                    const cap_ok: bool = cap_blk: {
+                        C.graph.beginCapture(self.backend.stream, .thread_local) catch |err| {
+                            std.log.warn("qwen4_dflash2: CUDA graph beginCapture failed for S={d} ({s}); using eager", .{ S, @errorName(err) });
+                            break :cap_blk false;
+                        };
+                        var capturing = true;
+                        errdefer if (capturing) {
+                            if (C.graph.endCapture(self.backend.stream)) |cg_abort| {
+                                var cg_mut = cg_abort;
+                                cg_mut.deinit();
+                            } else |_| {}
+                        };
+                        self.encodeDraftBody(gpu, model, logits, S) catch |err| {
+                            std.log.warn("qwen4_dflash2: CUDA graph encode failed for S={d} ({s}); using eager", .{ S, @errorName(err) });
+                            if (C.graph.endCapture(self.backend.stream)) |cg_abort| {
+                                var cg_mut = cg_abort;
+                                cg_mut.deinit();
+                            } else |_| {}
+                            capturing = false;
+                            break :cap_blk false;
+                        };
+                        var cg = C.graph.endCapture(self.backend.stream) catch |err| {
+                            capturing = false;
+                            std.log.warn("qwen4_dflash2: CUDA graph endCapture failed for S={d} ({s}); using eager", .{ S, @errorName(err) });
+                            break :cap_blk false;
+                        };
+                        capturing = false;
+                        defer cg.deinit();
+                        var exec = cg.instantiate() catch |err| {
+                            std.log.warn("qwen4_dflash2: CUDA graph instantiate failed for S={d} ({s}); using eager", .{ S, @errorName(err) });
+                            break :cap_blk false;
+                        };
+                        errdefer exec.deinit();
+                        exec.upload(self.backend.stream) catch |err| {
+                            exec.deinit();
+                            std.log.warn("qwen4_dflash2: CUDA graph upload failed for S={d} ({s}); using eager", .{ S, @errorName(err) });
+                            break :cap_blk false;
+                        };
+                        try exec.launchOn(self.backend.stream);
+                        self.draft_graphs[gi] = exec;
+                        self.draft_graph_logits_ptr[gi] = logits_ptr;
+                        self.draft_graph_head_ptr[gi] = model.head.weight.ptr;
+                        break :cap_blk true;
                     };
-                    try self.encodeDraftBody(gpu, model, logits, S);
-                    var cg = try C.graph.endCapture(self.backend.stream);
-                    capturing = false;
-                    defer cg.deinit();
-                    var exec = try cg.instantiate();
-                    errdefer exec.deinit();
-                    try exec.upload(self.backend.stream);
-                    try exec.launchOn(self.backend.stream);
-                    self.draft_graphs[gi] = exec;
-                    self.draft_graph_logits_ptr[gi] = logits_ptr;
-                    self.draft_graph_head_ptr[gi] = model.head.weight.ptr;
+                    if (!cap_ok) {
+                        self.draft_graph_disabled[gi] = true;
+                        try self.encodeDraftBody(gpu, model, logits, S);
+                    }
                 }
             } else {
                 try self.encodeDraftBody(gpu, model, logits, S);
+                if (S >= 2 and S <= MAX_S) self.draft_graph_warmed[gi] = true;
             }
 
             // 6. Download compact top-16 + hproj (~112 KiB max) and run host codebook path selector.

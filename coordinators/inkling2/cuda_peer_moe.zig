@@ -115,6 +115,13 @@ fn peerCheckpointBytes(ck: *const core.Checkpoint, peer_mask: u128) !usize {
     return total;
 }
 
+pub fn installRoutePlan(d: *const cuda.Driver, kernels: *modelopt.Kernels) !cuda.Module {
+    var plan_mod = try cuda.Module.load(d, @import("inkling_route_fatbin").bytes);
+    errdefer plan_mod.unload();
+    kernels.plan = try plan_mod.function("afd_inkling_route_plan");
+    return plan_mod;
+}
+
 pub const State = struct {
     gpa: std.mem.Allocator,
     d: *const cuda.Driver,
@@ -123,6 +130,7 @@ pub const State = struct {
     peer_ordinal: c_int,
     peer_stream: cuda.Stream,
     peer_kernels: modelopt.Kernels,
+    route_mod: cuda.Module,
     peer_api: ?PeerApi = null,
     p2p_enabled: bool = false,
     peer_mask: u128,
@@ -190,6 +198,8 @@ pub const State = struct {
         const sms: usize = @intCast(try peer_ctx.attribute(.multiprocessor_count));
         var peer_kernels = try modelopt.Kernels.load(d, sms);
         errdefer peer_kernels.unload();
+        var route_mod = try installRoutePlan(d, &peer_kernels);
+        errdefer route_mod.unload();
         var peer_stream = try cuda.Stream.init(d, true);
         errdefer peer_stream.deinit();
 
@@ -249,6 +259,7 @@ pub const State = struct {
             .peer_ordinal = ordinal,
             .peer_stream = peer_stream,
             .peer_kernels = peer_kernels,
+            .route_mod = route_mod,
             .peer_api = peer_api,
             .p2p_enabled = p2p_ok,
             .peer_mask = peer_mask,
@@ -290,6 +301,7 @@ pub const State = struct {
         self.arena.free();
         self.peer_stream.deinit();
         self.peer_kernels.unload();
+        self.route_mod.unload();
         self.peer_ctx.deinit();
         self.primary_ctx.makeCurrent() catch {};
         if (self.peer_api) |*pa| pa.deinit();

@@ -128,8 +128,8 @@ jobs:
           python3 -m unittest tests.test_hf_direct_loader_parity -v
           zig test -lc coordinators/common/stats_http.zig
           zig test -lc -OReleaseFast coordinators/common/stats_http.zig
-          zig test -lc coordinators/common/afd_client.zig
-          zig test -lc -OReleaseFast coordinators/common/afd_client.zig
+          zig test -lc coordinators/common/afd_client_test.zig
+          zig test -lc -OReleaseFast coordinators/common/afd_client_test.zig
           if [[ -f metal/qwen4_hf_loader.zig ]]; then
             zig test -lc metal/qwen4_hf_loader.zig
             zig test -lc -OReleaseFast metal/qwen4_hf_loader.zig
@@ -138,7 +138,7 @@ jobs:
       - name: Zig syntax check on all coordinators & Metal workers
         run: |
           set -euo pipefail
-          for f in coordinators/*/*.zig metal/*.zig metal/common/*.zig; do
+          for f in coordinators/*/*.zig metal/*.zig metal/common/*.zig metal/worker/*.zig; do
             zig ast-check "$f"
           done
 
@@ -201,7 +201,7 @@ jobs:
           set -euo pipefail
           ./hybridafd --help-json > /dev/null
           set +e
-          python3 bench/validate_receipts.py benchmarks/receipts --include-baselines
+          python3 bench/validate_receipts.py benchmarks/receipts --include-baselines --check-fingerprints
           VR_RC=$?
           set -e
           if [[ "${VR_RC}" -ne 0 && "${VR_RC}" -ne 2 ]]; then

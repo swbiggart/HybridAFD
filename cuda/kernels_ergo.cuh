@@ -579,6 +579,14 @@ __global__ __launch_bounds__(128) void ergo_attn_decode_swa_kernel(
 }
 
 // Global NoPE Split-KV FlashDecoding Stage 1 (GQA-grouped per KV head: 8x less GDDR7 K/V traffic at 1M ctx!)
+// Match each token's single-request partition, independent of other slots.
+// The longest position only determines the launch grid and scratch stride.
+__host__ __device__ constexpr uint32_t kv_splits_at(uint32_t pos) {
+    if (pos < 1024u) return 1u;
+    const uint32_t count = 1u + (pos - 1u) / 512u;
+    return count < MAX_KV_SPLITS ? count : MAX_KV_SPLITS;
+}
+
 // Grid: dim3(num_splits, Hkv, R), Block: 128 threads (4 warps).
 // Each block loads K and V once per KV head `kh` and updates all `gqa = Hq / Hkv` (<= 8) query heads in registers.
 __global__ __launch_bounds__(128) void ergo_attn_decode_global_split_kernel(
@@ -590,7 +598,7 @@ __global__ __launch_bounds__(128) void ergo_attn_decode_global_split_kernel(
         float* __restrict__ part_o,  // [R, Hq, num_splits, 128]
         float* __restrict__ part_m,  // [R, Hq, num_splits]
         float* __restrict__ part_l,  // [R, Hq, num_splits]
-        uint16_t* __restrict__ O_direct, // used directly when num_splits == 1
+        uint16_t* __restrict__ O_direct, // used directly for every row with one split
         uint32_t R, uint32_t Hq, uint32_t Hkv, uint32_t num_splits, float scale,
         const int32_t* __restrict__ page_table = nullptr,
         uint32_t max_pages = 0u) {
@@ -611,12 +619,14 @@ __global__ __launch_bounds__(128) void ergo_attn_decode_global_split_kernel(
     const int32_t qpos = pos_arr[r];
     if (qpos < 0) return;
     const uint32_t k_total = (uint32_t)qpos + 1u;
-    const uint32_t chunk = (k_total + num_splits - 1u) / num_splits;
+    const uint32_t row_splits = kv_splits_at((uint32_t)qpos);
+    if (sp >= row_splits) return;
+    const uint32_t chunk = (k_total + row_splits - 1u) / row_splits;
     const uint32_t k_beg = min(sp * chunk, k_total);
     const uint32_t k_end = min(k_beg + chunk, k_total);
 
     if (k_beg >= k_end) {
-        if (num_splits > 1u) {
+        if (row_splits > 1u) {
             for (uint32_t gi = 0u; gi < gqa; ++gi) {
                 const uint32_t h = h_base + gi;
                 const size_t sp_idx = ((size_t)r * Hq + h) * num_splits + sp;
@@ -722,7 +732,7 @@ __global__ __launch_bounds__(128) void ergo_attn_decode_global_split_kernel(
         }
 
         const uint32_t h = h_base + gi;
-        if (num_splits == 1u) {
+        if (row_splits == 1u) {
             O_direct[((size_t)r * Hq + h) * 128u + tid] = f_to_bf16((l_all > 0.0f) ? (o_val / l_all) : 0.0f);
         } else {
             const size_t sp_idx = ((size_t)r * Hq + h) * num_splits + sp;
@@ -740,22 +750,26 @@ __global__ __launch_bounds__(128) void ergo_attn_decode_global_reduce_kernel(
         const float* __restrict__ part_m,
         const float* __restrict__ part_l,
         uint16_t* __restrict__ O,
-        uint32_t R, uint32_t Hq, uint32_t num_splits) {
+        uint32_t R, uint32_t Hq, uint32_t num_splits,
+        const int32_t* __restrict__ pos_arr) {
     const uint32_t h = blockIdx.x;
     const uint32_t r = blockIdx.y;
     const uint32_t d = threadIdx.x; // 0..127
     if (h >= Hq || r >= R) return;
 
+    if (pos_arr[r] < 0) return;
+    const uint32_t row_splits = kv_splits_at((uint32_t)pos_arr[r]);
+    if (row_splits == 1u) return;  // Written directly by the split kernel.
     const size_t base = ((size_t)r * Hq + h) * num_splits;
     float m_all = -INFINITY;
-    for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+    for (uint32_t sp = 0u; sp < row_splits; ++sp) {
         if (part_l[base + sp] > 0.0f) {
             m_all = fmaxf(m_all, part_m[base + sp]);
         }
     }
     float l_all = 0.0f;
     float o_val = 0.0f;
-    for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+    for (uint32_t sp = 0u; sp < row_splits; ++sp) {
         const float lp = part_l[base + sp];
         if (lp > 0.0f) {
             const float fac = expf(part_m[base + sp] - m_all);

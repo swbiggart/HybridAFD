@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 from cli.catalog import Catalog, REPO_ROOT
 from cli.download_cmd import (
-    REQUIRED_META_INCLUDES,
     resolve_role_shards_from_index,
     run_download_cmd,
     write_filtered_index,
@@ -29,7 +28,6 @@ from cli.plan_cmd import PROVEN_PRESETS, _active_presets, run_plan_cmd
 from cli.serve_cmd import (
     AFD_PROTO_VERSION,
     AFD_WIRE_MAGIC,
-    AFD_WIRE_MAGIC_EP_EXT,
     AFD_OP_HELLO,
     AFD_OP_MODEL_INFO,
     AFD_OP_PING,
@@ -57,8 +55,8 @@ def _make_fake_dsv41_gpu_weights(root: Path, *, local_layers: int = 20) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v41", "num_hidden_layers": 40}), encoding="utf-8")
     (root / "model-top.safetensors").write_bytes(b"0" * 64)
-    for l in range(local_layers):
-        (root / f"model-layer-{l:02d}.safetensors").write_bytes(b"0" * 64)
+    for layer_idx in range(local_layers):
+        (root / f"model-layer-{layer_idx:02d}.safetensors").write_bytes(b"0" * 64)
     (root / "model-upper-nonrouted.safetensors").write_bytes(b"0" * 64)
     (root / "engram-token-map.bin").write_bytes(b"0" * 16)
     (root / "engram-l1-r0of1.bin").write_bytes(b"0" * 16)
@@ -73,27 +71,27 @@ def _make_realistic_index(family: str) -> dict:
         total = 48
         wmap["model.embed_tokens.weight"] = f"model-00001-of-{total:05d}.safetensors"
         wmap["lm_head.weight"] = f"model-00048-of-{total:05d}.safetensors"
-        for l in range(40):
-            s_attn = f"model-{l + 2:05d}-of-{total:05d}.safetensors"
-            wmap[f"model.layers.{l}.self_attn.wq_a.weight"] = s_attn
-            wmap[f"model.layers.{l}.mlp.shared_experts.w1.weight"] = s_attn
-            s_exp = f"model-{l + 8:05d}-of-{total:05d}.safetensors" if l >= 20 else s_attn
-            wmap[f"model.layers.{l}.mlp.experts.0.gate_proj.weight"] = s_exp
-            wmap[f"model.layers.{l}.mlp.experts.383.down_proj.weight"] = s_exp
+        for layer_idx in range(40):
+            s_attn = f"model-{layer_idx + 2:05d}-of-{total:05d}.safetensors"
+            wmap[f"model.layers.{layer_idx}.self_attn.wq_a.weight"] = s_attn
+            wmap[f"model.layers.{layer_idx}.mlp.shared_experts.w1.weight"] = s_attn
+            s_exp = f"model-{layer_idx + 8:05d}-of-{total:05d}.safetensors" if layer_idx >= 20 else s_attn
+            wmap[f"model.layers.{layer_idx}.mlp.experts.0.gate_proj.weight"] = s_exp
+            wmap[f"model.layers.{layer_idx}.mlp.experts.383.down_proj.weight"] = s_exp
         return {"metadata": {"total_size": int(475.0 * (1024 ** 3))}, "weight_map": wmap}
 
     if family == "minimax-m3-nvfp4":
         total = 88
         wmap["model.embed_tokens.weight"] = f"model-00001-of-{total:05d}.safetensors"
         wmap["lm_head.weight"] = f"model-00088-of-{total:05d}.safetensors"
-        for l in range(60):
-            s_attn = f"model-{min(l + 2, 20):05d}-of-{total:05d}.safetensors"
-            wmap[f"model.layers.{l}.self_attn.q_proj.weight"] = s_attn
-            if l >= 3:
-                wmap[f"model.layers.{l}.block_sparse_moe.gate.weight"] = s_attn
-                s_exp = f"model-{21 + l:05d}-of-{total:05d}.safetensors"
-                wmap[f"model.layers.{l}.block_sparse_moe.experts.0.w1.weight"] = s_exp
-                wmap[f"model.layers.{l}.block_sparse_moe.experts.127.w2.weight"] = s_exp
+        for layer_idx in range(60):
+            s_attn = f"model-{min(layer_idx + 2, 20):05d}-of-{total:05d}.safetensors"
+            wmap[f"model.layers.{layer_idx}.self_attn.q_proj.weight"] = s_attn
+            if layer_idx >= 3:
+                wmap[f"model.layers.{layer_idx}.block_sparse_moe.gate.weight"] = s_attn
+                s_exp = f"model-{21 + layer_idx:05d}-of-{total:05d}.safetensors"
+                wmap[f"model.layers.{layer_idx}.block_sparse_moe.experts.0.w1.weight"] = s_exp
+                wmap[f"model.layers.{layer_idx}.block_sparse_moe.experts.127.w2.weight"] = s_exp
         return {"metadata": {"total_size": int(232.9 * (1024 ** 3))}, "weight_map": wmap}
 
     if family == "nemotron-3-super-120b-nvfp4":
@@ -101,30 +99,30 @@ def _make_realistic_index(family: str) -> dict:
         wmap["backbone.embeddings.weight"] = f"model-00001-of-{total:05d}.safetensors"
         wmap["lm_head.weight"] = f"model-00017-of-{total:05d}.safetensors"
         pat = "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*EMEMEMEME"
-        for l, ch in enumerate(pat):
+        for layer_idx, ch in enumerate(pat):
             if ch == "E":
                 # Spread MoE layers cleanly across shards 2..16
-                shard_idx = 2 + (l * 15) // 88
+                shard_idx = 2 + (layer_idx * 15) // 88
                 s_exp = f"model-{shard_idx:05d}-of-{total:05d}.safetensors"
-                wmap[f"backbone.layers.{l}.mixer.gate.weight"] = f"model-00001-of-{total:05d}.safetensors"
-                wmap[f"backbone.layers.{l}.mixer.shared_experts.up_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
-                wmap[f"backbone.layers.{l}.mixer.experts.0.up_proj.weight"] = s_exp
-                wmap[f"backbone.layers.{l}.mixer.experts.511.down_proj.weight"] = s_exp
+                wmap[f"backbone.layers.{layer_idx}.mixer.gate.weight"] = f"model-00001-of-{total:05d}.safetensors"
+                wmap[f"backbone.layers.{layer_idx}.mixer.shared_experts.up_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
+                wmap[f"backbone.layers.{layer_idx}.mixer.experts.0.up_proj.weight"] = s_exp
+                wmap[f"backbone.layers.{layer_idx}.mixer.experts.511.down_proj.weight"] = s_exp
             else:
-                wmap[f"backbone.layers.{l}.mixer.in_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
+                wmap[f"backbone.layers.{layer_idx}.mixer.in_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
         return {"metadata": {"total_size": int(75.0 * (1024 ** 3))}, "weight_map": wmap}
 
     if family == "qwen35-122b-q8":
         total = 26
         wmap["language_model.model.embed_tokens.weight"] = f"model-00001-of-{total:05d}.safetensors"
         wmap["language_model.lm_head.weight"] = f"model-00026-of-{total:05d}.safetensors"
-        for l in range(48):
-            shard_idx = 1 + (l * 24) // 48
+        for layer_idx in range(48):
+            shard_idx = 1 + (layer_idx * 24) // 48
             s_layer = f"model-{shard_idx:05d}-of-{total:05d}.safetensors"
-            wmap[f"language_model.model.layers.{l}.self_attn.q_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
-            wmap[f"language_model.model.layers.{l}.mlp.shared_expert.gate_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
-            wmap[f"language_model.model.layers.{l}.mlp.switch_mlp.gate_proj.weight"] = s_layer
-            wmap[f"language_model.model.layers.{l}.mlp.switch_mlp.down_proj.weight"] = s_layer
+            wmap[f"language_model.model.layers.{layer_idx}.self_attn.q_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
+            wmap[f"language_model.model.layers.{layer_idx}.mlp.shared_expert.gate_proj.weight"] = f"model-00001-of-{total:05d}.safetensors"
+            wmap[f"language_model.model.layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight"] = s_layer
+            wmap[f"language_model.model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"] = s_layer
         return {"metadata": {"total_size": int(121.7 * (1024 ** 3))}, "weight_map": wmap}
 
     raise ValueError(family)
@@ -194,7 +192,7 @@ class _MockAfdWorkerServer:
                         if not ok:
                             break
                     elif op == AFD_OP_MODEL_INFO and authed:
-                        body = struct.pack(MODEL_INFO_FMT, 6144, 3072, 128, 4, self.total_layers, 1, 0x1F, AFD_PROTO_VERSION)
+                        body = struct.pack(MODEL_INFO_FMT, 4096, 2048, 256, 8, self.total_layers, 0, 0x1F, AFD_PROTO_VERSION)
                         conn.sendall(struct.pack(HDR_FMT, self.magic, AFD_OP_MODEL_INFO, 0, seq, len(body)) + body)
                     elif op == AFD_OP_PING and authed:
                         if self.delay_s > 0:
@@ -231,18 +229,21 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertEqual(len(exit_codes), len(set(exit_codes)), f"duplicate exit codes in error_codes: {codes}")
 
     def test_plan_offline_presets_and_measured_vs_estimated_vs_unmeasured(self) -> None:
-        # Receipt-backed preset -> measured
-        res = run_plan_cmd(SimpleNamespace(preset="2x-rtx6000-2mac-tb5-dsv41", list_presets=False))
+        # The historical export contains only the TP=1 preset.
+        single = set(PROVEN_PRESETS) == {"1x-rtx5090-512g-dsv41"}
+        preset = "1x-rtx5090-512g-dsv41" if single else "2x-rtx6000-2mac-tb5-dsv41"
+        data = json.loads((REPO_ROOT / PROVEN_PRESETS[preset].receipt).read_text(encoding="utf-8"))
+        res = run_plan_cmd(SimpleNamespace(preset=preset, list_presets=False))
         self.assertTrue(res["ok"])
-        self.assertEqual(res["selected"]["split"]["local_layers"], 22)
+        self.assertEqual(res["selected"]["split"]["local_layers"], 0 if single else 22)
         self.assertEqual(res["selected"]["performance"]["source"], "measured")
-        self.assertEqual(res["selected"]["performance"]["tok_s"], 152.5)
+        self.assertEqual(res["selected"]["performance"]["tok_s"], round(data["metrics"]["c1"]["pooled_tok_s"], 1))
         self.assertEqual(res["selected"]["wire_format"], "bf16")
 
         # Unmeasured context/slots exceeding receipt envelope -> estimated (NEVER "measured"!)
         res_est = run_plan_cmd(
             SimpleNamespace(
-                preset="2x-rtx6000-2mac-tb5-dsv41",
+                preset=preset,
                 list_presets=False,
                 context=196608,
                 slots=16,
@@ -293,7 +294,7 @@ class TestHybridAFDCLI(unittest.TestCase):
             self.assertTrue(res_mm["ok"])
             self.assertEqual(res_mm["selected"]["split"]["local_layers"], 17)
             self.assertEqual(res_mm["selected"]["performance"]["source"], "measured")
-            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 42.3)
+            self.assertEqual(res_mm["selected"]["performance"]["tok_s"], 55.8)
 
     def test_download_index_driven_all_4_launch_models_and_zero_shard_hard_fail(self) -> None:
         cat = Catalog.load()
@@ -620,7 +621,11 @@ class TestHybridAFDCLI(unittest.TestCase):
             srv.stop()
 
     def test_monitor_replay_and_serve_default_ports(self) -> None:
-        receipt = REPO_ROOT / "benchmarks" / "receipts" / "workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json"
+        single = set(PROVEN_PRESETS) == {"1x-rtx5090-512g-dsv41"}
+        receipt = REPO_ROOT / "benchmarks" / "receipts" / (
+            "sim5090_deepseek_v41_flash_tp1.json" if single else "workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json"
+        )
+        rows = json.loads(receipt.read_text(encoding="utf-8"))["metrics"]["concurrency"]
         res = run_monitor_cmd(
             SimpleNamespace(
                 replay=str(receipt),
@@ -634,7 +639,7 @@ class TestHybridAFDCLI(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "replay")
-        self.assertAlmostEqual(res["tok_s"], 395.6, places=1)
+        self.assertEqual(res["tok_s"], max(row["agg_tok_s"] for row in rows))
 
         with tempfile.TemporaryDirectory() as td:
             wdir = _make_fake_dsv41_gpu_weights(Path(td) / "dsv41", local_layers=20)
@@ -1392,8 +1397,8 @@ class TestHybridAFDCLI(unittest.TestCase):
             all_shards_idx = {
                 "metadata": {"total_size": int(475.0 * (1024 ** 3))},
                 "weight_map": {
-                    f"model.layers.{l}.mlp.experts.0.gate_proj.weight": f"model-{1 + l // 14:05d}-of-00003.safetensors"
-                    for l in range(40)
+                    f"model.layers.{layer_idx}.mlp.experts.0.gate_proj.weight": f"model-{1 + layer_idx // 14:05d}-of-00003.safetensors"
+                    for layer_idx in range(40)
                 },
             }
             out_restore = Path(td) / "dsv41-restore"
@@ -2228,14 +2233,16 @@ class TestHybridAFDCLI(unittest.TestCase):
             fake_rank1 = Path(td) / "hybridafd-dsv41-rank1"
             fake_coord.write_bytes(b"#!/bin/sh\n")
             fake_rank1.write_bytes(b"#!/bin/sh\n")
-            spark_probe = lambda: {
-                "driver_ok": True,
-                "gpus": 1,
-                "total_vram_gib": 121.7,
-                "arch": "sm_121",
-                "names": ["NVIDIA GB10"],
-                "link_gbps": 2.5,
-            }
+
+            def spark_probe():
+                return {
+                    "driver_ok": True,
+                    "gpus": 1,
+                    "total_vram_gib": 121.7,
+                    "arch": "sm_121",
+                    "names": ["NVIDIA GB10"],
+                    "link_gbps": 2.5,
+                }
 
             # Rank 1 requires auth token when --tp-master is non-loopback
             r1_no_tok = parser.parse_args([
@@ -2379,7 +2386,9 @@ class TestHybridAFDCLI(unittest.TestCase):
         self.assertEqual(miss_intel.exception.code, "ERR_NON_INTERACTIVE_MISSING_ARG")
 
         # P2-13: Insufficient disk space raises ERR_DISK_SPACE (exit 24)
-        fake_du = lambda _p: SimpleNamespace(total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3)
+        def fake_du(_p):
+            return SimpleNamespace(total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3)
+
         with self.assertRaises(HybridAFDError) as low_disk:
             check_disk_space_gib(Path("/tmp"), 50.0, disk_usage_fn=fake_du)
         self.assertEqual(low_disk.exception.code, "ERR_DISK_SPACE")
@@ -2440,6 +2449,603 @@ class TestHybridAFDCLI(unittest.TestCase):
         expected = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
         self.assertEqual(CLI_VERSION, expected)
         self.assertEqual(help_json_payload()["version"], expected)
+
+    def test_standalone_single_gpu_bf16_fp8_sandwich_flags(self) -> None:
+        from unittest import mock
+
+        if not any(m.get("slug") == "qwen4-35b-bf16" for m in Catalog.load().models):
+            self.skipTest("qwen4-35b-bf16 not shipped in this release projection")
+
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            bf16_dir = _make_fake_weights(Path(td) / "qwen4_bf16")
+            fp8_dir = _make_fake_weights(Path(td) / "qwen4_fp8")
+            fake_bin = Path(td) / "hybridafd-server"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+
+            ns = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "qwen4-35b-bf16",
+                    "--weights",
+                    str(bf16_dir),
+                    "--fp8-weights",
+                    str(fp8_dir),
+                    "--local-layer-mask",
+                    "0-1,3-5,7,9-10",
+                    "--standalone",
+                    "--binary",
+                    str(fake_bin),
+                    "--dry-run",
+                ]
+            )
+            with mock.patch("platform.system", return_value="Linux"):
+                res = run_serve_cmd(
+                    ns,
+                    gpu_probe_fn=lambda: {
+                        "driver_ok": True,
+                        "gpus": 1,
+                        "total_vram_gib": 96.0,
+                        "arch": "sm_120",
+                        "names": ["RTX PRO 6000"],
+                        "link_gbps": 100.0,
+                    },
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["env"]["AFD_LOCAL_FP8_WEIGHTS_DIR"], str(fp8_dir))
+            self.assertEqual(res["env"]["AFD_LOCAL_LAYER_MASK"], "0x6bb")
+            self.assertEqual(res["env"]["AFD_REMOTE_QUANT"], "fp8")
+            self.assertIn("AFD_LOCAL_LAYERS", res["env_unset"])
+
+            # Reject --fp8-weights without --standalone
+            ns_split = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "qwen4-35b-bf16",
+                    "--weights",
+                    str(bf16_dir),
+                    "--fp8-weights",
+                    str(fp8_dir),
+                    "--local-layers",
+                    "8",
+                    "--worker",
+                    "127.0.0.1:29950",
+                    "--binary",
+                    str(fake_bin),
+                    "--skip-worker-probe",
+                    "--dry-run",
+                ]
+            )
+            with mock.patch("platform.system", return_value="Linux"):
+                with self.assertRaises(HybridAFDError) as err_split:
+                    run_serve_cmd(
+                        ns_split,
+                        gpu_probe_fn=lambda: {
+                            "driver_ok": True,
+                            "gpus": 1,
+                            "total_vram_gib": 96.0,
+                            "arch": "sm_120",
+                            "names": ["RTX PRO 6000"],
+                            "link_gbps": 100.0,
+                        },
+                    )
+            self.assertEqual(err_split.exception.code, "ERR_INVALID_ARGS")
+
+            # Reject --fp8-weights on non-qwen4-35b-bf16 model
+            ns_wrong_model = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "qwen4-35b-fp8",
+                    "--weights",
+                    str(fp8_dir),
+                    "--fp8-weights",
+                    str(fp8_dir),
+                    "--local-layers",
+                    "8",
+                    "--standalone",
+                    "--binary",
+                    str(fake_bin),
+                    "--dry-run",
+                ]
+            )
+            with mock.patch("platform.system", return_value="Linux"):
+                with self.assertRaises(HybridAFDError) as err_model:
+                    run_serve_cmd(
+                        ns_wrong_model,
+                        gpu_probe_fn=lambda: {
+                            "driver_ok": True,
+                            "gpus": 1,
+                            "total_vram_gib": 96.0,
+                            "arch": "sm_120",
+                            "names": ["RTX PRO 6000"],
+                            "link_gbps": 100.0,
+                        },
+                    )
+            self.assertEqual(err_model.exception.code, "ERR_UNSUPPORTED_MODEL")
+
+            # Reject --fp8-weights on macOS standalone
+            with mock.patch("platform.system", return_value="Darwin"):
+                with self.assertRaises(HybridAFDError) as err_mac:
+                    run_serve_cmd(
+                        ns,
+                        mac_probe_fn=lambda: {
+                            "os": "Darwin",
+                            "arch": "arm64",
+                            "ram_gib": 128.0,
+                            "wired_limit_mb": 0,
+                            "swap_used_mb": 0.0,
+                            "chip_slug": "apple_m5_max",
+                        },
+                    )
+            self.assertEqual(err_mac.exception.code, "ERR_UNSUPPORTED_MODEL")
+
+
+class TestServeDeclarativeCapabilities(unittest.TestCase):
+    """Verify every migrated serve capability across all catalog models and synthetic fallbacks."""
+
+    def test_every_catalog_model_declares_and_matches_capabilities(self) -> None:
+        from unittest import mock
+        from cli.ports import DEFAULT_WORKER_PORT
+        from cli.serve_cmd import (
+            AFD_WIRE_MAGIC,
+            AFD_WIRE_MAGIC_AFFINE,
+            AFD_WIRE_MAGIC_EP_EXT,
+            _wire_magic_for_model,
+            format_serve_human,
+            resolve_coordinator_binary,
+        )
+
+        cat = Catalog.load()
+        parser = build_parser()
+        fake_gpu_1 = {
+            "driver_ok": True,
+            "gpus": 1,
+            "total_vram_gib": 96.0,
+            "arch": "sm_120",
+            "names": ["RTX PRO 6000"],
+            "link_gbps": 100.0,
+        }
+        fake_gpu_2 = {
+            "driver_ok": True,
+            "gpus": 2,
+            "total_vram_gib": 192.0,
+            "arch": "sm_120",
+            "names": ["RTX PRO 6000", "RTX PRO 6000"],
+            "link_gbps": 100.0,
+        }
+
+        expected_magic = {
+            "deepseek-v41-flash": AFD_WIRE_MAGIC,
+            "minimax-m3-nvfp4": AFD_WIRE_MAGIC_EP_EXT,
+            "nemotron-3-super-120b-nvfp4": AFD_WIRE_MAGIC_EP_EXT,
+            "qwen4-35b-fp8": AFD_WIRE_MAGIC_EP_EXT,
+            "qwen4-35b-bf16": AFD_WIRE_MAGIC_EP_EXT,
+            "inkling2-mini-nvfp4": AFD_WIRE_MAGIC,
+            "inkling2-small-nvfp4": AFD_WIRE_MAGIC,
+            "ergo-1.1t-mxfp4": AFD_WIRE_MAGIC,
+            "hy4-flash-fp8": AFD_WIRE_MAGIC_EP_EXT,
+        }
+        expected_binary = {
+            "deepseek-v41-flash": "hybridafd-dsv41-server",
+            "ergo-1.1t-mxfp4": "hybridafd-ergo-server",
+        }
+        expected_tuning_slugs = {"deepseek-v41-flash", "qwen4-35b-bf16", "qwen4-35b-fp8"}
+        single_gpu_slugs = {
+            "qwen4-35b-fp8",
+            "qwen4-35b-bf16",
+            "hy4-flash-fp8",
+        }
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HYBRIDAFD_TUNING_JSON", None)
+            os.environ.pop("AFD_ENGRAM_OFFLOAD", None)
+            for model in cat.models:
+                slug = model["slug"]
+                with self.subTest(slug=slug):
+                    caps = model.get("capabilities")
+                    self.assertIsInstance(caps, dict, f"{slug} missing declarative capabilities")
+                    if slug in expected_magic:
+                        self.assertEqual(_wire_magic_for_model(model), expected_magic[slug])
+                    else:
+                        self.assertIn(_wire_magic_for_model(model), (AFD_WIRE_MAGIC, AFD_WIRE_MAGIC_AFFINE, AFD_WIRE_MAGIC_EP_EXT))
+                    self.assertEqual(
+                        resolve_coordinator_binary(model).name,
+                        expected_binary.get(slug, "hybridafd-server"),
+                    )
+
+                    ns = parser.parse_args(
+                        [
+                            "serve",
+                            "--model",
+                            slug,
+                            "--weights",
+                            "/tmp/nonexistent-weights-cap-test",
+                            "--local-layers",
+                            str(model.get("min_local_layers", 0)),
+                            "--worker",
+                            "127.0.0.1",
+                            "--skip-worker-probe",
+                            "--dry-run",
+                        ]
+                    )
+                    gpu = (
+                        fake_gpu_2
+                        if caps.get("default_gpus", 1) == 2
+                        else {**fake_gpu_1, "total_vram_gib": max(96.0, float(model.get("min_rtx_gib") or 96.0) + 64.0)}
+                    )
+                    res = run_serve_cmd(ns, catalog=cat, gpu_probe_fn=lambda g=gpu: g)
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["gpus"], 2 if slug == "deepseek-v41-flash" else 1)
+                    exp_port = 29951 if slug == "minimax-m3-nvfp4" else DEFAULT_WORKER_PORT
+                    self.assertEqual(res["worker"], f"127.0.0.1:{exp_port}")
+
+                    if slug in expected_tuning_slugs:
+                        self.assertIn("sm_120_mxfp4.json", res["env"].get("HYBRIDAFD_TUNING_JSON", ""))
+                    else:
+                        self.assertNotIn("HYBRIDAFD_TUNING_JSON", res["env"])
+
+                    if slug == "deepseek-v41-flash":
+                        self.assertIsNotNone(res["stats_port"])
+                        self.assertIn("AFD_PEER_HOST", res["env"])
+                        self.assertEqual(res["env"]["AFD_ENGRAM_OFFLOAD"], "auto")
+                        self.assertEqual(res["dspark_block"], 7)
+                        self.assertEqual(res["dspark_policy"], "adaptive")
+                        self.assertIn("telemetry sidecar", format_serve_human(res))
+                        self.assertEqual(
+                            resolve_coordinator_binary(model, rank1=True).name,
+                            "hybridafd-dsv41-rank1",
+                        )
+                    elif slug == "ergo-1.1t-mxfp4":
+                        self.assertIsNone(res["stats_port"])
+                        self.assertIn("AFD_PEER_HOST", res["env"])
+                        self.assertEqual(res["env"]["AFD_DSPARK_BLOCK"], "8")
+                        self.assertEqual(res["env"]["AFD_DSPARK_POLICY"], "adaptive")
+                        self.assertEqual(res["dspark_block"], 8)
+                        self.assertEqual(res["dspark_policy"], "adaptive")
+                    else:
+                        self.assertIsNone(res["stats_port"])
+                        self.assertIn("TF_AFD_REMOTE", res["env"])
+
+                    if slug == "minimax-m3-nvfp4":
+                        self.assertEqual(res["env"]["TF_MINIMAX_HOST_SNAPS"], "1")
+                    if slug.startswith("inkling2-"):
+                        self.assertEqual(res["env"]["TF_INKLING2_HOST_SNAPS"], "1")
+                        self.assertEqual(res["env"]["TF_AFD_ALLOW_REMOTE_MXFP8"], "1")
+                    if slug in ("qwen4-35b-fp8", "qwen4-35b-bf16"):
+                        self.assertEqual(res["env"]["AFD_WORKER"], f"127.0.0.1:{DEFAULT_WORKER_PORT}")
+                        self.assertEqual(res["env"]["AFD_PLE_OFFLOAD"], "auto")
+                    if slug == "hy4-flash-fp8":
+                        self.assertEqual(res["env"]["AFD_ENGRAM_OFFLOAD"], "auto")
+                    for ek, ev in (caps.get("default_env") or {}).items():
+                        self.assertEqual(res["env"].get(ek), ev)
+
+                    # Single-GPU-only models reject --gpus 2 cleanly
+                    if slug in single_gpu_slugs or caps.get("max_gpus") == 1:
+                        ns_tp2 = parser.parse_args(
+                            [
+                                "serve",
+                                "--model",
+                                slug,
+                                "--weights",
+                                "/tmp/nonexistent-weights-cap-test",
+                                "--local-layers",
+                                str(model.get("min_local_layers", 0)),
+                                "--gpus",
+                                "2",
+                                "--worker",
+                                "127.0.0.1:29950",
+                                "--skip-worker-probe",
+                                "--dry-run",
+                            ]
+                        )
+                        with self.assertRaises(HybridAFDError) as err_tp2:
+                            run_serve_cmd(ns_tp2, catalog=cat, gpu_probe_fn=lambda: fake_gpu_2)
+                        self.assertEqual(err_tp2.exception.code, "ERR_INVALID_ARGS")
+
+    def test_nemotron_nvfp4_vs_bf16_and_multirank_env_capabilities(self) -> None:
+        cat = Catalog.load()
+        active_slugs = {m["slug"] for m in cat.models}
+        parser = build_parser()
+        fake_gpu_2 = {
+            "driver_ok": True,
+            "gpus": 2,
+            "total_vram_gib": 192.0,
+            "arch": "sm_120",
+            "names": ["RTX PRO 6000", "RTX PRO 6000"],
+            "link_gbps": 100.0,
+        }
+
+        # Nemotron NVFP4 supports asymmetric --rank1-local-layers + TF_NEMOTRON_* multi-rank env
+        if "nemotron-3-super-120b-nvfp4" in active_slugs:
+            ns_nv = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "nemotron-3-super-120b-nvfp4",
+                    "--weights",
+                    "/tmp/nonexistent-nemo-nvfp4",
+                    "--local-layers",
+                    "20",
+                    "--rank1-local-layers",
+                    "40",
+                    "--gpus",
+                    "2",
+                    "--worker",
+                    "127.0.0.1:29950",
+                    "--skip-worker-probe",
+                    "--dry-run",
+                ]
+            )
+            res_nv = run_serve_cmd(ns_nv, catalog=cat, gpu_probe_fn=lambda: fake_gpu_2)
+            self.assertTrue(res_nv["ok"] and res_nv["multi_rank"])
+            self.assertEqual(res_nv["env"]["TF_NEMOTRON_WORLD"], "2")
+            self.assertEqual(res_nv["env"]["TF_AFD_RANK1_LOCAL_LAYERS"], "40")
+            self.assertEqual(res_nv["rank0_env"]["TF_NEMOTRON_RANK"], "0")
+            self.assertEqual(res_nv["rank1_env"]["TF_NEMOTRON_RANK"], "1")
+
+        # MiniMax-M3 uses TF_MINIMAX_* rank prefix
+        if "minimax-m3-nvfp4" in active_slugs:
+            ns_mm = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "minimax-m3-nvfp4",
+                    "--weights",
+                    "/tmp/nonexistent-mm3",
+                    "--local-layers",
+                    "20",
+                    "--gpus",
+                    "2",
+                    "--worker",
+                    "127.0.0.1",
+                    "--skip-worker-probe",
+                    "--dry-run",
+                ]
+            )
+            res_mm = run_serve_cmd(ns_mm, catalog=cat, gpu_probe_fn=lambda: fake_gpu_2)
+            self.assertTrue(res_mm["ok"] and res_mm["multi_rank"])
+            self.assertEqual(res_mm["worker"], "127.0.0.1:29951")
+            self.assertEqual(res_mm["env"]["TF_MINIMAX_WORLD"], "2")
+            self.assertEqual(res_mm["rank0_env"]["TF_MINIMAX_RANK"], "0")
+            self.assertEqual(res_mm["rank1_env"]["TF_MINIMAX_RANK"], "1")
+
+    def test_offload_drafter_nodrafts_and_synthetic_model_fallbacks(self) -> None:
+        from cli.serve_cmd import (
+            AFD_WIRE_MAGIC,
+            AFD_WIRE_MAGIC_AFFINE,
+            AFD_WIRE_MAGIC_EP_EXT,
+            _model_caps,
+            _wire_magic_for_model,
+            resolve_coordinator_binary,
+        )
+
+        cat = Catalog.load()
+        active_slugs = {m["slug"] for m in cat.models}
+        parser = build_parser()
+        fake_gpu_1 = {
+            "driver_ok": True,
+            "gpus": 1,
+            "total_vram_gib": 96.0,
+            "arch": "sm_120",
+            "names": ["RTX PRO 6000"],
+            "link_gbps": 100.0,
+        }
+        fake_gpu_2 = {
+            "driver_ok": True,
+            "gpus": 2,
+            "total_vram_gib": 192.0,
+            "arch": "sm_120",
+            "names": ["RTX PRO 6000", "RTX PRO 6000"],
+            "link_gbps": 100.0,
+        }
+
+        # Hy4 Engram mode env + --no-drafts TF_HY4_DFLY=0 + lock offload_mode does NOT leak onto hy4
+        if "hy4-flash-fp8" in active_slugs:
+            ns_hy4 = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "hy4-flash-fp8",
+                    "--weights",
+                    "/tmp/nonexistent-hy4",
+                    "--local-layers",
+                    "4",
+                    "--engram-offload",
+                    "nvme",
+                    "--no-drafts",
+                    "--worker",
+                    "127.0.0.1:29950",
+                    "--skip-worker-probe",
+                    "--dry-run",
+                ]
+            )
+            res_hy4 = run_serve_cmd(ns_hy4, catalog=cat, gpu_probe_fn=lambda: fake_gpu_1)
+            self.assertEqual(res_hy4["env"]["AFD_ENGRAM_OFFLOAD"], "nvme")
+            self.assertEqual(res_hy4["env"]["TF_HY4_ENGRAM_MODE"], "nvme")
+            self.assertEqual(res_hy4["env"]["TF_HY4_DFLY"], "0")
+            self.assertEqual(res_hy4["env"]["TF_AFD_NO_MTP"], "1")
+
+            with tempfile.TemporaryDirectory() as td:
+                lock_p = Path(td) / "hy4.lock.json"
+                lock_p.write_text(json.dumps({
+                    "schema": "hybridafd.placement_plan.v1",
+                    "adapter_config": {
+                        "model_slug": "hy4-flash-fp8",
+                        "local_layers": 4,
+                        "offload_mode": "rtx_ram",
+                    },
+                }), encoding="utf-8")
+                ns_hy4_lock = parser.parse_args(
+                    [
+                        "serve",
+                        "--lock",
+                        str(lock_p),
+                        "--weights",
+                        "/tmp/nonexistent-hy4",
+                        "--worker",
+                        "127.0.0.1:29950",
+                        "--skip-worker-probe",
+                        "--dry-run",
+                    ]
+                )
+                res_hy4_lock = run_serve_cmd(ns_hy4_lock, catalog=cat, gpu_probe_fn=lambda: fake_gpu_1)
+                self.assertEqual(res_hy4_lock["env"]["AFD_ENGRAM_OFFLOAD"], "auto")
+                self.assertNotIn("TF_HY4_ENGRAM_MODE", res_hy4_lock["env"])
+
+        # DeepSeek-V4.1 DOES inherit offload_mode from --lock
+        if "deepseek-v41-flash" in active_slugs:
+            with tempfile.TemporaryDirectory() as td:
+                lock_p = Path(td) / "dsv41.lock.json"
+                lock_p.write_text(json.dumps({
+                    "schema": "hybridafd.placement_plan.v1",
+                    "adapter_config": {
+                        "model_slug": "deepseek-v41-flash",
+                        "local_layers": 10,
+                        "offload_mode": "rtx_ram",
+                    },
+                }), encoding="utf-8")
+                ns_ds_lock = parser.parse_args(
+                    [
+                        "serve",
+                        "--lock",
+                        str(lock_p),
+                        "--weights",
+                        "/tmp/nonexistent-dsv41",
+                        "--worker",
+                        "127.0.0.1:29950",
+                        "--skip-worker-probe",
+                        "--dry-run",
+                    ]
+                )
+                res_ds_lock = run_serve_cmd(ns_ds_lock, catalog=cat, gpu_probe_fn=lambda: fake_gpu_2)
+                self.assertEqual(res_ds_lock["env"]["AFD_ENGRAM_OFFLOAD"], "rtx_ram")
+
+        # Ergo drafter_dir_env -> ERGO_DSPARK_DIR
+        if "ergo-1.1t-mxfp4" in active_slugs:
+            ns_ergo = parser.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "ergo-1.1t-mxfp4",
+                    "--weights",
+                    "/tmp/nonexistent-ergo",
+                    "--local-layers",
+                    "1",
+                    "--drafter",
+                    "/tmp/nonexistent-ergo-dspark",
+                    "--worker",
+                    "127.0.0.1:29950",
+                    "--skip-worker-probe",
+                    "--dry-run",
+                ]
+            )
+            res_ergo = run_serve_cmd(ns_ergo, catalog=cat, gpu_probe_fn=lambda: fake_gpu_1)
+            self.assertEqual(res_ergo["env"]["ERGO_DSPARK_DIR"], "/tmp/nonexistent-ergo-dspark")
+
+        # Inkling2 auto_drafter_file attaches mtp.safetensors when present
+        if "inkling2-mini-nvfp4" in active_slugs:
+            with tempfile.TemporaryDirectory() as td:
+                wdir = Path(td)
+                (wdir / "config.json").write_text('{"model_type":"inkling2"}', encoding="utf-8")
+                (wdir / "mtp.safetensors").write_bytes(b"stub")
+                (wdir / "model-00001-of-00001.safetensors").write_bytes(b"stub")
+                ns_ink = parser.parse_args(
+                    [
+                        "serve",
+                        "--model",
+                        "inkling2-mini-nvfp4",
+                        "--weights",
+                        str(wdir),
+                        "--local-layer-mask",
+                        "6-17,20-23",
+                        "--worker",
+                        "127.0.0.1:29950",
+                        "--skip-worker-probe",
+                        "--dry-run",
+                    ]
+                )
+                res_ink = run_serve_cmd(ns_ink, catalog=cat, gpu_probe_fn=lambda: fake_gpu_1)
+                self.assertIn("--drafter", res_ink["command"])
+                self.assertEqual(res_ink["command"][res_ink["command"].index("--drafter") + 1], str(wdir))
+
+        # Capability schema validation fails closed on typo'd key or wrong type
+        with self.assertRaises(HybridAFDError) as err_typo:
+            _model_caps({"slug": "bad-typo", "capabilities": {"cuda_tuning_qunat": "mxfp4"}})
+        self.assertEqual(err_typo.exception.code, "ERR_CONFIG_NOT_FOUND")
+        with self.assertRaises(HybridAFDError) as err_type:
+            _model_caps({"slug": "bad-type", "capabilities": {"max_gpus": True}})
+        self.assertEqual(err_type.exception.code, "ERR_CONFIG_NOT_FOUND")
+        with self.assertRaises(HybridAFDError) as err_magic:
+            _model_caps({"slug": "bad-magic", "capabilities": {"wire_magic": "AFD9"}})
+        self.assertEqual(err_magic.exception.code, "ERR_CONFIG_NOT_FOUND")
+
+        # Minimal synthetic catalog dict WITHOUT capabilities still works via fallbacks
+        base_q = cat.models[0]["quant_family"]
+        base_fam = cat.models[0].get("model_family", "deepseek_v41")
+        synthetic_base = {
+            "slug": "synthetic-test-model",
+            "name": "Synthetic Test Model",
+            "upstream_repo": "example/synthetic",
+            "quant": base_q.upper(),
+            "quant_family": base_q,
+            "fp4_mode": base_q,
+            "metal_worker": "hybridafd-metal-mxfp4",
+            "cuda_targets": ["sm_120", "sm_121"],
+            "layers": 8,
+            "total_gib": 20.0,
+            "per_layer_gib": 1.5,
+            "base_coord_gib": 4.0,
+            "placement_policy": "prefix",
+            "shard_layout": "per_layer",
+            "min_rtx_gib": 16.0,
+            "min_mac_gib": 24.0,
+            "golden_shas": {"p": "0123456789abcdef"},
+            "measured_receipts": ["benchmarks/receipts/example.json"],
+            "model_family": base_fam,
+        }
+        self.assertEqual(_wire_magic_for_model({**synthetic_base, "quant_family": "fp8"}), AFD_WIRE_MAGIC_EP_EXT)
+        self.assertEqual(_wire_magic_for_model({**synthetic_base, "quant_family": "affine8"}), AFD_WIRE_MAGIC_AFFINE)
+        self.assertEqual(_wire_magic_for_model({**synthetic_base, "quant_family": "mxfp4"}), AFD_WIRE_MAGIC)
+        self.assertEqual(resolve_coordinator_binary(synthetic_base).name, "hybridafd-server")
+
+        synth_cat_data = json.loads(json.dumps(cat.data))
+        synth_cat_data["models"].append(synthetic_base)
+        synth_cat = Catalog(synth_cat_data)
+        ns_syn = parser.parse_args(
+            [
+                "serve",
+                "--model",
+                "synthetic-test-model",
+                "--weights",
+                "/tmp/nonexistent-synthetic",
+                "--local-layers",
+                "2",
+                "--worker",
+                "127.0.0.1:29950",
+                "--skip-worker-probe",
+                "--dry-run",
+            ]
+        )
+        res_syn = run_serve_cmd(ns_syn, catalog=synth_cat, gpu_probe_fn=lambda: fake_gpu_1)
+        self.assertTrue(res_syn["ok"])
+        self.assertEqual(res_syn["gpus"], 1)
+        self.assertEqual(res_syn["env"]["TF_AFD_REMOTE"], "127.0.0.1:29950")
+        self.assertNotIn("HYBRIDAFD_TUNING_JSON", res_syn["env"])
+
+    def test_serve_cmd_has_no_hardcoded_slug_branches_and_cuda_defaults_read_catalog(self) -> None:
+        from tools.affected_benchmarks import _cuda_table_defaults, load_catalog_data
+
+        serve_src = (REPO_ROOT / "cli" / "serve_cmd.py").read_text(encoding="utf-8")
+        # Guard against reintroducing per-slug branches in cli/serve_cmd.py
+        self.assertNotRegex(serve_src, r'\bslug\s*(?:==|!=|\bin\b|\bnot\s+in\b)')
+        self.assertNotRegex(serve_src, r'\bslug\.startswith\(')
+        self.assertNotRegex(serve_src, r'model\["slug"\]\s*(?:==|!=|\bin\b)')
+
+        defaults = _cuda_table_defaults(REPO_ROOT, "", catalog_data=load_catalog_data())
+        self.assertEqual(defaults, {"tuning/sm_120_mxfp4.json", "tuning/sm_121_mxfp4.json"})
 
 
 if __name__ == "__main__":

@@ -189,7 +189,7 @@ pub const Engine = struct {
             gpa.free(e.packs.ptrs);
             gpa.free(e.packs.bits);
         }
-        e.afd = try cuda_afd.AfdState.initIfEnabled(gpa, d, c, share.rank, prompt_solo.bufferRows(o.settings.solo));
+        e.afd = try cuda_afd.AfdState.initIfEnabled(gpa, d, c, share.rank, prompt_solo.bufferRows(o.settings.solo), io, checkpoint, text, is_hf_fp8 and !is_tfq3 and !exl3.isExl3(gpa, text));
         errdefer if (e.afd) |st| st.deinit(gpa);
         cuda_afd.setDrafterEnabled(o.drafter or o.mtp);
         e.m.mm.prompt_fixed_k = o.settings.prompt_fixed_k;

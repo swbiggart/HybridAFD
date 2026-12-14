@@ -13,6 +13,18 @@ extern "C" {
 #define AFD_LINK_SINGLE_10GBE       0u
 #define AFD_LINK_DUAL_10GBE_STRIPED 1u
 
+// Per-window decode row histogram buckets: [b1, b2_3, b4_7, b8_15, b16p].
+// Splits cleanly at <4 (serial fallback) vs >=4 (staggered 2-MB ping-pong).
+#define AFD_WINDOW_ROW_BUCKETS      5u
+
+static inline uint32_t afd_window_row_bucket(uint32_t rows) {
+    if (rows <= 1u) return 0u;
+    if (rows <= 3u) return 1u;
+    if (rows <= 7u) return 2u;
+    if (rows <= 15u) return 3u;
+    return 4u;
+}
+
 typedef struct AfdConfig {
     const char* ckpt_dir;
     const char* peer_host;       // Mac Studio IP (e.g. "127.0.0.1" or LAN IP)
@@ -139,6 +151,12 @@ typedef struct AfdHealthInfo {
     uint64_t fp8_wire_calls;
     uint64_t us_overlap_saved;
     double   overlap_hidden_ratio;
+
+    // Gate 5 v3 uncensored coordinator telemetry (appended for ABI stability)
+    uint64_t us_coord_shared_expert;
+    uint64_t us_recv_blocked;
+    // Per-window decode row histogram: [0]=b1, [1]=b2_3, [2]=b4_7, [3]=b8_15, [4]=b16p
+    uint64_t window_row_buckets[AFD_WINDOW_ROW_BUCKETS];
 } AfdHealthInfo;
 
 void* afd_init(const AfdConfig* cfg);

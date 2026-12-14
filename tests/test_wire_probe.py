@@ -140,11 +140,22 @@ class TestWireProtocolAndCliContract(unittest.TestCase):
         self.assertIn("mi.cap_flags & AFD_CAP_PROBE_ONLY", cuda_client)
 
         # All Metal workers with WORKER_INFO must unify caps with common_wire and expand jbuf to 4096
-        for wf in sorted((REPO_ROOT / "metal").glob("*_moe_worker.zig")):
+        worker_files = sorted((REPO_ROOT / "metal").glob("*_moe_worker.zig"))
+        worker_files.extend(sorted((REPO_ROOT / "metal" / "worker").glob("*.zig")))
+        for wf in worker_files:
             wtxt = wf.read_text(encoding="utf-8")
             if "buildWorkerInfoJson" in wtxt:
-                self.assertIn("common_wire.AFD_CAP_PROBE_ONLY", wtxt, f"missing common_wire cap in {wf.name}")
-                self.assertIn("var jbuf: [4096]u8 = undefined;", wtxt, f"jbuf not 4096 in {wf.name}")
+                if wf.name == "afd_moe_worker.zig":
+                    # Dispatch moved into metal/worker/{tcp_handler,probe_daemon}.zig
+                    self.assertIn("common_wire.AFD_CAP_PROBE_ONLY", wtxt, f"missing common_wire cap in {wf.name}")
+                    self.assertNotIn("var jbuf: [1536]u8 = undefined;", wtxt, f"stale 1536 jbuf in {wf.name}")
+                    continue
+                if wf.name != "tcp_handler.zig":
+                    self.assertIn("common_wire.AFD_CAP_PROBE_ONLY", wtxt, f"missing common_wire cap in {wf.name}")
+                self.assertTrue(
+                    "var jbuf: [4096]u8 = undefined;" in wtxt or "var jbuf: [8192]u8 = undefined;" in wtxt,
+                    f"jbuf not >=4096 in {wf.name}",
+                )
                 self.assertNotIn("var jbuf: [1536]u8 = undefined;", wtxt, f"stale 1536 jbuf in {wf.name}")
 
         # serve_cmd & monitor_cmd constants match proto/afd_protocol.h

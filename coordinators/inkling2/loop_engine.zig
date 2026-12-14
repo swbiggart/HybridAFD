@@ -28,6 +28,7 @@ pub const Kernels = struct {
     glue: ops.Kernels,
     attn: attention.Kernels,
     moe: modelopt.Kernels,
+    route_mod: cuda.Module,
     loop: loop_math.Kernels,
     sample_mod: cuda.Module,
     draws: cuda.sample.Draws,
@@ -48,6 +49,8 @@ pub const Kernels = struct {
         const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
         var moe = try modelopt.Kernels.load(d, sms);
         errdefer moe.unload();
+        var route_mod = try cuda_peer_moe.installRoutePlan(d, &moe);
+        errdefer route_mod.unload();
         var lm = try loop_math.Kernels.load(d);
         errdefer lm.unload();
         var sample_mod = try cuda.Module.load(d, cuda.kernels.sample);
@@ -72,6 +75,7 @@ pub const Kernels = struct {
             .glue = glue,
             .attn = attn,
             .moe = moe,
+            .route_mod = route_mod,
             .loop = lm,
             .sample_mod = sample_mod,
             .draws = try cuda.sample.Draws.resolve(sample_mod),
@@ -87,6 +91,7 @@ pub const Kernels = struct {
         if (k.draft) |*draft| draft.unload();
         k.loop.unload();
         k.moe.unload();
+        k.route_mod.unload();
         k.attn.unload();
         k.glue.unload();
         k.* = undefined;

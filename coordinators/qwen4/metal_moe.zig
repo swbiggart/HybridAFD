@@ -129,6 +129,17 @@ pub fn Moe(comptime M: type) type {
             page_bytes: u64,
         };
 
+        /// A single slot's immutable table view for the active pass. All offsets
+        /// are relative to the backing pool, including when page zero is unowned.
+        pub const QsaPages = struct {
+            backing: M.Buffer,
+            layers: @import("state.zig").PagedLayerOffsets,
+            table: M.Buffer,
+            table_off: usize,
+            page_bytes: u64,
+            pool_rows: u32,
+        };
+
         pub const QsaFlashArgs = extern struct {
             rows: u32,
             heads: u32,
@@ -239,7 +250,9 @@ pub fn Moe(comptime M: type) type {
         output_gate_pf: M.Pipeline,
         gdn_prefill: M.Pipeline,
         qsa_flash_nax: ?M.Pipeline = null,
+        qsa_flash_nax_paged: ?M.Pipeline = null,
         idx_scores_nax: ?M.Pipeline = null,
+        idx_scores_nax_paged: ?M.Pipeline = null,
         gdn_wy_prep: ?M.Pipeline = null,
         gdn_wy_recur: ?M.Pipeline = null,
         gdn_wy_norm_gate: ?M.Pipeline = null,
@@ -254,6 +267,8 @@ pub fn Moe(comptime M: type) type {
         grp_min_rows: usize = 2,
         gdn_wy_scratch: ?M.Buffer = null,
         gdn_wy_scratch_cap: usize = 0,
+        reported_paged_flash: bool = false,
+        reported_paged_index: bool = false,
         local_layers: []?LocalLayer = &.{},
 
         pub fn initKernels(a: std.mem.Allocator, b: *B, c: *const cfg.Config) !Self {
@@ -390,7 +405,9 @@ pub fn Moe(comptime M: type) type {
                 .output_gate_pf = try M.Pipeline.init(b.device, lib, "q4_metal_output_gate", false),
                 .gdn_prefill = try M.Pipeline.init(b.device, lib, "q4_metal_gdn_prefill", false),
                 .qsa_flash_nax = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_qsa_flash_nax", false) else null,
+                .qsa_flash_nax_paged = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_qsa_flash_nax_paged", false) else null,
                 .idx_scores_nax = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_idx_scores_nax", false) else null,
+                .idx_scores_nax_paged = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_idx_scores_nax_paged", false) else null,
                 .gdn_wy_prep = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_gdn_wy_prep", false) else null,
                 .gdn_wy_recur = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_gdn_wy_recur", false) else null,
                 .gdn_wy_norm_gate = if (use_nax) try M.Pipeline.init(b.device, lib, "q4_metal_gdn_wy_norm_gate", false) else null,
@@ -435,6 +452,8 @@ pub fn Moe(comptime M: type) type {
             afd.global_stats.remote_layers.store(0, .release);
             afd.global_stats.local_mask.store(full_mask, .release);
             afd.global_stats.quant_mode.store(quant_mode, .release);
+            afd.global_stats.remote_quant_mode.store(quant_mode, .release);
+            afd.global_stats.dual_quant.store(false, .release);
             afd.global_stats.execution_topology.store(2, .release);
         }
 
@@ -608,7 +627,9 @@ pub fn Moe(comptime M: type) type {
             self.output_gate_pf.deinit();
             self.gdn_prefill.deinit();
             if (self.qsa_flash_nax) |p| p.deinit();
+            if (self.qsa_flash_nax_paged) |p| p.deinit();
             if (self.idx_scores_nax) |p| p.deinit();
+            if (self.idx_scores_nax_paged) |p| p.deinit();
             if (self.gdn_wy_prep) |p| p.deinit();
             if (self.gdn_wy_recur) |p| p.deinit();
             if (self.gdn_wy_norm_gate) |p| p.deinit();
@@ -1544,8 +1565,11 @@ pub fn Moe(comptime M: type) type {
             const blk_128 = nv * n_chunks * 64 * 128 * 2;
             const blk_64 = nv * n_chunks * 64 * 64 * 2;
             const gend_b = std.mem.alignForward(usize, nv * n_chunks * 4, 256);
-            try self.ensureGdnWyScratch(rows);
-            const sb = self.gdn_wy_scratch.?;
+            // Only forwardInner's pre-pass reservation may grow the buffer.
+            // A drain or reallocation here would invalidate the active encoder.
+            const sb = self.gdn_wy_scratch orelse return error.Qwen4GdnScratchNotReserved;
+            if (self.gdnWyScratchBytes(rows) > self.gdn_wy_scratch_cap)
+                return error.Qwen4GdnScratchNotReserved;
             const off_w: usize = 0;
             const off_u: usize = off_w + blk_128;
             const off_qs: usize = off_u + blk_128;
@@ -1612,7 +1636,7 @@ pub fn Moe(comptime M: type) type {
         }
 
         pub fn idxScoresNax(
-            self: *const Self,
+            self: *Self,
             e: M.ComputeEncoder,
             iq_buf: M.Buffer,
             iq_off: usize,
@@ -1625,6 +1649,7 @@ pub fn Moe(comptime M: type) type {
             nb: usize,
             hi: usize,
             top: usize,
+            pages: ?QsaPages,
         ) !void {
             if (self.c.index_dim != 128) return error.Qwen4AttentionGeometry;
             const args: IdxScoreArgs = .{
@@ -1633,18 +1658,29 @@ pub fn Moe(comptime M: type) type {
                 .hi = @intCast(hi),
                 .top = @intCast(top),
             };
-            e.setPipeline(self.idx_scores_nax.?);
+            e.setPipeline(if (pages != null) self.idx_scores_nax_paged.? else self.idx_scores_nax.?);
             e.setBuffer(iq_buf, iq_off, 0);
             e.setBuffer(pooled_buf, pooled_off, 1);
             e.setBytes(std.mem.sliceAsBytes(complete), 2);
             e.setBuffer(sc_buf, sc_off, 3);
             e.setValue(args, 4);
-            e.dispatchGroups(M.Size.of((nb + 127) / 128, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
+            if (pages) |pg| {
+                e.setBuffer(pg.table, pg.table_off, 5);
+                e.setValue(pg.page_bytes, 6);
+                e.setValue(pg.pool_rows, 7);
+            }
+            // Avoid launching empty tiles for the unused capacity of a growing pool.
+            const live = if (pages != null) @min(nb, @as(usize, @intCast(complete[rows - 1]))) else nb;
+            e.dispatchGroups(M.Size.of((live + 127) / 128, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
             e.barrier();
+            if (pages != null and rows >= 512 and !self.reported_paged_index) {
+                self.reported_paged_index = true;
+                std.log.info("qwen4_metal_moe: paged NAX index dispatched (rows={d})", .{rows});
+            }
         }
 
         pub fn qsaFlashNax(
-            self: *const Self,
+            self: *Self,
             e: M.ComputeEncoder,
             q_buf: M.Buffer,
             q_off: usize,
@@ -1663,6 +1699,7 @@ pub fn Moe(comptime M: type) type {
             kvh: usize,
             ids_stride: usize,
             scale: f32,
+            pages: ?QsaPages,
         ) !void {
             if (kvh == 0 or (heads % kvh) != 0 or (heads / kvh) > 16 or self.c.head_dim != 256) return error.Qwen4AttentionGeometry;
             const args: QsaFlashArgs = .{
@@ -1672,7 +1709,7 @@ pub fn Moe(comptime M: type) type {
                 .ids_stride = @intCast(ids_stride),
                 .scale = scale,
             };
-            e.setPipeline(self.qsa_flash_nax.?);
+            e.setPipeline(if (pages != null) self.qsa_flash_nax_paged.? else self.qsa_flash_nax.?);
             e.setBuffer(q_buf, q_off, 0);
             e.setBuffer(kc_buf, kc_off, 1);
             e.setBuffer(vc_buf, vc_off, 2);
@@ -1681,8 +1718,16 @@ pub fn Moe(comptime M: type) type {
             e.setBytes(std.mem.sliceAsBytes(sparse), 5);
             e.setBuffer(out_buf, out_off, 6);
             e.setValue(args, 7);
+            if (pages) |pg| {
+                e.setBuffer(pg.table, pg.table_off, 8);
+                e.setValue(pg.page_bytes, 9);
+            }
             e.dispatchGroups(M.Size.of(kvh, rows, 1), M.Size.of(64, 1, 1));
             e.barrier();
+            if (pages != null and rows >= 512 and !self.reported_paged_flash) {
+                self.reported_paged_flash = true;
+                std.log.info("qwen4_metal_moe: paged NAX flash dispatched (rows={d})", .{rows});
+            }
         }
 
         pub fn run(self: *const Self, gpu: anytype, scratch: *Scratch, moe_w: anytype, layer: usize, x: Tensor) !Tensor {

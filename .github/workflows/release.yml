@@ -146,7 +146,7 @@ jobs:
           set -euo pipefail
           python3 tools/preflight.py --lane code --skip-tests --json
           set +e
-          python3 bench/validate_receipts.py benchmarks/receipts --include-baselines
+          python3 bench/validate_receipts.py benchmarks/receipts --include-baselines --check-fingerprints
           VR_RC=$?
           set -e
           if [[ "${VR_RC}" -ne 0 && "${VR_RC}" -ne 2 ]]; then

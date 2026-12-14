@@ -24,6 +24,7 @@ pub const envU32 = wire.envU32;
 pub const envBool = wire.envBool;
 
 pub var global_stats: GlobalStats = GlobalStats.initWithDefaults(.{
+    .quant_mode = wire.AFD_QUANT_NVFP4,
     .local_layers = 60,
     .port = 29951,
     .prefill_compress_enabled = true,
@@ -129,7 +130,7 @@ pub const Client = struct {
         };
     }
 
-    pub fn initFromEnv(a: std.mem.Allocator, total_layers: usize, hidden: usize, topk: usize) !?*Client {
+    pub fn initFromEnv(a: std.mem.Allocator, total_layers: usize, hidden: usize, topk: usize, inter: usize, experts: usize) !?*Client {
         const remote_c = std.c.getenv("TF_AFD_REMOTE") orelse return null;
         const hp = try wire.parseHostPort(std.mem.span(remote_c), 29951);
         const local_mask = configuredLocalMask() orelse return null;
@@ -137,10 +138,7 @@ pub const Client = struct {
         const pingpong = pipeline.envPingPongEnabled();
         // Default min_rows=16 on MiniMax-M3 so C=1 6L DSpark (M<=8) keeps single-lane
         // full H2 spin-wait/prearm (49-55 tok/s) while C=4/C=8 & prefill (M>=16) interleave.
-        const pingpong_min_rows: usize = if (std.c.getenv("TF_AFD_PINGPONG_MIN_ROWS") != null)
-            pipeline.envMinRows()
-        else
-            16;
+        const pingpong_min_rows: usize = pipeline.envMinRowsWithDefault(pipeline.DEFAULT_AFD3_PINGPONG_MIN_ROWS);
         const overlap_shared = envBool("TF_AFD_OVERLAP_SHARED", true);
         const prefill_compress = envBool("TF_AFD_PREFILL_COMPRESS", false);
         const fp8_wire = envBool("TF_AFD_FP8_WIRE", envBool("AFD_FP8_WIRE", false));
@@ -171,13 +169,11 @@ pub const Client = struct {
         errdefer inner.deinit();
 
         const hr = try inner.queryHealthAfd3();
-        var worker_caps: u32 = wire.AFD_CAP_PINGPONG;
-        if (inner.queryModelInfo()) |mi| {
-            inner.has_worker_info = (mi.cap_flags & wire.AFD_CAP_WORKER_INFO) != 0;
-            if (mi.cap_flags != 0) worker_caps = mi.cap_flags;
-        } else |_| {
-            inner.has_worker_info = false;
-        }
+        const mi = try inner.queryModelInfo();
+        try wire.requireHomogeneous(mi, hidden, inter, experts, topk, total_layers, wire.AFD_QUANT_NVFP4);
+        try inner.checkInferenceLanes(mi, null);
+        inner.has_worker_info = (mi.cap_flags & wire.AFD_CAP_WORKER_INFO) != 0;
+        const worker_caps = mi.cap_flags;
 
         var needed_remote_mask: u64 = 0;
         var n_local: u32 = 0;

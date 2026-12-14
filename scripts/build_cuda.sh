@@ -17,11 +17,13 @@ TARGET="all"
 CUDA_SM_ARCH=""
 CPU_MODEL="${HYBRIDAFD_CPU:-}"
 
+OVERLAY_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) CUDA_SM_ARCH="$2"; shift 2 ;;
     --target) TARGET="$2"; shift 2 ;;
     --cpu) CPU_MODEL="$2"; shift 2 ;;
+    --overlay-quant) OVERLAY_ARGS=(--overlay-quant "$2"); shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown arg: $1 (expected --arch sm_120a|sm_121a --target all|dsv41|native|lib --cpu <cpu> --out <dir>)" >&2; exit 2 ;;
   esac
@@ -200,7 +202,7 @@ build_ergo() {
 }
 
 bootstrap_tree() {
-  bash "${REPO_ROOT}/scripts/bootstrap.sh" --out "${BUILD_TREE}"
+  bash "${REPO_ROOT}/scripts/bootstrap.sh" --out "${BUILD_TREE}" ${OVERLAY_ARGS[@]+"${OVERLAY_ARGS[@]}"}
 }
 
 build_dsv41() {
@@ -262,6 +264,28 @@ case "${TARGET}" in
     build_native
     ;;
   all)
+    # Independent targets share a read-only bootstrap and publish distinct outputs.
+    # Opt in on build hosts with sufficient CPU and RAM. Wait for every producer,
+    # including on failure, before allowing the staging directory to be inspected.
+    if [[ "${HYBRIDAFD_PARALLEL_BUILD:-0}" == 1 ]]; then
+      bootstrap_tree
+      jobs_to_wait=()
+      if has_extra_coordinators; then
+        (build_native) &
+        jobs_to_wait+=("$!")
+      fi
+      (build_lib; build_dsv41) &
+      jobs_to_wait+=("$!")
+      if [[ -f "${REPO_ROOT}/cuda/ergo_afd_engine.cu" ]]; then
+        (build_ergo_lib; build_ergo) &
+        jobs_to_wait+=("$!")
+      fi
+      build_rc=0
+      for producer in "${jobs_to_wait[@]}"; do
+        wait "$producer" || build_rc=1
+      done
+      exit "$build_rc"
+    fi
     build_lib
     bootstrap_tree
     build_dsv41

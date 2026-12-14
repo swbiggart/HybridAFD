@@ -13,12 +13,14 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from cli.receipt_evidence import loads as load_receipt, unpack
 from cli.schemas import BENCHMARK_SCHEMA, HISTORICAL_BENCHMARK_SCHEMAS
 from tools.affected_benchmarks import (
     compute_affected,
@@ -226,9 +228,9 @@ def load_existing_receipts(receipts_dirs: Sequence[Path]) -> list[tuple[Path, di
                 continue
             seen.add(rp)
             try:
-                obj = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
-                continue
+                obj = load_receipt(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+                raise ValueError(f"Invalid comparison evidence in {p}") from exc
             if isinstance(obj, dict) and obj.get("schema") == BENCHMARK_SCHEMA:
                 found.append((p, obj))
     return found
@@ -354,8 +356,7 @@ def load_git_base_receipts(repo_root: Path, base_ref: str, receipts_rel_dir: str
     proc = subprocess.run(
         ["git", "ls-tree", "-r", "--name-only", base_ref, receipts_rel_dir],
         cwd=str(repo_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
         check=False,
     )
@@ -367,8 +368,7 @@ def load_git_base_receipts(repo_root: Path, base_ref: str, receipts_rel_dir: str
         show = subprocess.run(
             ["git", "show", f"{base_ref}:{rel}"],
             cwd=str(repo_root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             check=False,
         )
@@ -376,9 +376,9 @@ def load_git_base_receipts(repo_root: Path, base_ref: str, receipts_rel_dir: str
             err_msg = (show.stderr or show.stdout or "").strip() or f"exit code {show.returncode}"
             raise RuntimeError(f"git show failed for {base_ref}:{rel}: {err_msg}")
         try:
-            obj = json.loads(show.stdout)
-        except Exception:
-            continue
+            obj = load_receipt(show.stdout)
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise RuntimeError(f"Invalid base evidence in {base_ref}:{rel}") from exc
         schema_val = obj.get("schema") if isinstance(obj, dict) else None
         if isinstance(obj, dict) and (
             schema_val in HISTORICAL_BENCHMARK_SCHEMAS
@@ -425,6 +425,7 @@ def check_fingerprint_restamp(
     """Detect fingerprint re-stamps where kernel/numerics/performance fingerprint was added, removed, or modified without re-measuring."""
     if not isinstance(base, dict):
         return None
+    candidate, base = unpack(candidate), unpack(base)
     cand_fp = _extract_receipt_fingerprint(candidate)
     base_fp = _extract_receipt_fingerprint(base)
     cand_num = extract_receipt_numerics_fingerprint(candidate)
@@ -611,17 +612,19 @@ def find_stale_affected_receipts(
         return affected, []
 
     stale: list[dict[str, Any]] = []
-    for item in affected["affected_receipts"]:
+    valid_schemas = {BENCHMARK_SCHEMA, "hybridafd.standalone_baseline.v1"}
+    all_affected_items = list(affected.get("affected_receipts") or []) + list(affected.get("affected_baselines") or [])
+    for item in all_affected_items:
         rel = item["path"]
         quant = item["quant"]
         rp = repo_root / rel
         if not rp.is_file():
             continue
         try:
-            obj = json.loads(rp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(obj, dict) or obj.get("schema") != BENCHMARK_SCHEMA:
+            obj = load_receipt(rp.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise ValueError(f"Invalid receipt evidence in {rp}") from exc
+        if not isinstance(obj, dict) or obj.get("schema") not in valid_schemas:
             continue
         ver = verify_receipt_fingerprint(
             obj,
@@ -793,10 +796,12 @@ def compare_receipt_files(
 
     cand_resolved = {p.resolve() for p in receipt_paths if p.exists()}
     if not base_ref and not existing_base:
-        for ep, eobj in load_existing_receipts(dirs):
-            if ep.resolve() in cand_resolved:
-                continue
-            existing_base.append((str(ep), eobj))
+        try:
+            for ep, eobj in load_existing_receipts(dirs):
+                if ep.resolve() not in cand_resolved:
+                    existing_base.append((str(ep), eobj))
+        except ValueError as exc:
+            errors.append(str(exc))
     base_by_id = {str(bobj.get("id") or ""): bobj for _, bobj in existing_base if isinstance(bobj, dict)}
     base_by_name = {
         Path(str(bpath).split(":", 1)[-1]).name: bobj
@@ -808,7 +813,7 @@ def compare_receipt_files(
             errors.append(f"{rp}: file not found")
             continue
         try:
-            obj = json.loads(rp.read_text(encoding="utf-8"))
+            obj = load_receipt(rp.read_text(encoding="utf-8"))
         except Exception as exc:
             errors.append(f"{rp}: invalid JSON ({exc})")
             continue
@@ -833,8 +838,7 @@ def compare_receipt_files(
         proc = subprocess.run(
             ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD"],
             cwd=str(root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             check=False,
         )
@@ -911,8 +915,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         proc = subprocess.run(
             ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{args.base_ref}...HEAD", "--", "benchmarks/receipts"],
             cwd=str(root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             check=False,
         )

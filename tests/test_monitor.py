@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -205,7 +206,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         self.assertEqual(frame.total_layers, 40)
         self.assertEqual(frame.ep_world, 2)
         self.assertEqual(frame.tp_size, 2)
-        self.assertAlmostEqual(frame.tok_s or 0.0, 395.58, places=2)
+        self.assertAlmostEqual(frame.tok_s or 0.0, 482.50, places=2)
 
         # 5-phase staircase: C=1 -> C=2 -> C=4 -> C=8 -> C=16
         self.assertEqual([p[0] for p in frame.spark_phases], ["C=1", "C=2", "C=4", "C=8", "C=16"])
@@ -223,7 +224,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         self.assertAlmostEqual(frame.speedup_x or 0.0, frame.serial_ms / frame.actual_ms, places=4)
         self.assertAlmostEqual(frame.rpc_gpu_ms + frame.rpc_worker_ms + frame.rpc_wire_ms, frame.rpc_rtt_ms, places=5)
         self.assertIn("7/7 exact parity", frame.caption)
-        self.assertIn("run-avg step", frame.caption)
+        self.assertIn("C=16", frame.caption)
 
     # ---- Horizon layout -------------------------------------------------------------------------
     @staticmethod
@@ -243,12 +244,12 @@ class TestMonitorReplayAndRender(unittest.TestCase):
             self.assertTrue(all(len(ln) <= w for ln in lines), [len(ln) for ln in lines])
             self.assertNotIn("\x1b[", txt)
         txt = mon.render_monitor_text(frame, width=94, color_mode="none")
-        for token in ("tok/s", "24.7/req", "K=22", "L39", "LM", "DSpark 2.5/7", "wire", "25G+ TB5 NIC 0.40 Gb/s",
-                      "RTT 0.59 ms", "EP=2 TB5 RDMA", "bf16 · 0 fp8", "serial", "actual", "hidden", "guards",
+        for token in ("tok/s", "30.2/req", "K=22", "L39", "LM", "DSpark 2.3/7", "wire", "25G+ TB5 NIC 0.98 Gb/s",
+                      "RTT 1.65 ms", "EP=2 TB5 RDMA", "bf16 · 0 fp8", "serial", "actual", "hidden", "guards",
                       "reserve 0 overflows", "2× RTX PRO 6000 + 2× M5 Ultra", "16/16 · 0 waiting"):
             self.assertIn(token, txt)
         # The locked 3-row block digits spell the live tok/s and sit pinned to the right edge
-        big = mon._big_rows("395.6")
+        big = mon._big_rows("482.5")
         txt_lines = txt.splitlines()
         for r in range(3):
             row_glyph = big[r].rstrip()
@@ -258,7 +259,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         for ch in "╭╮╰╯│⣶⢖⠉⠛⠿⣿▓▒░":
             self.assertNotIn(ch, txt)
         # Every number is drawn once, next to the thing it measures
-        for once in ("1.28×", "22.5 ms", "28.9 ms", "6.3 ms", "0.40 Gb/s", "0.59 ms"):
+        for once in ("1.46×", "63.8 ms", "93.3 ms", "29.4 ms", "0.98 Gb/s", "1.65 ms"):
             self.assertEqual(txt.count(once), 1, once)
 
         # Solid plies: rank 0 hugs the bottom of its row (▄ / ▁), rank 1 the top (▀ / ▔), so each pair fuses
@@ -355,7 +356,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
     def test_axis_labels_layer_scaling_and_unmonitored_rank(self) -> None:
         frame = mon.frame_from_receipt(HERO_RECEIPT)
         axis94 = mon.render_monitor_text(frame, width=94, color_mode="none").splitlines()[6]
-        self.assertEqual(axis94.split(), ["L0", "full", "K=22", "attention", "L39", "LM", "DSpark", "2.5/7"])
+        self.assertEqual(axis94.split(), ["L0", "full", "K=22", "attention", "L39", "LM", "DSpark", "2.3/7"])
         # Tight panes drop the `full` / `attention` hints before they ever collide; K is never dropped
         txt72 = mon.render_monitor_text(frame, width=72, color_mode="none")
         axis72 = [ln for ln in txt72.splitlines() if "K=22" in ln][0]
@@ -433,9 +434,9 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         t20 = mon.render_monitor_text(frame, width=94, height=20, color_mode="none")
         self.assertEqual(len(t20.splitlines()), 20)
         self.assertNotIn("serial", t20)
-        self.assertIn("6.3 ms", self._row(t20, "actual"))
+        self.assertIn("63.8 ms", self._row(t20, "actual"))
         self.assertIn("wait", self._row(t20, "step"))
-        self.assertIn("1.28×", t20)
+        self.assertIn("1.46×", t20)
         # Then spacer rows, never the guards or the footer
         for h in (19, 18, 17, 16):
             th = mon.render_monitor_text(frame, width=94, height=h, color_mode="none")
@@ -477,7 +478,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
             self.assertNotIn("GbE", mon.render_monitor_svg(f25).replace("2.5GbE", ""), name)
         self.assertGreaterEqual(seen, 1)
         # All three spellings found in receipts resolve to 2.5GbE (and a bare 10GbE link stays 10GbE)
-        base_rec = json.loads(HERO_RECEIPT.read_text(encoding="utf-8"))
+        base_rec = mon.unpack_receipt(json.loads(HERO_RECEIPT.read_text(encoding="utf-8")))
         with tempfile.TemporaryDirectory() as td:
             for tr, cap, lbl in (("tcp_2_5gbe", 2.5, "2.5GbE"), ("tcp_2.5gbe", 2.5, "2.5GbE"), ("tcp_2p5gbe", 2.5, "2.5GbE"), ("tcp_10gbe", 10.0, "10GbE")):
                 rec = json.loads(json.dumps(base_rec))
@@ -558,7 +559,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         rendered = mon.render_monitor_text(f, width=96, color_mode="none")
         self.assertIn("● MIXED", rendered)
         self.assertIn("prefill 55% busy · 7.8k tok/s", rendered)
-        self.assertIn(mon._big_rows("395.6")[0].rstrip(), rendered)
+        self.assertIn(mon._big_rows("482.5")[0].rstrip(), rendered)
         # PREFILL: the hero switches to the prefill rate, in cyan
         f.activity_badge = "PREFILL"
         f.tok_s = 0.0
@@ -600,11 +601,11 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         self.assertIn("25G+ TB5 NIC idle", self._row(t_idle_plain, "wire"))
         self.assertNotIn("Gb/s", t_idle_plain)
         self.assertIn("DSpark-7", t_idle_plain)
-        c0 = "38;2;%d;%d;%d" % pal.TUI_DARK_TOKENS["CUDA_0"].rgb
-        m0 = "38;2;%d;%d;%d" % pal.TUI_DARK_TOKENS["METAL_0"].rgb
-        i1 = "38;2;%d;%d;%d" % pal.TUI_DARK_TOKENS["INK1"].rgb
-        i2 = "38;2;%d;%d;%d" % pal.TUI_DARK_TOKENS["INK2"].rgb
-        i3 = "38;2;%d;%d;%d" % pal.TUI_DARK_TOKENS["INK3"].rgb
+        c0 = "38;2;" + ";".join(map(str, pal.TUI_DARK_TOKENS["CUDA_0"].rgb))
+        m0 = "38;2;" + ";".join(map(str, pal.TUI_DARK_TOKENS["METAL_0"].rgb))
+        i1 = "38;2;" + ";".join(map(str, pal.TUI_DARK_TOKENS["INK1"].rgb))
+        i2 = "38;2;" + ";".join(map(str, pal.TUI_DARK_TOKENS["INK2"].rgb))
+        i3 = "38;2;" + ";".join(map(str, pal.TUI_DARK_TOKENS["INK3"].rgb))
         idle_lines = t_idle_tc.splitlines()
         gpu0_idle = [ln for ln in idle_lines if "GPU0" in ln][0]
         self.assertIn(f"\x1b[{c0}m▄", gpu0_idle)
@@ -614,14 +615,14 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         # ... including the hidden-time dimension line, its value, and the Metal ply (no bright leftovers)
         self.assertIn(f"\x1b[2;{c0}m▄", actual_idle)
         self.assertIn(f"\x1b[2;{i3}m├", actual_idle)
-        self.assertIn(f"\x1b[2;{i2}m6.3 ms", actual_idle)
+        self.assertIn(f"\x1b[2;{i2}m29.4 ms", actual_idle)
         self.assertIn(f"\x1b[2;{m0}m▀", metal_idle)
         for ln in (actual_idle, metal_idle):
             self.assertNotIn(f"\x1b[{c0}m", ln)
             self.assertNotIn(f"\x1b[{m0}m", ln)
             self.assertNotIn(i1, ln)
         active_tc = mon.render_monitor_text(mon.frame_from_receipt(HERO_RECEIPT), width=96, color_mode="truecolor")
-        self.assertIn(f"\x1b[1;{i1}m6.3 ms", active_tc)
+        self.assertIn(f"\x1b[1;{i1}m29.4 ms", active_tc)
         self.assertIn(f"\x1b[{m0}m▀", active_tc)
 
         # Engine: an idle tick zeroes tok/s AND a stale /health prefill rate; zero us_prefill_* delta stays IDLE
@@ -703,7 +704,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
         data = json.loads(buf_json.getvalue())
         self.assertTrue(data["ok"])
         self.assertEqual(data["mode"], "replay")
-        self.assertAlmostEqual(data["tok_s"], 395.58, places=2)
+        self.assertAlmostEqual(data["tok_s"], 482.50, places=2)
         self.assertIs(data["step_stale"], False)
 
         with tempfile.TemporaryDirectory() as td:
@@ -727,7 +728,7 @@ class TestMonitorReplayAndRender(unittest.TestCase):
             for name in ("MAG_4", "VIOLET_2_T", "WIRE_T"):
                 self.assertNotIn(pal.TUI_DARK_TOKENS[name].hex, svg1, name)
             texts = [el.text for el in root.iter() if el.tag.endswith("text") and el.text]
-            for needle in ("tok/s", "K=22", "DSpark", "2.5/7", "TB5 RDMA", "6.3 ms", "22.5 ms", "1.28×", "GPU0", "Mac1"):
+            for needle in ("tok/s", "K=22", "DSpark", "2.3/7", "TB5 RDMA", "29.4 ms", "63.8 ms", "1.46×", "GPU0", "Mac1"):
                 self.assertTrue(any(needle in t for t in texts), needle)
             # Block / rule glyphs are drawn as vector paths, never as <text> (prevents cross-OS font drift)
             for t in texts:
@@ -1341,16 +1342,16 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
                 try:
                     seen_query: list[bytes] = []
 
-                    def _responder(mfd: int = master_fd, payload: bytes = reply_bytes) -> None:
+                    def _responder(queries: list[bytes], mfd: int = master_fd, payload: bytes = reply_bytes) -> None:
                         try:
                             ready, _, _ = _select.select([mfd], [], [], 0.5)
                             if ready:
-                                seen_query.append(os.read(mfd, 64))
+                                queries.append(os.read(mfd, 64))
                                 os.write(mfd, payload)
                         except OSError:
                             pass
 
-                    th = threading.Thread(target=_responder, daemon=True)
+                    th = threading.Thread(target=_responder, args=(seen_query,), daemon=True)
                     th.start()
                     with os.fdopen(os.dup(slave_fd), "r", encoding="utf-8") as slave_in, \
                          os.fdopen(os.dup(slave_fd), "w", encoding="utf-8") as slave_out:
@@ -1529,8 +1530,8 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
     def test_replay_real_phase_sequence_and_footer_keys(self) -> None:
         seq = mon.replay_frames_from_receipt(HERO_RECEIPT)
         self.assertGreaterEqual(len(seq), 6)  # peak C=8, IDLE, PREFILL, C=1, C=2, C=4
-        # Starts on peak frame (395.58 tok/s, C=16)
-        self.assertAlmostEqual(seq[0][0].tok_s or 0.0, 395.58, places=2)
+        # Starts on peak frame (482.50 tok/s, C=16)
+        self.assertAlmostEqual(seq[0][0].tok_s or 0.0, 482.50, places=2)
         self.assertEqual(seq[0][0].active_slots, 16)
         states = [f.state for f, _ in seq]
         badges = [f.activity_badge for f, _ in seq]
@@ -1542,7 +1543,7 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
         self.assertFalse(idle_frame.has_rpc)
         # PREFILL frame shows ONLY real measured cold_prefill_tok_s (no synthetic busy %, slots, wire, or DSpark)
         pre_frame = [f for f, _ in seq if f.activity_badge == "PREFILL"][0]
-        self.assertAlmostEqual(pre_frame.prefill_tok_s or 0.0, 11762.03, places=1)
+        self.assertAlmostEqual(pre_frame.prefill_tok_s or 0.0, 12173.71, places=1)
         self.assertEqual(pre_frame.prefill_busy_pct, 0.0)
         self.assertIsNone(pre_frame.active_slots)
         self.assertIsNone(pre_frame.dspark_avg_accepted)
@@ -1553,7 +1554,7 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
         self.assertNotIn("RTT", pre_txt)
         # Single-phase C=1 sparkline renders "C=1", never "C=1→C=1"
         c1_frame = [f for f, _ in seq if f.active_slots == 1 and f.activity_badge == "DECODE"][0]
-        self.assertAlmostEqual(c1_frame.tok_s or 0.0, 152.46, places=2)
+        self.assertAlmostEqual(c1_frame.tok_s or 0.0, 155.53, places=2)
         c1_txt = mon.render_monitor_text(c1_frame, width=94, color_mode="none")
         self.assertNotIn("C=1→C=1", c1_txt)
         # Replay footer omits dead `w ` window key and advertises `r rows` & `t theme`
@@ -2046,6 +2047,86 @@ class TestMonitorDeltaEngineAndProtocols(unittest.TestCase):
             }
         }
         self.assertAlmostEqual(mon._receipt_peak_agg_tok_s(doc), 188.5, places=2)
+
+    def test_uncensored_v2_telemetry_and_recv_blocked_unwind_guard(self) -> None:
+        eng = mon.MonitorEngine(model_slug="deepseek-v41-flash", window_s=1, swap_probe_fn=lambda: None)
+        health = {"live": {"decode_tokens_per_second": 110.0}, "connections": 1, "waiting": 0}
+        st0 = {
+            "ok": 1, "stats_schema": 2, "telemetry_version": 2,
+            "schedule_family": "staggered_2mb_cabi",
+            "local_layers": 20, "max_slots": 16,
+            "prefill_calls": 1, "window_calls": 100, "window_rows": 1000, "pingpong_calls": 100,
+            "us_l0_to_k": 1_000_000, "us_rtx_upper_only": 500_000, "us_coord_shared_expert": 120_000,
+            "us_upper_total": 2_000_000, "us_mac_gpu": 2_000_000, "us_mac_wall": 2_500_000,
+            "us_wire_rtt": 3_000_000, "us_recv_blocked": 1_600_000,
+            "us_lm_head": 100_000, "us_dspark": 200_000, "us_overlap_saved": 1_120_000,
+            "wire_bytes_tx": 1_000_000, "wire_bytes_rx": 1_000_000,
+            "worker_info": {
+                "mac_wired_gib": 128.0, "swap_used_mb": 0.0, "low_power_mode": False,
+                "wired_limit_mb": 0, "tuning_sha256": "deadbeef",
+                "avg_queue_wait_us": 14.5, "avg_inflight_rpcs": 1.8, "rdma_rtt_us": 36.25,
+            },
+        }
+        eng.ingest(now_mono=1.0, stats=st0, stats_ok=True, health=health, api_ok=True, metrics=None, workers={})
+        st1 = dict(
+            st0,
+            window_calls=110, window_rows=1100, pingpong_calls=110,
+            us_l0_to_k=1_100_000, us_rtx_upper_only=550_000, us_coord_shared_expert=135_000,
+            us_upper_total=2_200_000, us_mac_gpu=2_200_000, us_mac_wall=2_750_000,
+            us_wire_rtt=3_300_000, us_recv_blocked=1_760_000,
+            us_lm_head=110_000, us_dspark=220_000, us_overlap_saved=1_235_000,
+            wire_bytes_tx=1_100_000, wire_bytes_rx=1_100_000,
+        )
+        f1 = eng.ingest(now_mono=2.0, stats=st1, stats_ok=True, health=health, api_ok=True, metrics=None, workers={})
+        self.assertEqual(f1.schedule_family, "staggered_2mb_cabi")
+        self.assertEqual(f1.telemetry_version, 2)
+        self.assertAlmostEqual(f1.coord_shared_expert_ms or 0.0, 1.5, places=4)
+        # 160_000 us / (10 windows * 1000) = 16 ms / 40 RPCs = 0.4 ms/RPC
+        self.assertAlmostEqual(f1.rpc_recv_blocked_ms or 0.0, 0.4, places=4)
+        self.assertAlmostEqual(f1.mac_avg_queue_wait_us or 0.0, 14.5, places=4)
+        self.assertAlmostEqual(f1.mac_avg_inflight_rpcs or 0.0, 1.8, places=4)
+        self.assertAlmostEqual(f1.mac_rdma_rtt_us or 0.0, 36.25, places=4)
+
+        # Mid-prefill spike in us_recv_blocked followed by unwind back to post-decode baseline
+        # must NOT trip false reset, must hold clean rpc_recv_blocked_ms during spike, and recover cleanly after unwind
+        st_pf = dict(
+            st1,
+            prefill_calls=2, window_calls=115, window_rows=1150, pingpong_calls=115,
+            us_l0_to_k=1_150_000, us_rtx_upper_only=575_000, us_coord_shared_expert=142_500,
+            us_upper_total=2_300_000, us_mac_gpu=2_300_000, us_mac_wall=2_875_000,
+            us_wire_rtt=3_450_000, us_recv_blocked=2_900_000,
+            us_lm_head=115_000, us_dspark=230_000, us_overlap_saved=1_292_500,
+        )
+        f_pf = eng.ingest(now_mono=2.5, stats=st_pf, stats_ok=True, health=health, api_ok=True, metrics=None, workers={})
+        self.assertAlmostEqual(f_pf.rpc_recv_blocked_ms or 0.0, f1.rpc_recv_blocked_ms or 0.0, places=4)
+
+        st_unwound = dict(
+            st1,
+            prefill_calls=2, window_calls=120, window_rows=1200, pingpong_calls=120,
+            us_l0_to_k=1_200_000, us_rtx_upper_only=600_000, us_coord_shared_expert=150_000,
+            us_upper_total=2_400_000, us_mac_gpu=2_400_000, us_mac_wall=3_000_000,
+            us_wire_rtt=3_600_000, us_recv_blocked=1_920_000,
+            us_lm_head=120_000, us_dspark=240_000, us_overlap_saved=1_350_000,
+        )
+        self.assertFalse(mon._stats_reset_detected(st_pf, st_unwound))
+        f_unwound = eng.ingest(now_mono=3.0, stats=st_unwound, stats_ok=True, health=health, api_ok=True, metrics=None, workers={})
+        self.assertAlmostEqual(f_unwound.rpc_recv_blocked_ms or 0.0, 0.4, places=4)
+
+        # Thin standard Zig payload exposes avg_decode_recv_blocked_us and schedule_family
+        eng_std = mon.MonitorEngine(model_slug="minimax-m3-nvfp4", window_s=1, swap_probe_fn=lambda: None)
+        f_std = eng_std.ingest(
+            now_mono=1.0,
+            stats={
+                "stats_schema": 1, "telemetry_version": 2, "schedule_family": "two_lane_intra_layer",
+                "active": True, "local_layers": 27, "remote_layers": 33,
+                "avg_decode_wire_rtt_us": 520.0, "avg_decode_recv_blocked_us": 310.0,
+                "avg_decode_mac_gpu_us": 280.0,
+            },
+            stats_ok=True, health=health, api_ok=True, metrics=None, workers={}, once_mode=True,
+        )
+        self.assertEqual(f_std.schedule_family, "two_lane_intra_layer")
+        self.assertEqual(f_std.telemetry_version, 2)
+        self.assertAlmostEqual(f_std.rpc_recv_blocked_ms or 0.0, 0.31, places=4)
 
 
 if __name__ == "__main__":

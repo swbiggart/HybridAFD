@@ -22,7 +22,8 @@ import select
 import sys
 import time
 from dataclasses import dataclass
-from typing import Mapping, TextIO
+from typing import TextIO
+from collections.abc import Mapping
 
 try:
     import termios
