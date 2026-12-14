@@ -2,7 +2,8 @@
 """Standard typing.Protocol interfaces decoupling FabricTune (`fabrictune`) from inference engines."""
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
+from collections.abc import Mapping, Sequence
 
 
 @runtime_checkable
@@ -45,7 +46,7 @@ class TopologyAdapter(Protocol):
         fabric: Sequence[Mapping[str, Any]],
         graph: Mapping[str, Any],
         constraints: Mapping[str, Any],
-    ) -> tuple[bool, Optional[str]]:
+    ) -> tuple[bool, str | None]:
         """Return (True, None) if feasible, else (False, reason_code_or_msg)."""
         ...
 
@@ -55,7 +56,7 @@ class TopologyAdapter(Protocol):
         cluster: Mapping[str, Any],
         fabric: Sequence[Mapping[str, Any]],
         graph: Mapping[str, Any],
-        tuning_digests: Optional[Mapping[str, Any]] = None,
+        tuning_digests: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Evaluate engine physics and return structured metrics for scoring & prediction."""
         ...

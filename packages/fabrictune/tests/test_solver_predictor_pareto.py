@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import unittest
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from fabrictune.predictor import TIER_BAND_FLOORS_PCT, predict_benchmark
 from fabrictune.protocols import TopologyAdapter
@@ -35,7 +36,7 @@ class SimpleGpuOffloadAdapter:
         fabric: Sequence[Mapping[str, Any]],
         graph: Mapping[str, Any],
         constraints: Mapping[str, Any],
-    ) -> tuple[bool, Optional[str]]:
+    ) -> tuple[bool, str | None]:
         ngl = int(candidate["ngl"])
         layer_gib = float(graph["layer_gib"])
         kv_gib = float(constraints.get("kv_gib", 2.0))
@@ -55,7 +56,7 @@ class SimpleGpuOffloadAdapter:
         cluster: Mapping[str, Any],
         fabric: Sequence[Mapping[str, Any]],
         graph: Mapping[str, Any],
-        tuning_digests: Optional[Mapping[str, Any]] = None,
+        tuning_digests: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         ngl = int(candidate["ngl"])
         n_layers = int(graph["num_layers"])
@@ -236,6 +237,20 @@ class TestSolverPredictorPareto(unittest.TestCase):
         self.assertIsNotNone(best_strict)
         assert best_strict is not None
         self.assertEqual(best_strict["quant"], "FP8")
+
+    def test_scoped_hash_observer_preserves_typed_inputs_and_unwinds(self) -> None:
+        from fabrictune.solver import compute_inputs_sha256, observe_input_hashes
+
+        seen = []
+        data = {"one": 1.0, "flag": True}
+        digest = compute_inputs_sha256(data)
+        with observe_input_hashes(lambda obj, raw, key: seen.append((raw, key))):
+            with self.assertRaises(ValueError), observe_input_hashes(lambda *args: None):
+                compute_inputs_sha256(data)
+                raise ValueError("cancelled")
+            self.assertEqual(compute_inputs_sha256(data), digest)
+        self.assertEqual(compute_inputs_sha256(data), digest)
+        self.assertEqual(seen, [('{"flag":true,"one":1.0}', digest)])
 
     def test_inputs_sha256_covers_full_graph_and_solver_controls(self) -> None:
         adapter = SimpleGpuOffloadAdapter()

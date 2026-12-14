@@ -8,7 +8,8 @@ incumbent hysteresis, and permutation-invariant canonical tie-breaking.
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable
+from collections.abc import Mapping, Sequence
 
 DEFAULT_EPSILON_US = 0.5
 DEFAULT_HYSTERESIS_PCT = 1.5
@@ -129,7 +130,7 @@ def beats_significantly(
 def select_deterministic_winner(
     candidates: Sequence[Mapping[str, Any]],
     *,
-    default_cfg: Optional[Mapping[str, Any]] = None,
+    default_cfg: Mapping[str, Any] | None = None,
     epsilon_us: float = DEFAULT_EPSILON_US,
     hysteresis_pct: float = DEFAULT_HYSTERESIS_PCT,
     key_fn: Callable[[Mapping[str, Any]], tuple[Any, ...]] = canonical_cfg_key,
@@ -142,7 +143,7 @@ def select_deterministic_winner(
         raise ValueError("candidates must be non-empty")
 
     stats = [compute_sample_stats(c["round_us"]) for c in candidates]
-    def_idx: Optional[int] = None
+    def_idx: int | None = None
     if default_cfg is not None:
         def_key = key_fn(default_cfg)
         for i, c in enumerate(candidates):

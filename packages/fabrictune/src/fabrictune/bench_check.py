@@ -2,19 +2,20 @@
 """Layer 3 symmetric post-benchmark diagnostic comparing live telemetry vs predicted_benchmark.v1."""
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any
+from collections.abc import Mapping
 
 WARNING_BAND_MULTIPLIER = 1.25
 
 
 def _eval_metric(
     name: str,
-    measured: Optional[float],
-    predicted: Optional[float],
-    band_pct: Optional[float],
+    measured: float | None,
+    predicted: float | None,
+    band_pct: float | None,
     *,
     informational: bool = False,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Evaluate one metric symmetrically: warn when |measured - predicted| / predicted > 1.25 * band_pct."""
     if measured is None or predicted is None or band_pct is None:
         return None
@@ -124,7 +125,7 @@ def compare_benchmark_vs_prediction(
     measured: Mapping[str, Any],
     predicted: Mapping[str, Any],
     *,
-    telemetry: Optional[Mapping[str, Any]] = None,
+    telemetry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare live measured benchmark metrics against `predicted_benchmark.v1`.
 

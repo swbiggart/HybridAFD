@@ -10,7 +10,8 @@ import json
 import re
 import struct
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any
+from collections.abc import Mapping
 
 _DTYPE_BYTES: dict[str, float] = {
     "BOOL": 1.0,
@@ -93,7 +94,7 @@ def _resolve_text_config(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
 def introspect_checkpoint(
     checkpoint_dir: str | Path,
     *,
-    repo_id: Optional[str] = None,
+    repo_id: str | None = None,
     kv_dtype_bytes: int = 2,
     activation_dtype_bytes: int = 2,
 ) -> dict[str, Any]:

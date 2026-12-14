@@ -19,7 +19,8 @@ import subprocess
 import time
 from importlib import resources
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable
+from collections.abc import Mapping, Sequence
 
 from .schemas import (
     HARDWARE_RECEIPT_SCHEMA,
@@ -50,7 +51,7 @@ def list_hardware_receipt_ids() -> list[str]:
     return sorted(out)
 
 
-def load_hardware_receipt(sku_id: str) -> Optional[dict[str, Any]]:
+def load_hardware_receipt(sku_id: str) -> dict[str, Any] | None:
     """Load and validate a bundled Per-SKU Silicon Receipt by `sku_id`, or None if absent."""
     slug = str(sku_id or "").strip().lower()
     if not slug or "/" in slug or "\\" in slug or ".." in slug:
@@ -152,12 +153,12 @@ def canonical_sku_id(vendor: str, device_name: str, gpu_cores_or_sms: int) -> st
 def detect_apple_gpu_cores(
     *,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> tuple[Optional[str], Optional[int]]:
+) -> tuple[str | None, int | None]:
     """Detect Apple Silicon GPU model and exact core count via `ioreg` (>= 128 KiB safe)
     with fallback to `system_profiler SPDisplaysDataType -json`.
     """
-    device_name: Optional[str] = None
-    gpu_cores: Optional[int] = None
+    device_name: str | None = None
+    gpu_cores: int | None = None
 
     try:
         proc = run_fn(
@@ -244,7 +245,7 @@ def collect_macos_provenance(
     except OSError:
         pass
 
-    wired_limit_mb: Optional[int] = None
+    wired_limit_mb: int | None = None
     try:
         p_wl = run_fn(["sysctl", "-n", "iogpu.wired_limit_mb"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
         if p_wl.returncode == 0 and p_wl.stdout.strip().isdigit():
@@ -252,7 +253,7 @@ def collect_macos_provenance(
     except OSError:
         pass
 
-    low_power_mode: Optional[bool] = None
+    low_power_mode: bool | None = None
     try:
         p_pm = run_fn(["pmset", "-g"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
         if p_pm.returncode == 0 and p_pm.stdout:
@@ -290,10 +291,10 @@ def collect_nvidia_provenance(
             os_str = m.group(1).strip()
 
     driver_str = "NVIDIA"
-    power_limit_w: Optional[float] = None
-    default_tdp_w: Optional[float] = None
-    boost_clock_mhz: Optional[int] = None
-    ecc_enabled: Optional[bool] = None
+    power_limit_w: float | None = None
+    default_tdp_w: float | None = None
+    boost_clock_mhz: int | None = None
+    ecc_enabled: bool | None = None
 
     try:
         proc = run_fn(
@@ -332,7 +333,7 @@ def collect_nvidia_provenance(
     except OSError:
         pass
 
-    cuda_ver: Optional[str] = None
+    cuda_ver: str | None = None
     try:
         nvcc_bin = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
         p_nvcc = run_fn([nvcc_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
@@ -390,7 +391,7 @@ def verify_prober_path_safety(
     path: Path,
     *,
     expect_dir: bool = False,
-    expected_sha256: Optional[str] = None,
+    expected_sha256: str | None = None,
     allow_symlink: bool = False,
     allow_root_owner: bool = False,
 ) -> None:
@@ -433,11 +434,11 @@ def _find_or_build_prober(
     compile_cmd_fn: Callable[[Path, Path], list[str]],
     *,
     prebuilt_dirs: Sequence[Path] = (),
-    cache_dir: Optional[Path] = None,
-    expected_sha256: Optional[str] = None,
-    prebuilt_sha256: Optional[Mapping[str, str]] = None,
-    source_override: Optional[str] = None,
-) -> Optional[Path]:
+    cache_dir: Path | None = None,
+    expected_sha256: str | None = None,
+    prebuilt_sha256: Mapping[str, str] | None = None,
+    source_override: str | None = None,
+) -> Path | None:
     """Locate a verified prebuilt prober binary or compile on-demand into a per-user 0700 cache
     keyed by `<binary_name>_<source_sha256[:16]>`.
     """
@@ -502,7 +503,7 @@ def _find_or_build_prober(
         cmd = compile_cmd_fn(src_path, tmp_bin)
         if not cmd or not shutil.which(cmd[0]):
             return None
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0 or not tmp_bin.is_file():
             return None
         os.chmod(tmp_bin, 0o700)
@@ -532,7 +533,7 @@ def build_hardware_receipt_from_probe(
     vendor: str,
     arch: str,
     gpu_cores_or_sms: int,
-    source_override: Optional[str] = None,
+    source_override: str | None = None,
 ) -> dict[str, Any]:
     """Assemble and validate a `fabrictune.hardware_receipt.v1` from raw native probe output."""
     dev_name = str(probe_json["device_name"])
@@ -582,9 +583,9 @@ def build_hardware_receipt_from_probe(
 def probe_metal_silicon(
     *,
     prebuilt_dirs: Sequence[Path] = (),
-    cache_dir: Optional[Path] = None,
-    prebuilt_sha256: Optional[Mapping[str, str]] = None,
-    source_override: Optional[str] = None,
+    cache_dir: Path | None = None,
+    prebuilt_sha256: Mapping[str, str] | None = None,
+    source_override: str | None = None,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Run `metal_probe.mm` on macOS and return a `fabrictune.hardware_receipt.v1` document."""
@@ -614,7 +615,7 @@ def probe_metal_silicon(
     )
     if bin_path is None:
         raise RuntimeError("Unable to locate or compile fabrictune-metal-probe")
-    proc = subprocess.run([str(bin_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s, check=False)
+    proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=timeout_s, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"fabrictune-metal-probe failed (rc={proc.returncode}): {proc.stderr.strip()}")
     raw = json.loads(proc.stdout)
@@ -643,8 +644,7 @@ def _detect_cuda_nvcc_arch_flags(device_index: int = 0) -> list[str]:
                 "--query-gpu=compute_cap",
                 "--format=csv,noheader",
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             check=False,
         )
@@ -670,7 +670,7 @@ def build_cuda_probe_cmd(
     device_index: int = 0,
     skip_nvme: bool = False,
     nvme_dir: str = "/tmp",
-    pool_experts: Optional[int] = None,
+    pool_experts: int | None = None,
     allow_large_pool: bool = False,
 ) -> list[str]:
     """Build CLI args for `fabrictune-cuda-probe`, enforcing the <= 512 MiB default pool cap."""
@@ -696,12 +696,12 @@ def probe_cuda_silicon(
     *,
     skip_nvme: bool = False,
     nvme_dir: str = "/tmp",
-    pool_experts: Optional[int] = None,
+    pool_experts: int | None = None,
     allow_large_pool: bool = False,
     prebuilt_dirs: Sequence[Path] = (),
-    cache_dir: Optional[Path] = None,
-    prebuilt_sha256: Optional[Mapping[str, str]] = None,
-    source_override: Optional[str] = None,
+    cache_dir: Path | None = None,
+    prebuilt_sha256: Mapping[str, str] | None = None,
+    source_override: str | None = None,
     timeout_s: float = 90.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run `cuda_probe.cu` and return `(hardware_receipt_v1, host_metrics)`."""
@@ -762,7 +762,7 @@ def probe_cuda_silicon(
     if bin_path is None:
         raise RuntimeError("Unable to locate or compile fabrictune-cuda-probe")
     cmd = [str(bin_path), *cmd_template[1:]]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"fabrictune-cuda-probe failed (rc={proc.returncode}): {proc.stderr.strip()}")
     raw = json.loads(proc.stdout)
@@ -915,7 +915,7 @@ def probe_tcp_python_fallback(
     rtt_iters: int = 30,
     bulk_rounds: int = 4,
     frame_bytes: int = 1 * 1024 * 1024,
-    sock_buf_bytes: Optional[int] = None,
+    sock_buf_bytes: int | None = None,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     """Pure-Python full-duplex TCP fallback implementing the `tcp_probe.c` echo protocol.
@@ -1005,8 +1005,8 @@ class StandaloneTcpTransport:
         self,
         *,
         prebuilt_dirs: Sequence[Path] = (),
-        cache_dir: Optional[Path] = None,
-        prebuilt_sha256: Optional[Mapping[str, str]] = None,
+        cache_dir: Path | None = None,
+        prebuilt_sha256: Mapping[str, str] | None = None,
         prefer_native: bool = True,
     ) -> None:
         self._prebuilt_dirs = tuple(prebuilt_dirs)
@@ -1052,8 +1052,7 @@ class StandaloneTcpTransport:
                             "--bulk-rounds",
                             str(bulk_rounds),
                         ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        capture_output=True,
                         text=True,
                         timeout=timeout_s,
                         check=False,
