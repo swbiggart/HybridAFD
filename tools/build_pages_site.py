@@ -731,8 +731,8 @@ def _extract_concurrency(metrics: Mapping[str, Any]) -> list[dict[str, Any]]:
         if type(c) is int and c > 1 and _positive(agg):
             rows.append({
                 "c": c, "agg_method": row.get("agg_method"),
-                "agg_tok_s": round(float(agg), 1),
-                "per_user_tok_s": round(float(per_u), 1) if isinstance(per_u, (int, float)) else None,
+                "agg_tok_s": round(float(agg), 2),
+                "per_user_tok_s": round(float(per_u), 2) if isinstance(per_u, (int, float)) else None,
             })
     return rows
 
@@ -905,33 +905,10 @@ def _filter_catalog_for_release(source_dir: Path, release: str) -> tuple[dict[st
     return filtered_cat, active_models
 
 
-def _resolve_card_svg(
-    source_dir: Path, out_dir: Path, rec: dict[str, Any], receipt_path: str | None = None,
-) -> str | None:
-    """Resolve a local release card without changing the receipt's hardware or SIM status."""
-    slug = _model_rig_slug(rec)
-    path = _file(source_dir, f"docs/assets/cards/{slug}/card.svg", optional=True)
-    if not path.exists():
-        # A shared capacity card may have a different rig slug. Accept only
-        # a unique SVG paired with this exact JSON in the public matrix.
-        matrix = _file(source_dir, "docs/HARDWARE_MATRIX.md", optional=True)
-        if not receipt_path or not matrix.exists():
-            return None
-        if matrix.stat().st_size > 2_000_000:
-            raise ValueError("Oversized hardware matrix")
-        matches = {m for line in matrix.read_text(encoding="utf-8").splitlines()
-                   if f"[JSON](../{receipt_path})" in line and line.count("[JSON]") == 1
-                   for m in re.findall(r"\[SVG\]\(assets/cards/([a-z0-9-]+)/card\.svg\)", line)}
-        if not matches:
-            return None
-        model = re.sub(r"[^a-z0-9]+", "-", rec["topology"]["model"]["name"].lower()).strip("-")
-        if len(matches) != 1 or not next(iter(matches)).startswith(model + "-"):
-            raise ValueError("Ambiguous or mismatched matrix card")
-        slug, = matches
-        path = _file(source_dir, f"docs/assets/cards/{slug}/card.svg")
-    if path.stat().st_size > 2_000_000:
+def _sanitize_and_write_svg_text(raw_svg: str, out_dir: Path, rel: str) -> str:
+    if len(raw_svg.encode("utf-8")) > 2_000_000:
         raise ValueError("Oversized card")
-    svg = _B32_CLEAN_RX.sub("Exact Decode", path.read_text(encoding="utf-8"))
+    svg = _B32_CLEAN_RX.sub("Exact Decode", raw_svg)
     if "<!" in svg or "<?" in svg:
         raise ValueError("Unexpected SVG declaration")
     root = ET.fromstring(svg)
@@ -952,11 +929,89 @@ def _resolve_card_svg(
             css = re.sub(r"url\(#[\w.-]+\)", "", value or "")
             if re.search(r"@import|\\|/\*|(?:url|image(?:-set)?|src)\s*\(", css, re.I):
                 raise ValueError("Unsafe SVG style")
-    rel = f"assets/cards/{slug}/card.svg"
     dst = out_dir / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(svg, encoding="utf-8")
     return rel
+
+
+def _sanitize_and_copy_svg(path: Path, out_dir: Path, rel: str) -> str:
+    if path.stat().st_size > 2_000_000:
+        raise ValueError("Oversized card")
+    return _sanitize_and_write_svg_text(path.read_text(encoding="utf-8"), out_dir, rel)
+
+
+def _render_standalone_card_assets(
+    out_dir: Path, doc: dict[str, Any], catalog_model: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Deterministically render 1200x675 summary + optional fidelity SVG cards for standalone baselines."""
+    from dashboard import card_svg as card_svg_mod  # noqa: PLC0415
+
+    slug = re.sub(r"[^a-z0-9]+", "-", str(doc.get("id") or "").lower()).strip("-")
+    if not slug or not re.fullmatch(r"[a-z0-9-]+", slug):
+        return None, None
+    card_raw = card_svg_mod.render_standalone_card_svg(doc, catalog_model)
+    card_rel = _sanitize_and_write_svg_text(card_raw, out_dir, f"assets/cards/{slug}/card.svg")
+    fid_raw = card_svg_mod.render_standalone_fidelity_svg(doc, catalog_model)
+    fid_rel = (
+        _sanitize_and_write_svg_text(fid_raw, out_dir, f"assets/cards/{slug}/fidelity.svg")
+        if fid_raw else None
+    )
+    return card_rel, fid_rel
+
+
+def _resolve_card_assets(
+    source_dir: Path, out_dir: Path, rec: dict[str, Any], receipt_path: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve local release summary + fidelity SVGs without altering hardware or SIM status."""
+    slug = _model_rig_slug(rec)
+    path = _file(source_dir, f"docs/assets/cards/{slug}/card.svg", optional=True)
+    if not path.exists():
+        # A shared capacity card may have a different rig slug. Accept only
+        # a unique SVG paired with this exact JSON in the public matrix.
+        matrix = _file(source_dir, "docs/HARDWARE_MATRIX.md", optional=True)
+        if not receipt_path or not matrix.exists():
+            return None, None
+        if matrix.stat().st_size > 2_000_000:
+            raise ValueError("Oversized hardware matrix")
+        matches = {m for line in matrix.read_text(encoding="utf-8").splitlines()
+                   if f"[JSON](../{receipt_path})" in line and line.count("[JSON]") == 1
+                   for m in re.findall(r"\[SVG\]\(assets/cards/([a-z0-9-]+)/card\.svg\)", line)}
+        if not matches:
+            return None, None
+        model = re.sub(r"[^a-z0-9]+", "-", rec["topology"]["model"]["name"].lower()).strip("-")
+        if len(matches) != 1 or not next(iter(matches)).startswith(model + "-"):
+            raise ValueError("Ambiguous or mismatched matrix card")
+        slug, = matches
+        path = _file(source_dir, f"docs/assets/cards/{slug}/card.svg")
+    card_rel = _sanitize_and_copy_svg(path, out_dir, f"assets/cards/{slug}/card.svg")
+    fid_path = _file(source_dir, f"docs/assets/cards/{slug}/fidelity.svg", optional=True)
+    fid_rel = (
+        _sanitize_and_copy_svg(fid_path, out_dir, f"assets/cards/{slug}/fidelity.svg")
+        if fid_path.exists() else None
+    )
+    return card_rel, fid_rel
+
+
+def _resolve_card_svg(
+    source_dir: Path, out_dir: Path, rec: dict[str, Any], receipt_path: str | None = None,
+) -> str | None:
+    """Resolve a local release card without changing the receipt's hardware or SIM status."""
+    card_rel, _ = _resolve_card_assets(source_dir, out_dir, rec, receipt_path)
+    return card_rel
+
+
+def _resolve_model_fidelity_svg(
+    source_dir: Path, out_dir: Path, model: Mapping[str, Any],
+) -> str | None:
+    slug = str(model.get("slug") or "")
+    stem = re.sub(r"-(?:bf16|fp8|nvfp4|mxfp4|q8|q4)$", "", slug)
+    if not stem or not re.fullmatch(r"[a-z0-9-]+", stem):
+        return None
+    path = _file(source_dir, f"docs/assets/models/{stem}-fidelity.svg", optional=True)
+    if not path.exists():
+        return None
+    return _sanitize_and_copy_svg(path, out_dir, f"assets/models/{stem}-fidelity.svg")
 
 
 def _build_model_architecture(m: dict, records: Sequence[dict] = ()) -> dict[str, Any]:
@@ -1027,12 +1082,252 @@ def _build_model_architecture(m: dict, records: Sequence[dict] = ()) -> dict[str
     return out
 
 
+def _canonical_native_pin_sha256(doc: Mapping[str, Any]) -> str:
+    """Export-invariant canonical SHA-256 of an unpacked receipt (drops only topology.placement.layers)."""
+    canon = json.loads(json.dumps(doc))
+    if isinstance(canon.get("topology"), dict) and isinstance(canon["topology"].get("placement"), dict):
+        canon["topology"]["placement"].pop("layers", None)
+    return hashlib.sha256(
+        json.dumps(canon, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _eligible_for_native_pin(rec: Mapping[str, Any]) -> bool:
+    """True only for uncapped receipts that lack top-level trust and carry zero sim/synthetic/test_only markers."""
+    if plan_evidence.receipt_origin(rec) != "unverified":
+        return False
+    if "trust" in rec:
+        return False
+    if rec.get("test_only") or rec.get("synthetic") or rec.get("simulated"):
+        return False
+    rig = rec.get("rig") if isinstance(rec.get("rig"), Mapping) else {}
+    topo = rec.get("topology") if isinstance(rec.get("topology"), Mapping) else {}
+    topo_rig = topo.get("rig") if isinstance(topo.get("rig"), Mapping) else {}
+    for obj in (rig, topo_rig):
+        if obj.get("simulated") or obj.get("test_only") or obj.get("synthetic"):
+            return False
+    nodes = list(topo.get("nodes") or []) + list(rig.get("nodes") or [])
+    if any(isinstance(n, Mapping) and (n.get("simulated") or n.get("test_only") or n.get("synthetic")) for n in nodes):
+        return False
+    return True
+
+
+def _load_native_pins(source_dir: Path) -> dict[str, str]:
+    """Load optional SHA-256 pins for uncapped native hybrid receipts lacking top-level trust."""
+    pin_path = _file(source_dir, "benchmarks/native_pins.json", optional=True)
+    if not pin_path.is_file():
+        return {}
+    doc = _read_doc(pin_path)
+    if doc.get("schema") != "hybridafd.native_pins.v1":
+        raise ValueError("Unsupported native_pins schema")
+    pins_raw = doc.get("pins")
+    if not isinstance(pins_raw, list):
+        raise ValueError("Invalid native_pins list")
+    out: dict[str, str] = {}
+    for item in pins_raw:
+        if not isinstance(item, Mapping):
+            raise ValueError("Invalid native_pins entry")
+        rel = item.get("receipt_path")
+        sha = item.get("sha256")
+        if (not isinstance(rel, str) or not re.fullmatch(r"benchmarks/receipts/[\w.-]+\.json", rel)
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or rel in out):
+            raise ValueError(f"Invalid native_pins record: {rel!r}")
+        out[rel] = sha
+    return out
+
+
+def _weights_label(model: Mapping[str, Any], doc: Mapping[str, Any]) -> str:
+    """Derive exact weights label (e.g. 'BF16+FP8 K=8') from receipt config/provenance."""
+    cfg = doc.get("config") if isinstance(doc.get("config"), Mapping) else {}
+    prov = doc.get("provenance") if isinstance(doc.get("provenance"), Mapping) else {}
+    remote_q = cfg.get("remote_quant") or cfg.get("remote_quant_family") or prov.get("remote_quant_family")
+    if remote_q:
+        base_q = str(prov.get("quant_family") or model.get("quant_family") or model.get("quant") or "").upper()
+        rem_q = str(remote_q).upper()
+        k = cfg.get("local_layers")
+        if k is None and isinstance(cfg.get("local_layer_mask"), str):
+            try:
+                k = len(parse_layer_mask_spec(cfg["local_layer_mask"], model_backbone_layers(model)))
+            except ValueError:
+                k = None
+        if k is None:
+            runner = str((doc.get("engine") or {}).get("runner") or "")
+            m_mask = re.search(r"--local-layer-mask\s+([0-9a-fA-Fx,:-]+)", runner)
+            if m_mask:
+                try:
+                    k = len(parse_layer_mask_spec(m_mask.group(1), model_backbone_layers(model)))
+                except ValueError:
+                    k = None
+        return f"{base_q}+{rem_q} K={int(k)}" if k is not None else f"{base_q}+{rem_q}"
+    return str(model.get("quant") or model.get("quant_family") or "")
+
+
+_FIDELITY_SUITE_ORDER: tuple[tuple[str, str], ...] = (
+    ("ifeval", "IFEval"),
+    ("gsm8k", "GSM8K"),
+    ("humaneval_plus", "HumanEval+"),
+    ("mbpp_plus", "MBPP+"),
+)
+
+
+def _extract_fidelity(metrics: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract normalized Stage 1 KL and Stage 2 benchmark fidelity when recorded."""
+    fid = metrics.get("fidelity")
+    if not isinstance(fid, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    kl = fid.get("kl")
+    if isinstance(kl, Mapping):
+        out["kl"] = {
+            k: kl.get(k) for k in (
+                "mean_kl", "top1_agreement_pct", "comparison_kl", "comparison_label",
+                "delta_pct", "vocab_size", "tokens_evaluated", "reference_label",
+                "method", "is_reference",
+            ) if kl.get(k) is not None
+        }
+    s2 = fid.get("stage2")
+    if isinstance(s2, Mapping):
+        bms_raw = s2.get("benchmarks") if isinstance(s2.get("benchmarks"), Mapping) else {}
+        ordered_bms: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for key, label in _FIDELITY_SUITE_ORDER:
+            row = bms_raw.get(key)
+            if isinstance(row, Mapping):
+                seen_keys.add(key)
+                ordered_bms.append({
+                    "id": key, "label": label,
+                    **{k: row.get(k) for k in (
+                        "pct", "ref_pct", "passed", "n", "delta_vs_ref_pp",
+                        "ci95_half_pp", "mcnemar_p", "holm_p",
+                    ) if row.get(k) is not None},
+                })
+        for key in sorted(bms_raw):
+            if key in seen_keys or not isinstance(bms_raw[key], Mapping):
+                continue
+            row = bms_raw[key]
+            ordered_bms.append({
+                "id": key, "label": key.replace("_", " ").upper(),
+                **{k: row.get(k) for k in (
+                    "pct", "ref_pct", "passed", "n", "delta_vs_ref_pp",
+                    "ci95_half_pp", "mcnemar_p", "holm_p",
+                ) if row.get(k) is not None},
+            })
+        out["stage2"] = {
+            **{k: s2.get(k) for k in (
+                "suite", "thinking_mode", "reference_label", "is_reference", "min_holm_p", "verdict",
+            ) if s2.get(k) is not None},
+            "benchmarks": ordered_bms,
+        }
+    return out or None
+
+
+_GPU_FACET_ORDER: tuple[tuple[str, str], ...] = (
+    ("1x_5090", "1× RTX 5090"),
+    ("2x_5090", "2× RTX 5090"),
+    ("1x_6000", "1× RTX PRO 6000"),
+    ("2x_6000", "2× RTX PRO 6000"),
+    ("mac_only", "Mac only"),
+)
+
+_MAC_FACET_ORDER: tuple[tuple[str, str], ...] = (
+    ("48g", "48G"),
+    ("96g", "96G"),
+    ("128g", "128G"),
+    ("256g", "256G"),
+    ("512g", "512G"),
+    ("gpu_only", "GPU only"),
+)
+
+
+def _run_facets(mode: str, hw: Mapping[str, Any]) -> dict[str, str]:
+    """Classify a measured run into deterministic GPU and Mac filter facets."""
+    if mode == "standalone_mac":
+        gpu_id = "mac_only"
+    else:
+        gpus = int(hw.get("gpus") or 1)
+        vram = float(hw.get("gpu_vram_total_gib") or 0.0)
+        if gpus == 2:
+            gpu_id = "2x_5090" if vram <= 80.0 else "2x_6000"
+        else:
+            gpu_id = "1x_5090" if vram <= 40.0 else "1x_6000"
+
+    if mode == "standalone_gpu":
+        mac_id = "gpu_only"
+    else:
+        ram = int(round(float(hw.get("mac_ram_gib") or 0.0)))
+        mac_id = f"{ram}g" if ram in (48, 96, 128, 256, 512) else "512g"
+    return {"gpu": gpu_id, "mac": mac_id}
+
+
+def _short_rig_label(mode: str, hw: Mapping[str, Any], title: str) -> str:
+    """Concise rig label for aligned index table rows."""
+    if mode == "standalone_gpu":
+        vram = hw.get("gpu_vram_total_gib")
+        dev = str(hw.get("device") or title)
+        if "6000" in dev:
+            return f"RTX PRO 6000 {int(round(float(vram)))}G" if vram else "RTX PRO 6000"
+        return dev.split(" (", 1)[0]
+    if mode == "standalone_mac":
+        ram = hw.get("mac_ram_gib")
+        dev = str(hw.get("device") or title)
+        chip = "M5 Ultra" if "m5 ultra" in dev.lower() else (
+            "M5 Max" if "m5 max" in dev.lower() else (
+                "M4 Pro" if "m4 pro" in dev.lower() else dev.split(" (", 1)[0]
+            )
+        )
+        return f"{int(round(float(ram)))}G {chip}" if ram else chip
+    return title
+
+
+def _extract_preset_reproduce(
+    source_dir: Path,
+    filtered_cat: Catalog,
+    allowed_receipt_relpaths: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Collect CLI reproduce commands from presets without copying any projected metrics."""
+    parser = build_parser()
+    tuning = source_dir / "tuning"
+    if tuning.is_symlink() or any(p.is_symlink() for p in tuning.glob("*.json")):
+        raise ValueError("Unsafe tuning source")
+    original_root = plan_cmd.REPO_ROOT
+    original_evidence_root = plan_evidence.REPO_ROOT
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        plan_cmd.REPO_ROOT = plan_evidence.REPO_ROOT = source_dir
+        presets = _plan(parser, filtered_cat, ["--list-presets"])["payload"].get("presets") or []
+        for preset in presets:
+            rel = preset.get("receipt")
+            name = preset.get("name")
+            if rel not in allowed_receipt_relpaths or not isinstance(name, str):
+                continue
+            cell = _plan(parser, filtered_cat, ["--preset", name])
+            payload = cell["payload"]
+            result = payload if payload.get("ok") else payload.get("details", {})
+            row = result.get("selected") or result.get("plan")
+            raw_cmds = row.get("commands") if isinstance(row, Mapping) else None
+            commands = {
+                str(k): str(v) for k, v in (raw_cmds or {}).items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            out[rel] = {
+                "preset": name,
+                "plan_cmd": f"./hybridafd plan --preset {name}",
+                "commands": commands,
+            }
+    finally:
+        plan_cmd.REPO_ROOT = original_root
+        plan_evidence.REPO_ROOT = original_evidence_root
+    return out
+
+
 def _build_receipts_payload(
     source_dir: Path,
     out_dir: Path,
     active_models: Sequence[dict[str, Any]],
     *,
     release: str,
+    filtered_cat: Catalog | None = None,
 ) -> tuple[dict[str, Any], set[str]]:
     """Build release-scoped `receipts.json` and copy cards + scrubbed JSON receipts."""
     models_by_slug = {str(m["slug"]): m for m in active_models}
@@ -1041,8 +1336,10 @@ def _build_receipts_payload(
     baseline_items: list[dict[str, Any]] = []
     ids: set[str] = set()
     recorded_models: dict[str, list] = {}
+    masks_by_slug: dict[str, dict[str, list[int]]] = {}
+    native_pins = _load_native_pins(source_dir)
 
-    def record(model, doc, rel, mode, hardware):
+    def record(model, doc, rel, mode, hardware, *, raw_sha256: str | None = None):
         hybrid = mode == "hybrid"
         expected = schemas.BENCHMARK_SCHEMA if hybrid else schemas.STANDALONE_BASELINE_SCHEMA
         if doc.get("schema") != expected or not re.fullmatch(r"[\w.+-]+", doc["id"]) or doc["id"] in ids:
@@ -1071,13 +1368,73 @@ def _build_receipts_payload(
                 continue
             speedups[label] = {str(c): _paired_draft_effect(rec, run, c)
                                for c in [1, *(row["c"] for row in _extract_concurrency(run))]}
+        tier = _trust(rec)
+        if (hybrid and tier == "unverified" and _eligible_for_native_pin(rec)
+                and rel in native_pins and raw_sha256 == native_pins[rel]):
+            tier = "verified_native"
+        title = rig.get("name") or rig.get("label") or rec.get("title") or rec["id"]
+        highest_batch = conc[-1] if conc else None
+        pf32 = next((r for r in prefill if r.get("window") == "32k"), prefill[-1] if prefill else None)
+        c1_undrafted = c1["base_tok_s"]
+        if c1_undrafted is None and isinstance(speedups.get("primary", {}).get("1"), Mapping):
+            c1_undrafted = speedups["primary"]["1"].get("undrafted_tok_s")
+        opt_raw = metrics.get("opt_in_drafter")
+        opt_in = None
+        if isinstance(opt_raw, Mapping):
+            opt_c1_info = _extract_c1_metrics(opt_raw)
+            opt_c1 = opt_c1_info["active_tok_s"]
+            opt_conc = _extract_concurrency(opt_raw)
+            opt_sel = str((opt_raw.get("run_config") or {}).get("drafter_selection") or "DFlash2")
+            opt_label = "DFlash2" if "dflash" in opt_sel.lower() else opt_sel
+            opt_batch = opt_conc[-1] if opt_conc else None
+            opt_in = {
+                "name": opt_label,
+                "c1_tok_s": opt_c1,
+                "c1_workloads": opt_c1_info["workloads"],
+                "concurrency": opt_conc,
+                "batch": {
+                    "c": opt_batch["c"],
+                    "agg_tok_s": opt_batch["agg_tok_s"],
+                    "agg_method": opt_batch["agg_method"],
+                } if opt_batch else None,
+            }
+        runner = (doc.get("engine") or {}).get("runner")
+        card_svg, fidelity_svg = (
+            _resolve_card_assets(source_dir, out_dir, rec, rel)
+            if hybrid else _render_standalone_card_assets(out_dir, rec, model)
+        )
         return {
             "id": rec["id"], "filename": Path(rel).name, "receipt_path": rel,
-            "receipt_json": asset, "card_svg": _resolve_card_svg(source_dir, out_dir, rec, rel) if hybrid else None,
+            "receipt_json": asset, "card_svg": card_svg, "fidelity_svg": fidelity_svg,
             "mode": mode, "model_slug": model["slug"], "model_name": model["name"],
             "quant": model["quant"], "quant_family": model["quant_family"],
-            "title": rig.get("name") or rig.get("label") or rec.get("title") or rec["id"],
-            "trust_tier": _trust(rec), "sim": _extract_sim_provenance(rec),
+            "weights_label": _weights_label(model, doc),
+            "title": title, "short_rig": _short_rig_label(mode, hardware, title),
+            "trust_tier": tier, "sim": _extract_sim_provenance(rec),
+            "facets": _run_facets(mode, hardware),
+            "headline": {
+                "c1_tok_s": c1["active_tok_s"],
+                "c1_workloads": c1["workloads"],
+                "c1_undrafted_tok_s": c1_undrafted,
+                "batch": {
+                    "c": highest_batch["c"],
+                    "agg_tok_s": highest_batch["agg_tok_s"],
+                    "agg_method": highest_batch["agg_method"],
+                } if highest_batch else None,
+                "opt_in": {
+                    "name": opt_in["name"],
+                    "c1_tok_s": opt_in["c1_tok_s"],
+                    "c1_workloads": opt_in["c1_workloads"],
+                    "batch": opt_in["batch"],
+                } if opt_in else None,
+                "prefill_32k": {
+                    "prompt_tokens": pf32["prompt_tokens"],
+                    "cold_tok_s": pf32["cold_tok_s"],
+                    "warm_ttft_s": pf32["warm_ttft_s"],
+                } if pf32 else None,
+            },
+            "fidelity": _extract_fidelity(metrics),
+            "reproduce": ({"runner": str(runner)} if (not hybrid and isinstance(runner, str) and runner.strip()) else None),
             "hardware": hardware, "prompt_set_epoch": _detect_prompt_set_epoch(rec),
             "kernel_fingerprint": rec.get("kernel_fingerprint"),
             "numerics_fingerprint": rec.get("numerics_fingerprint"),
@@ -1087,6 +1444,7 @@ def _build_receipts_payload(
                 "c1_active_tok_s": c1["active_tok_s"], "c1_base_tok_s": c1["base_tok_s"],
                 "c1_dflash2_tok_s": c1["dflash2_tok_s"], "c1_workloads": c1["workloads"],
                 "concurrency": conc, "prefill": prefill, "draft_effect": speedups,
+                "opt_in": opt_in,
                 "prefill_8k_tok_s": by_length.get(8192, {}).get("cold_tok_s"),
                 "prefill_32k_tok_s": by_length.get(32768, {}).get("cold_tok_s"),
                 "warm_32k_ttft_s": by_length.get(32768, {}).get("warm_ttft_s"),
@@ -1099,7 +1457,9 @@ def _build_receipts_payload(
         for rel in model.get("measured_receipts", []):
             if not re.fullmatch(r"benchmarks/receipts/[\w.-]+\.json", rel) or rel in allowed_receipt_relpaths:
                 raise ValueError("Unexpected or duplicate release receipt path")
-            doc = _read_doc(_file(source_dir, rel))
+            rfile = _file(source_dir, rel)
+            doc = _read_doc(rfile)
+            pin_sha = _canonical_native_pin_sha256(doc)
             if (doc["topology"]["model"]["id"] != model["upstream_repo"]
                     or doc.get("config", {}).get("model_slug", slug) != slug):
                 raise ValueError(f"Receipt identity mismatch: {rel}")
@@ -1116,8 +1476,16 @@ def _build_receipts_payload(
                     hw["local_layers"] = len(layers)
                 if hw["local_layers"] != len(layers) or hw["rank1_local_layers"] is not None:
                     raise ValueError(f"Inconsistent layer mask in {rel}")
-                hw["local_layer_mask"] = format_layer_mask_ranges(layers)
-            hybrid_items.append(record(model, doc, rel, "hybrid", hw))
+                formatted = format_layer_mask_ranges(layers)
+                hw["local_layer_mask"] = formatted
+                masks_by_slug.setdefault(slug, {})[formatted] = sorted(layers)
+            hybrid_items.append(record(model, doc, rel, "hybrid", hw, raw_sha256=pin_sha))
+
+    if filtered_cat is not None:
+        reproduce_by_rel = _extract_preset_reproduce(source_dir, filtered_cat, allowed_receipt_relpaths)
+        for item in hybrid_items:
+            if item["receipt_path"] in reproduce_by_rel:
+                item["reproduce"] = reproduce_by_rel[item["receipt_path"]]
 
     bl_dir = source_dir / "benchmarks/baselines"
     if bl_dir.is_symlink() or bl_dir.parent.is_symlink():
@@ -1149,6 +1517,23 @@ def _build_receipts_payload(
         }
         baseline_items.append(record(models_by_slug[slug], doc, rel, mode, hw))
 
+    all_runs = [*hybrid_items, *baseline_items]
+    gpu_counts: dict[str, int] = {}
+    mac_counts: dict[str, int] = {}
+    for item in all_runs:
+        gpu_counts[item["facets"]["gpu"]] = gpu_counts.get(item["facets"]["gpu"], 0) + 1
+        mac_counts[item["facets"]["mac"]] = mac_counts.get(item["facets"]["mac"], 0) + 1
+    facets_out = {
+        "gpu": [
+            {"id": fid, "label": label, "count": gpu_counts[fid]}
+            for fid, label in _GPU_FACET_ORDER if gpu_counts.get(fid)
+        ],
+        "mac": [
+            {"id": fid, "label": label, "count": mac_counts[fid]}
+            for fid, label in _MAC_FACET_ORDER if mac_counts.get(fid)
+        ],
+    }
+
     payload = {
         "schema": "hybridafd.pages_receipts.v1",
         "release": release,
@@ -1162,10 +1547,13 @@ def _build_receipts_payload(
                 "total_gib": round(float(m.get("total_gib") or 0.0), 1),
                 "standalone_supported": bool(m.get("standalone_supported", False)),
                 "public_release": str(m.get("public_release") or release),
+                "mask_layers": masks_by_slug.get(str(m["slug"]), {}),
+                "fidelity_suite_svg": _resolve_model_fidelity_svg(source_dir, out_dir, m),
                 "arch": _build_model_architecture(m, recorded_models.get(m["slug"], [])),
             }
             for m in active_models
         ],
+        "facets": facets_out,
         "prompt_set_epochs": {
             f"{length}-tok": f"{length}-token completion budget" for length in (128, 256, 512)
         },
@@ -1855,7 +2243,7 @@ def _build_predictions_payload(
 
 SHELL_FILES = ("index.html", "styles.css", "app.js", "fabric-view.js", ".nojekyll")
 FABRIC_COMPONENT_FILES = ("core.js", "fabric.js")
-DATA_ROOTS = ("receipts", "predictions", "calibration")
+DATA_ROOTS = ("receipts",)
 
 
 def _copy_static_shell(source_dir: Path, out_dir: Path) -> None:
@@ -1940,13 +2328,20 @@ def verify_built_site(
     rec_doc = roots.get("receipts", {})
     for group in ("hybrid_receipts", "standalone_baselines"):
         for item in rec_doc.get(group) or []:
-            for key in ("card_svg", "receipt_json"):
+            for key in ("card_svg", "fidelity_svg", "receipt_json"):
                 rel = item.get(key)
                 if key == "receipt_json" or rel is not None:
                     if not isinstance(rel, str) or not rel.startswith("assets/"):
                         errors.append(f"Invalid {key} path")
                     else:
                         check_link(rel, key)
+    for model_item in rec_doc.get("models") or []:
+        fsvg = model_item.get("fidelity_suite_svg")
+        if fsvg is not None:
+            if not isinstance(fsvg, str) or not fsvg.startswith("assets/models/"):
+                errors.append("Invalid fidelity_suite_svg path")
+            else:
+                check_link(fsvg, "fidelity_suite_svg")
 
     tok_p = out_dir / "tokens.css"
     if tok_p.is_file():
@@ -1974,10 +2369,12 @@ def verify_built_site(
         ("lab_model", re.compile(_lab_model_pat, re.IGNORECASE)),
     )
     ui_jargon_rx = re.compile(
-        r"\b(?:Flagship|Halo|Consumer|Prosumer|Roadmap|Gate\s+5|HybridAFD\s+Studio|Live\s+Studio|Tier\s+[13]|beast\s+mode)\b|"
+        r"\b(?:Flagship|Halo|Consumer|Prosumer|Roadmap|Gate\s+5|HybridAFD\s+Studio|Live\s+Studio|Tier\s+[13]|"
+        r"beast\s+mode|Tessera|sku\s+only|Projected|Calibration)\b|"
         r"(?<!text-)\banchors?\b",
         re.IGNORECASE,
     )
+    data_projected_rx = re.compile(r'"(?:predicted_benchmark|band_pct)"')
     for p in sorted(out_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in {".json", ".svg", ".html", ".css", ".js"}:
             continue
@@ -1994,6 +2391,10 @@ def verify_built_site(
             m_ui = ui_jargon_rx.search(txt)
             if m_ui is not None:
                 errors.append(f"{rel} [ui_copy_hygiene] forbidden term {m_ui.group(0)!r}")
+        if rel.startswith("data/"):
+            m_proj = data_projected_rx.search(txt)
+            if m_proj is not None:
+                errors.append(f"{rel} [measured_only] forbidden projected key {m_proj.group(0)!r}")
         if p.suffix.lower() == ".css" and re.search(r"@import|\\|(?:url|image(?:-set)?|src)\s*\(", txt, re.I):
             errors.append(f"{rel} [static_only] unexpected style resource")
         if p.suffix.lower() == ".js":
@@ -2007,7 +2408,7 @@ def verify_built_site(
             if ("/api/" in txt or re.search(r"\b(?:import\s*\(|XMLHttpRequest|WebSocket|sendBeacon\b)", txt)
                     or any(req.strip() not in allowed for req in requests)):
                 errors.append(f"{rel} [static_only] unexpected data source")
-        if rel.startswith(("data/", "assets/cards/")):
+        if rel.startswith(("data/", "assets/cards/", "assets/models/")):
             m_b32 = _B32_CLEAN_RX.search(txt)
             if m_b32 is not None:
                 errors.append(f"{rel} [b32_badge] leaked {m_b32.group(0)!r}")
@@ -2073,32 +2474,16 @@ def _build(src_root: Path, out_root: Path, release: str, compact: bool) -> dict[
     _copy_static_shell(src_root, out_root)
     (out_root / "tokens.css").write_text(generate_tokens_css(), encoding="utf-8")
 
-    # 2. Emit release-scoped receipts.json + SVG cards + scrubbed raw receipts
-    receipts_payload, allowed_receipts = _build_receipts_payload(
+    # 2. Emit release-scoped receipts.json + SVG cards + scrubbed raw receipts (measured-only)
+    receipts_payload, _allowed_receipts = _build_receipts_payload(
         src_root,
         out_root,
         active_models,
         release=release,
+        filtered_cat=filtered_cat,
     )
 
-    # 3. Emit calibration.json from release-scoped calibration_manifest entries (all 3 tiers)
-    calibration_payload, verified_pred_pairs_by_tier = _build_calibration_payload(
-        src_root,
-        filtered_cat,
-        allowed_receipts,
-        receipts_payload,
-        release=release,
-    )
-
-    # 4. Emit precomputed predictions.json via real Python solver
-    predictions_payload = _build_predictions_payload(
-        filtered_cat,
-        receipts_payload,
-        verified_pred_pairs_by_tier,
-        release=release,
-    )
-
-    roots = {"receipts": receipts_payload, "calibration": calibration_payload, "predictions": predictions_payload}
+    roots = {"receipts": receipts_payload}
     fingerprint = _source_hash(roots)
     for name, doc in roots.items():
         doc["source_sha256"] = fingerprint
@@ -2113,19 +2498,16 @@ def _build(src_root: Path, out_root: Path, release: str, compact: bool) -> dict[
         "release": release,
         "priors_version": SOLVER_PRIORS_VERSION,
         "source_sha256": fingerprint,
-        "preset_cells": len(predictions_payload["presets"]),
         "active_models": [m["slug"] for m in active_models],
         "hybrid_receipts": len(receipts_payload["hybrid_receipts"]),
         "standalone_baselines": len(receipts_payload["standalone_baselines"]),
-        "hybrid_grid_cells": len(predictions_payload["hybrid"]),
-        "standalone_grid_cells": len(predictions_payload["standalone"]),
-        "calibration_receipts": calibration_payload["receipt_count"],
+        "preset_reproduce_count": sum(1 for r in receipts_payload["hybrid_receipts"] if r.get("reproduce")),
         "verification": verify_res,
     }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Build static HybridAFD GitHub Pages site (zero backend, zero JS solver drift).")
+    ap = argparse.ArgumentParser(description="Build static HybridAFD GitHub Pages site (measured-only receipts explorer).")
     ap.add_argument("--source-dir", default=str(REPO_ROOT), help="Source repository or staged public export directory.")
     ap.add_argument("--site-src", default=None, help="Static shell source directory (defaults to <source-dir>/site).")
     ap.add_argument("--out", default=str(REPO_ROOT / "_site"), help="Output build directory (default: _site).")
@@ -2148,7 +2530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"[pages] Built v{res['release']} -> {res['out_dir']} | "
             f"models={len(res['active_models'])} receipts={res['hybrid_receipts']}+{res['standalone_baselines']} "
-            f"grid={res['hybrid_grid_cells']}+{res['standalone_grid_cells']} "
+            f"presets={res['preset_reproduce_count']} "
             f"data_gz={v.get('total_gzip_bytes', 0) / 1024:.1f} KiB"
         )
     return 0

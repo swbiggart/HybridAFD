@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Offline Pages checks on a small cross-section of the production grid."""
+"""Offline Pages checks: measured-only static site gate plus planner/calibration parity."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -57,17 +56,21 @@ def dump(path, doc):
     path.write_text(json.dumps(doc), encoding="utf-8")
 
 
-def build(out, *, source=ROOT, release=RELEASE, requests=()):
-    with patch.object(pages, "_requests", return_value=requests):
-        return pages.build_pages_site(source_dir=source, out_dir=out, release=release, check=True)
+def build(out, *, source=ROOT, release=RELEASE):
+    return pages.build_pages_site(source_dir=source, out_dir=out, release=release, check=True)
 
 
 def stage(root):
-    """Independent public input tree, including compact snapshot references."""
+    """Independent public input tree, including compact snapshot references and native pins."""
     cat, models = pages._filter_catalog_for_release(ROOT, RELEASE)
     dump(root / "models/catalog.json", cat)
-    names = {"VERSION", *("site/" + n for n in pages.SHELL_FILES),
-             *("dashboard/ui/components/" + n for n in pages.FABRIC_COMPONENT_FILES)}
+    names = {
+        "VERSION",
+        *("site/" + n for n in pages.SHELL_FILES),
+        *("dashboard/ui/components/" + n for n in pages.FABRIC_COMPONENT_FILES),
+    }
+    if (ROOT / "benchmarks/native_pins.json").is_file():
+        names.add("benchmarks/native_pins.json")
     paths = {rel for m in models for rel in m["measured_receipts"]}
     for name in names | paths:
         dst = root / name
@@ -95,18 +98,400 @@ def roundtrip(value):
     return pages.decode_plan(pages.hydrate_plan_tables(wire), ref)
 
 
-class PagesPlannerTests(unittest.TestCase):
+class PagesReceiptsSiteTests(unittest.TestCase):
+    """Fast measured-only static site gate."""
+
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.out = Path(tmp.name) / "pages"
-        cls.meta = build(cls.out, requests=REQUESTS)
-        cls.receipts, cls.pred, cls.cal = [read(cls.out / "data" / (k + ".json")) for k in pages.DATA_ROOTS]
-        cls.tables = pages.hydrate_plan_tables(cls.pred["tables"])
+        cls.meta = build(cls.out)
+        cls.receipts = read(cls.out / "data/receipts.json")
         data, _ = pages._filter_catalog_for_release(ROOT, RELEASE)
         cls.catalog = pages.Catalog(data, path=ROOT / "models/catalog.json")
+
+    def test_release_gate_and_no_future_or_private_slug(self):
+        self.assertEqual(pages.DATA_ROOTS, ("receipts",))
+        self.assertLess(pages.parse_version("0.3.0-rc1"), pages.parse_version("0.3.0"))
+        self.assertEqual(pages.parse_version("v0.3.0"), pages.parse_version("0.3.0"))
+        active = set(self.meta["active_models"])
+        raw = read(ROOT / "models/catalog.json")
+        for m in raw["models"]:
+            if m.get("lab_only") or not m.get("public_release"):
+                self.assertNotIn(m["slug"], active)
+        self.assertEqual(self.receipts["source_sha256"], self.meta["source_sha256"])
+        self.assertNotIn("git_sha", self.receipts)
+        self.assertFalse((self.out / "data/predictions.json").exists())
+        self.assertFalse((self.out / "data/calibration.json").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            for version in ("0.3.0-rc1", "v999.0.0", "latest"):
+                with self.assertRaises(ValueError):
+                    build(out, release=version)
+                self.assertFalse(out.exists())
+            early = build(out, release="0.1.0")
+            self.assertEqual(early["active_models"], ["deepseek-v41-flash"])
+            self.assertNotIn("qwen4-35b", (out / "data/receipts.json").read_text())
+
+    def test_provenance_pins_masks_fidelity_and_facets(self):
+        self.assertEqual(pages._trust({"rig": {}}), "unverified")
+        self.assertEqual(pages._trust({"trust": "verified_native"}), "verified_native")
+        self.assertEqual(pages._trust({"trust": "sim_cap", "simulated": True}), "verified_sim")
+        self.assertEqual(pages._trust({"trust": "sim_cap"}), "unverified")
+        self.assertEqual(pages._trust({"trust": "verified_native", "rig": {"nodes": [{"simulated": True}]}}),
+                         "unverified")
+        self.assertEqual(pages._trust({"trust": "verified_native", "synthetic": True}), "unverified")
+        self.assertEqual(pages._trust({"rig": {"simulated": False}}), "verified_native")
+        self.assertEqual(pages._trust({"rig": {"simulated": False, "nodes": [{"simulated": True}]}}),
+                         "verified_sim")
+
+        # Pin eligibility fails closed on test_only, synthetic, simulated, or explicit trust records.
+        self.assertFalse(pages._eligible_for_native_pin({"test_only": True}))
+        self.assertFalse(pages._eligible_for_native_pin({"synthetic": True}))
+        self.assertFalse(pages._eligible_for_native_pin({"trust": "sim_cap"}))
+        self.assertFalse(pages._eligible_for_native_pin({"rig": {"simulated": True}}))
+        self.assertTrue(pages._eligible_for_native_pin({"rig": {"label": "Native uncapped"}}))
+
+        recs = self.receipts["hybrid_receipts"]
+        baselines = self.receipts["standalone_baselines"]
+        all_runs = [*recs, *baselines]
+        self.assertTrue(baselines)
+        self.assertTrue(all(r.get("card_svg") for r in all_runs))
+        # Standalone cards must not mislabel drafted runs as Undrafted decode and must show peak GiB.
+        for b in baselines:
+            svg_txt = (self.out / b["card_svg"]).read_text(encoding="utf-8")
+            if b["id"] == "standalone_m5ultra_512g_nemotron3_super_nvfp4":
+                self.assertIn("Undrafted decode", svg_txt)
+            else:
+                self.assertNotIn("Undrafted decode", svg_txt)
+            if b["id"] == "standalone_m5ultra_512g_minimax_m3_nvfp4":
+                self.assertIn("252.6 / 440 GiB", svg_txt)
+                self.assertIn("Copy-drafter decode", svg_txt)
+        self.assertTrue(any(r["hardware"]["local_layers"] == 0 for r in recs))
+        self.assertTrue(any(r["hardware"]["rank1_local_layers"] is not None for r in recs))
+
+        # Native pins upgrade the 4 uncapped hybrid runs cleanly; 0 hybrid runs remain unverified.
+        self.assertEqual(sum(r["trust_tier"] == "verified_native" for r in recs), 4)
+        self.assertEqual(sum(r["trust_tier"] == "unverified" for r in recs), 0)
+
+        # Mixed-quant sandwiches carry accurate weights_label rather than pure BF16.
+        by_id = {r["id"]: r for r in all_runs}
+        self.assertEqual(by_id["qwen4-35b-bf16-fp8-knapsack-k8-sim5090-sim96g-m5ultra-100gbe"]["weights_label"], "BF16+FP8 K=8")
+        self.assertEqual(by_id["standalone-rtx6000-96g-qwen4-bf16-fp8-k8"]["weights_label"], "BF16+FP8 K=8")
+
+        # Fidelity KL + Stage 2 extracted on the 4 measured Qwen4 runs.
+        with_fidelity = [r for r in all_runs if r.get("fidelity")]
+        self.assertEqual(len(with_fidelity), 4)
+        for r in with_fidelity:
+            self.assertIn("kl", r["fidelity"])
+            self.assertIn("stage2", r["fidelity"])
+            self.assertTrue(r["fidelity"]["stage2"]["benchmarks"])
+
+        # Facet counts sum exactly to total runs.
+        facets = self.receipts["facets"]
+        self.assertEqual(sum(f["count"] for f in facets["gpu"]), len(all_runs))
+        self.assertEqual(sum(f["count"] for f in facets["mac"]), len(all_runs))
+
+        # Mask layers live directly on receipts.json models for full fabric coverage.
+        masks = {m["slug"]: m["mask_layers"] for m in self.receipts["models"]}
+        self.assertTrue(any(masks.values()))
+        for rec in recs:
+            hw = rec["hardware"]
+            raw = pages.receipt_evidence.loads((ROOT / rec["receipt_path"]).read_text())
+            for key in ("wire_req_bytes", "wire_resp_bytes"):
+                self.assertEqual(hw[key], raw["topology"]["model"].get(key))
+            if rec["trust_tier"] == "verified_sim":
+                self.assertTrue(rec["sim"])
+                self.assertEqual(hw["local_layers"], raw["config"]["local_layers"])
+            mask = hw["local_layer_mask"]
+            if mask is not None:
+                indices = pages.parse_layer_mask_spec(mask, pages.model_backbone_layers(self.catalog.get_model(rec["model_slug"])))
+                self.assertEqual(masks[rec["model_slug"]][mask], sorted(indices))
+            for node in hw["nodes"]:
+                found = next((n for n in raw["metrics"]["memory"]["nodes"] if n["node_id"] == node["id"]), None)
+                if found:
+                    self.assertEqual(node["used_gib"], found["peak_gib"])
+                    self.assertEqual(node["mem_limit_gib"], found["limit_gib"])
+            metric = rec["metrics"]
+            windows = {r["prompt_tokens"]: r["cold_tok_s"] for r in metric["prefill"]}
+            for n in (8, 32):
+                self.assertEqual(metric[f"prefill_{n}k_tok_s"], windows.get(n * 1024))
+            if raw.get("fingerprint_schema") != 2:
+                self.assertFalse(any(metric["draft_effect"]["primary"].values()))
+            self.assertNotIn("text_preview", (self.out / rec["receipt_json"]).read_text())
+
+        # Native pin fails closed back to unverified if receipt bytes or hash change.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "stage"
+            stage(root)
+            pins_path = root / "benchmarks/native_pins.json"
+            pins_doc = read(pins_path)
+            pins_doc["pins"][0]["sha256"] = "0" * 64
+            dump(pins_path, pins_doc)
+            out = Path(tmp) / "site"
+            build(out, source=root)
+            built = read(out / "data/receipts.json")
+            target_rel = pins_doc["pins"][0]["receipt_path"]
+            target_rec = next(r for r in built["hybrid_receipts"] if r["receipt_path"] == target_rel)
+            self.assertEqual(target_rec["trust_tier"], "unverified")
+
+        memory = pages._extract_memory_summary({"memory": {"swap_delta_mb": 0, "system_swap_used_mb": 17}})
+        self.assertEqual((memory["swap_delta_mb"], memory["swap_used_mb"]), (0, 17))
+        self.assertIsNone(pages._extract_memory_summary({})["swap_used_mb"])
+        for length in (128, 256, 512, None):
+            row = {"agg_method": "wall", "max_completion_tokens": length}
+            self.assertEqual(pages._detect_prompt_set_epoch({"metrics": {"concurrency": [row]}}),
+                             f"{length}-tok" if length else "unknown")
+
+    def test_staged_builds_are_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            source = base / "stage"
+            stage(source)
+            for name in ("one", "two"):
+                build(base / name, source=source)
+            self.assertEqual(read(base / "one/data/receipts.json")["standalone_baselines"], [])
+            self.assertFalse(any((base / "one/assets/cards").glob("*")))
+            for f in (base / "one").rglob("*"):
+                if f.is_file():
+                    self.assertEqual(f.read_bytes(), (base / "two" / f.relative_to(base / "one")).read_bytes())
+
+    def test_relative_assets_renderer_palette_and_packaging(self):
+        css = (self.out / "tokens.css").read_text()
+        self.assertEqual(css, pages.generate_tokens_css())
+        for key in ("PLANE", "PANEL", "SCREEN", "INK1", "CYAN", "GREEN", "VIOLET", "MAG_3", "WARN", "FAULT"):
+            name = key.lower().replace("_", "-").replace("ink1", "ink-1")
+            self.assertIn(f"--{name}: {pages.TOKENS[key].css};", css)
+        for name in pages.FABRIC_COMPONENT_FILES:
+            self.assertEqual((self.out / "components" / name).read_bytes(),
+                             (ROOT / "dashboard/ui/components" / name).read_bytes())
+        arch = next(m["arch"] for m in self.receipts["models"] if m["slug"] == "deepseek-v41-flash")
+        self.assertEqual((arch["layers"], arch["experts"], arch["features"]["engram_layers"]), (40, 384, [1, 14]))
+        self.assertEqual(arch["drafter"]["name"], "DSpark")
+        models = {m["slug"]: m["arch"] for m in self.receipts["models"]}
+        self.assertEqual(models["hy4-flash-fp8"]["features"]["engram_layers"], [1, 11, 21, 31])
+        for model in models.values():
+            for total, pair in model["wire_by_total"].items():
+                self.assertEqual(sum(pair), int(total))
+        package = ROOT / "packages/fabrictune"
+        self.assertIn("data/host_calibration.json", (package / "pyproject.toml").read_text())
+        self.assertTrue((package / "src/fabrictune/data/host_calibration.json").is_file())
+
+    def test_budget_and_measured_only_data_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = shutil.copytree(self.out, Path(tmp) / "site")
+            before = pages.verify_built_site(out)
+            self.assertTrue(before["ok"], before["errors"])
+            self.assertEqual(pages.MAX_DATA_GZIP_BYTES, 512000)
+            self.assertLess(before["total_gzip_bytes"], pages.MAX_DATA_GZIP_BYTES)
+            rel = "nested/shard.json"
+            extra = out / "data" / rel
+            dump(extra, {"more": "a" * 20})
+            after = pages.verify_built_site(out, max_gzip_bytes=before["total_gzip_bytes"])
+            self.assertFalse(after["ok"])
+            self.assertEqual(after["files"][rel]["gzip_bytes"], len(gzip.compress(extra.read_bytes(), mtime=0)))
+            extra.unlink()
+            for change in (
+                {"release": "7.8.9"},
+                {"priors_version": "?"},
+                {"synthetic": True},
+                {"predicted_benchmark": {}},
+                {"band_pct": 10.0},
+            ):
+                dump(out / "data/receipts.json", {**self.receipts, **change})
+                self.assertFalse(pages.verify_built_site(out)["ok"], str(change))
+
+    def test_untrusted_input_output_and_stage_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "stage"
+            out = Path(tmp) / "out"
+            stage(root)
+            for rel in ("site/index.html", "dashboard/ui/components/core.js",
+                        self.receipts["hybrid_receipts"][0]["receipt_path"]):
+                src = root / rel
+                src.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    build(out, source=root)
+                src.symlink_to(ROOT / rel)
+                with self.assertRaises(ValueError):
+                    build(out, source=root)
+                src.unlink()
+                shutil.copyfile(ROOT / rel, src)
+            with self.assertRaisesRegex(ValueError, "verification"):
+                pages.build_pages_site(source_dir=root, out_dir=out, check=False)
+            with self.assertRaises(ValueError):
+                pages.build_pages_site(source_dir=root, site_src_dir=ROOT / "site", out_dir=out)
+            self.assertFalse(out.exists())
+            out.mkdir()
+            stale = out / "old"
+            stale.write_text("preserve")
+            with self.assertRaises(ValueError):
+                build(out, source=root)
+            self.assertEqual(stale.read_text(), "preserve")
+            with self.assertRaises(ValueError):
+                pages._file(root, "../VERSION")
+            with self.assertRaises(ValueError):
+                pages._file(root, "/VERSION")
+            probe = root / "probe.json"
+            for invalid in ('{"a":1,"a":2}', '{"value":NaN}', '{"lab_only":true}',
+                            '{"publishable":false}', '{"nested":[{"synthetic":true}]}', '{"__proto__":{}}',
+                            '{"synthetic":"true"}', '{"publishable":0}'):
+                probe.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    pages._read_doc(probe)
+
+    def test_shared_card_needs_explicit_release_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item = self.receipts["hybrid_receipts"][0]
+            rel = item["receipt_path"]
+            raw = pages._read_doc(ROOT / rel)
+            slug = re.sub(r"[^a-z0-9]+", "-", raw["topology"]["model"]["name"].lower()).strip("-") + "-shared"
+            card = f"assets/cards/{slug}/card.svg"
+            src = root / "docs" / card
+            src.parent.mkdir(parents=True)
+            src.write_text('<svg><rect fill="url(#a)"/></svg>')
+            matrix = root / "docs/HARDWARE_MATRIX.md"
+            row = f"| [SVG]({card}) · [JSON](../{rel}) |"
+            out = root / "out"
+            matrix.write_text(row.replace(rel, "other.json"))
+            self.assertIsNone(pages._resolve_card_svg(root, out, raw, rel))
+            matrix.write_text(row)
+            self.assertEqual(pages._resolve_card_svg(root, out, raw, rel), card)
+            self.assertEqual((out / card).read_bytes(), src.read_bytes())
+            matrix.write_text(row + "\n" + row.replace(slug, "other"))
+            with self.assertRaises(ValueError):
+                pages._resolve_card_svg(root, out, raw, rel)
+
+    def test_bad_identity_and_active_svg_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage(root)
+            item = self.receipts["hybrid_receipts"][0]
+            path = root / item["receipt_path"]
+            raw = pages._read_doc(path)
+            raw["topology"]["model"]["id"] = "wrong"
+            dump(path, raw)
+            out = root / "attempt"
+            with self.assertRaisesRegex(ValueError, "identity"):
+                build(out, source=root)
+            self.assertFalse(out.exists())
+            card = root / "docs/assets/cards" / pages._model_rig_slug(raw) / "card.svg"
+            card.parent.mkdir(parents=True)
+            for unsafe in ("<script/>", '<g onload="alert(1)"/>', '<use href="//example.invalid"/>',
+                           '<style>@import "hidden";</style>', '<rect fill="url(elsewhere)"/>',
+                           '<style>&#64;import "hidden";</style>', '<rect fill="&#117;rl(elsewhere)"/>'):
+                card.write_text(f"<svg>{unsafe}</svg>")
+                with self.assertRaises(ValueError):
+                    pages._resolve_card_svg(root, out, raw)
+            self.assertFalse(out.exists())
+
+    def test_private_paths_and_broken_static_links_fail_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = shutil.copytree(self.out, Path(tmp) / "site")
+            script = out / "app.js"
+            original = script.read_text()
+            for bad in ("/" + "home/operator/private", "192." + "168.1.1", "node." + "lan",
+                        'fetch("https://example.invalid/")', 'import "./absent.js"', 'import "/external.js"',
+                        'import("//example.invalid/")', 'new WebSocket("wss://example.invalid")',
+                        "node." + "local", "/srv/" + "llm/data", "hf_" + "A" * 20,
+                        "withheld-model", "Gate" + " 5", "Road" + "map",
+                        "Tes" + "sera", "sku" + " only", "Proj" + "ected", "Cali" + "bration"):
+                script.write_text(original + "\n" + bad)
+                result = pages.verify_built_site(out, forbidden_slugs=["withheld-model"])
+                self.assertFalse(result["ok"], bad)
+            script.write_text(original)
+            style = out / "styles.css"
+            css = style.read_text()
+            style.write_text(css + '\n@import "//example.invalid";')
+            self.assertFalse(pages.verify_built_site(out)["ok"])
+            style.write_text(css)
+            card = self.receipts["hybrid_receipts"][0]
+            (out / card["receipt_json"]).unlink()
+            self.assertFalse(pages.verify_built_site(out)["ok"])
+
+    def test_shell_relative_fetches_and_measured_only_ui(self):
+        tags = []
+
+        class Shell(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                tags.append((tag, dict(attrs)))
+
+        html = (self.out / "index.html").read_text()
+        Shell().feed(html)
+        ids = [a["id"] for _, a in tags if "id" in a]
+        self.assertEqual(len(ids), len(set(ids)))
+        for _, attrs in tags:
+            for ref in ("aria-controls", "aria-labelledby", "for"):
+                if ref in attrs:
+                    self.assertIn(attrs[ref], ids)
+        self.assertEqual(sum(a.get("role") == "tab" for _, a in tags), 0)
+        app = (self.out / "app.js").read_text()
+        self.assertTrue(set(re.findall(r'\$\("([^"]+)"\)', app)) <= set(ids))
+        self.assertEqual(set(re.findall(r'fetch\("([^"]+)"\)', app)),
+                         {"./data/" + k + ".json" for k in pages.DATA_ROOTS})
+        self.assertNotIn(".sort(", app)
+        self.assertNotIn(".performance", app)
+        self.assertNotIn("eval(", app)
+        self.assertNotIn("/api/", app)
+        self.assertNotIn("/api/", (self.out / "fabric-view.js").read_text())
+        self.assertNotIn("buildTopologyForPlan", (self.out / "fabric-view.js").read_text())
+
+    def test_upload_and_deploy_are_public_main_only(self):
+        workflow = parse_workflow_yaml((ROOT / ".github/workflows/pages.yml").read_text())
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(set(workflow["on"]), {"push", "pull_request", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        for event in ("push", "pull_request"):
+            paths = workflow["on"][event]["paths"]
+            for source in ("cli/**", "packages/eval_contracts/**", "packages/fabrictune/**", "bench/**",
+                           "docs/HARDWARE_MATRIX.md", "slicer/slice.py", "tools/tune_runner.py", "packages/__init__.py",
+                           "models/catalog.json", "benchmarks/receipts/**", "benchmarks/baselines/**",
+                           "benchmarks/native_pins.json"):
+                self.assertIn(source, paths)
+        build_job, deploy = (workflow["jobs"][k] for k in ("build", "deploy"))
+        public = "github.repository == 'swbiggart/HybridAFD' && github.event.repository.visibility == 'public'"
+        trusted = (public + " && github.ref == 'refs/heads/main' && "
+                   "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')")
+        self.assertEqual(build_job["if"], public)
+        self.assertNotIn("permissions", build_job)
+        upload, = [step for step in build_job["steps"] if "upload-pages-artifact@" in step.get("uses", "")]
+        self.assertEqual(upload["if"], trusted)
+        self.assertEqual(upload["with"]["path"], "_site")
+        self.assertEqual(deploy["if"], trusted)
+        self.assertEqual(deploy["needs"], ["build"])
+        self.assertEqual(deploy["permissions"], {"pages": "write", "id-token": "write"})
+        for job in (build_job, deploy):
+            for step in job["steps"]:
+                if "uses" in step:
+                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                self.assertNotIn("--no-check", step.get("run", ""))
+
+
+class PlannerAndCalibrationParityTests(unittest.TestCase):
+    """Offline planner grid and calibration parity tests (kept active while Pages is measured-only)."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.out = Path(tmp.name) / "work"
+        cls.out.mkdir()
+        filtered_cat_dict, active_models = pages._filter_catalog_for_release(ROOT, RELEASE)
+        cls.catalog = pages.Catalog(filtered_cat_dict, path=ROOT / "models/catalog.json")
         cls.parser = build_parser()
+        cls.receipts, cls.allowed = pages._build_receipts_payload(
+            ROOT, cls.out, active_models, release=RELEASE, filtered_cat=cls.catalog,
+        )
+        cls.cal, pairs = pages._build_calibration_payload(
+            ROOT, cls.catalog, cls.allowed, cls.receipts, release=RELEASE,
+        )
+        with patch.object(pages, "_requests", return_value=REQUESTS):
+            cls.pred = pages._build_predictions_payload(
+                cls.catalog, cls.receipts, pairs, release=RELEASE,
+            )
+        cls.tables = pages.hydrate_plan_tables(cls.pred["tables"])
 
     def test_every_profile_goal_and_route_is_requested_once(self):
         rows = list(pages._requests())
@@ -243,40 +628,6 @@ class PagesPlannerTests(unittest.TestCase):
         self.assertIn("placement_column", packed[0][1][1])
         self.assertEqual(pages.hydrate_plan_tables(packed), store.tables)
 
-    @unittest.skipUnless(shutil.which("node"), "Node required to check the static site reader")
-    def test_javascript_reader_repeated_digests_and_capped_measurement(self):
-        store = pages.PlanTables()
-        with pages.observe_input_hashes(store.observe):
-            for i in range(150):
-                request = {"placements_sha256": f"{i % 5:064x}", "policy_version": "v1", "slots": i}
-                store.add({"request": request, "request_id": pages.compute_inputs_sha256(request)})
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name in ("app.js", "fabric-view.js", "components/core.js", "components/fabric.js"):
-                (root / name).parent.mkdir(exist_ok=True)
-                shutil.copyfile(self.out / name, root / name)
-            (root / "package.json").write_text('{"type":"module"}')
-            with (root / "app.js").open("a") as out:
-                out.write("\nexport { DATA, evidenceFor };\n")
-            script = """
-import assert from "node:assert/strict";
-import fs from "node:fs";
-import { webcrypto } from "node:crypto";
-import { DATA, evidenceFor, hydratePlanTables, restorePlanDigests } from "./app.js";
-globalThis.crypto ??= webcrypto;
-const [wire, plain] = JSON.parse(fs.readFileSync(0, "utf8"));
-assert.deepEqual(hydratePlanTables(await restorePlanDigests(wire)), plain);
-const rec = { id: "sim", mode: "hybrid", model_slug: "m", trust_tier: "verified_sim", title: "example" };
-DATA.receiptById.set(rec.id, rec);
-const row = { model: "m", evidence: { c1: { source: "sim", value: 14.53, receipt_id: rec.id } } };
-assert.match(evidenceFor(row), /<td>14[.]53<.td>.*SIM CAP/s);
-rec.trust_tier = "verified_native";
-assert.match(evidenceFor(row), /Unverified measurement/);
-assert.doesNotMatch(evidenceFor(row), /<td>14[.]53<.td>/);
-"""
-            subprocess.run(["node", "--input-type=module", "-e", script], cwd=root, timeout=20,
-                           input=json.dumps([store.packed(), store.tables]), text=True, check=True)
-
     def test_lossless_interner_keeps_types_and_rejects_broken_refs(self):
         data = [{"value": v, "more": [v]} for v in [False, 0, 0.0, None, "", [], {}, True, 1, 1.0, [0, 2]]]
         self.assertEqual(pages._json(roundtrip(data)), pages._json(data))
@@ -289,76 +640,6 @@ assert.doesNotMatch(evidenceFor(row), /<td>14[.]53<.td>/);
         for ref in ([0, 1], [0, -1], [9, 0], [0, True], [0, 0]):
             with self.assertRaises(ValueError):
                 pages.decode_plan([[["k"], [[[0, 0]]]]], ref)
-
-    def test_release_gate_and_no_future_or_private_slug(self):
-        self.assertLess(pages.parse_version("0.3.0-rc1"), pages.parse_version("0.3.0"))
-        self.assertEqual(pages.parse_version("v0.3.0"), pages.parse_version("0.3.0"))
-        active = set(self.meta["active_models"])
-        raw = read(ROOT / "models/catalog.json")
-        for m in raw["models"]:
-            if m.get("lab_only") or not m.get("public_release"):
-                self.assertNotIn(m["slug"], active)
-        for doc in (self.pred, self.receipts, self.cal):
-            self.assertEqual(doc["source_sha256"], self.meta["source_sha256"])
-            self.assertNotIn("git_sha", doc)
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "site"
-            for version in ("0.3.0-rc1", "v999.0.0", "latest"):
-                with self.assertRaises(ValueError):
-                    build(out, release=version)
-                self.assertFalse(out.exists())
-            early = build(out, release="0.1.0", requests=REQUESTS[:2])
-            self.assertEqual(early["active_models"], ["deepseek-v41-flash"])
-            self.assertNotIn("qwen4-35b", (out / "data/receipts.json").read_text())
-
-    def test_provenance_caps_masks_and_actual_windows(self):
-        self.assertEqual(pages._trust({"rig": {}}), "unverified")
-        self.assertEqual(pages._trust({"trust": "verified_native"}), "verified_native")
-        self.assertEqual(pages._trust({"trust": "sim_cap", "simulated": True}), "verified_sim")
-        self.assertEqual(pages._trust({"trust": "sim_cap"}), "unverified")
-        self.assertEqual(pages._trust({"trust": "verified_native", "rig": {"nodes": [{"simulated": True}]}}),
-                         "unverified")
-        self.assertEqual(pages._trust({"trust": "verified_native", "synthetic": True}), "unverified")
-        self.assertEqual(pages._trust({"rig": {"simulated": False}}), "verified_native")
-        self.assertEqual(pages._trust({"rig": {"simulated": False, "nodes": [{"simulated": True}]}}),
-                         "verified_sim")
-        recs = self.receipts["hybrid_receipts"]
-        self.assertTrue(self.receipts["standalone_baselines"])
-        self.assertTrue(any(r["hardware"]["local_layers"] == 0 for r in recs))
-        self.assertTrue(any(r["hardware"]["rank1_local_layers"] is not None for r in recs))
-        masks = {m["slug"]: m["mask_layers"] for m in self.pred["models"]}
-        self.assertTrue(any(masks.values()))
-        for rec in recs:
-            hw = rec["hardware"]
-            raw = pages.receipt_evidence.loads((ROOT / rec["receipt_path"]).read_text())
-            for key in ("wire_req_bytes", "wire_resp_bytes"):
-                self.assertEqual(hw[key], raw["topology"]["model"].get(key))
-            if rec["trust_tier"] == "verified_sim":
-                self.assertTrue(rec["sim"])
-                self.assertEqual(hw["local_layers"], raw["config"]["local_layers"])
-            mask = hw["local_layer_mask"]
-            if mask is not None:
-                indices = pages.parse_layer_mask_spec(mask, pages.model_backbone_layers(self.catalog.get_model(rec["model_slug"])))
-                self.assertEqual(masks[rec["model_slug"]][mask], sorted(indices))
-            for node in hw["nodes"]:
-                found = next((n for n in raw["metrics"]["memory"]["nodes"] if n["node_id"] == node["id"]), None)
-                if found:
-                    self.assertEqual(node["used_gib"], found["peak_gib"])
-                    self.assertEqual(node["mem_limit_gib"], found["limit_gib"])
-            metric = rec["metrics"]
-            windows = {r["prompt_tokens"]: r["cold_tok_s"] for r in metric["prefill"]}
-            for n in (8, 32):
-                self.assertEqual(metric[f"prefill_{n}k_tok_s"], windows.get(n * 1024))
-            if raw.get("fingerprint_schema") != 2:
-                self.assertFalse(any(metric["draft_effect"]["primary"].values()))
-            self.assertNotIn("text_preview", (self.out / rec["receipt_json"]).read_text())
-        memory = pages._extract_memory_summary({"memory": {"swap_delta_mb": 0, "system_swap_used_mb": 17}})
-        self.assertEqual((memory["swap_delta_mb"], memory["swap_used_mb"]), (0, 17))
-        self.assertIsNone(pages._extract_memory_summary({})["swap_used_mb"])
-        for length in (128, 256, 512, None):
-            row = {"agg_method": "wall", "max_completion_tokens": length}
-            self.assertEqual(pages._detect_prompt_set_epoch({"metrics": {"concurrency": [row]}}),
-                             f"{length}-tok" if length else "unknown")
 
     def test_calibration_three_tiers_and_predictor_parity(self):
         recs = {r["receipt_path"]: r for r in self.receipts["hybrid_receipts"]}
@@ -387,7 +668,7 @@ assert.doesNotMatch(evidenceFor(row), /<td>14[.]53<.td>/);
     def test_staged_planner_reads_evidence_from_its_own_catalog_tree(self):
         original = pages.plan_evidence.REPO_ROOT
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             source = base / "stage"
             stage(source)
             visited = []
@@ -397,32 +678,18 @@ assert.doesNotMatch(evidenceFor(row), /<td>14[.]53<.td>/);
                 visited.append(path)
                 return reader(path, stamp)
 
-            with patch.object(pages.plan_evidence, "_receipt", tracked):
-                build(base / "site", source=source, requests=REQUESTS[:2])
+            filtered_cat_dict, active_models = pages._filter_catalog_for_release(source, RELEASE)
+            cat = pages.Catalog(filtered_cat_dict, path=source / "models/catalog.json")
+            out = base / "work"
+            out.mkdir()
+            with patch.object(pages.plan_evidence, "_receipt", tracked), \
+                 patch.object(pages, "_requests", return_value=REQUESTS[:2]):
+                rec_doc, _ = pages._build_receipts_payload(source, out, active_models, release=RELEASE, filtered_cat=cat)
+                pages._build_predictions_payload(cat, rec_doc, {}, release=RELEASE)
             self.assertTrue(visited)
             self.assertEqual({path.parent for path in visited},
                              {source.resolve() / "benchmarks" / "receipts"})
         self.assertEqual(pages.plan_evidence.REPO_ROOT, original)
-
-    def test_staged_compact_and_inline_builds_cover_the_same_receipts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            source = base / "stage"
-            manifest = stage(source)
-            frozen = deepcopy(manifest)
-            for name in ("one", "two"):
-                build(base / name, source=source, requests=REQUESTS[:2])
-            self.assertEqual(read(source / MANIFEST), frozen)
-            self.assertEqual(read(base / "one/data/calibration.json")["tiers"], self.cal["tiers"])
-            self.assertEqual(read(base / "one/data/receipts.json")["standalone_baselines"], [])
-            self.assertFalse(any((base / "one/assets/cards").glob("*")))
-            for f in (base / "one").rglob("*"):
-                if f.is_file():
-                    self.assertEqual(f.read_bytes(), (base / "two" / f.relative_to(base / "one")).read_bytes())
-            (source / MANIFEST).unlink()
-            empty = build(base / "none", source=source)
-            self.assertEqual(empty["calibration_receipts"], 0)
-            self.assertEqual(read(base / "none/data/calibration.json")["tiers"], {})
 
     def test_snapshot_references_and_frozen_digest_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -436,207 +703,6 @@ assert.doesNotMatch(evidenceFor(row), /<td>14[.]53<.td>/);
                     pages._hydrate_snapshot(manifest, entry, "lock_digest")
             with patch.dict(snap, inputs_sha256="0" * 64), self.assertRaises(ValueError):
                 pages._hydrate_snapshot(manifest, entry, "lock_digest")
-
-    def test_relative_assets_renderer_palette_and_packaging(self):
-        css = (self.out / "tokens.css").read_text()
-        self.assertEqual(css, pages.generate_tokens_css())
-        for key in ("PLANE", "PANEL", "SCREEN", "INK1", "CYAN", "GREEN", "VIOLET", "MAG_3", "WARN", "FAULT"):
-            name = key.lower().replace("_", "-").replace("ink1", "ink-1")
-            self.assertIn(f"--{name}: {pages.TOKENS[key].css};", css)
-        for name in pages.FABRIC_COMPONENT_FILES:
-            self.assertEqual((self.out / "components" / name).read_bytes(),
-                             (ROOT / "dashboard/ui/components" / name).read_bytes())
-        arch = next(m["arch"] for m in self.receipts["models"] if m["slug"] == "deepseek-v41-flash")
-        self.assertEqual((arch["layers"], arch["experts"], arch["features"]["engram_layers"]), (40, 384, [1, 14]))
-        self.assertEqual(arch["drafter"]["name"], "DSpark")
-        models = {m["slug"]: m["arch"] for m in self.pred["models"]}
-        self.assertEqual(models["hy4-flash-fp8"]["features"]["engram_layers"], [1, 11, 21, 31])
-        for model in models.values():
-            for total, pair in model["wire_by_total"].items():
-                self.assertEqual(sum(pair), int(total))
-        package = ROOT / "packages/fabrictune"
-        self.assertIn("data/host_calibration.json", (package / "pyproject.toml").read_text())
-        self.assertTrue((package / "src/fabrictune/data/host_calibration.json").is_file())
-
-    def test_budget_counts_all_shards_and_detects_mixed_documents(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = shutil.copytree(self.out, Path(tmp) / "site")
-            before = pages.verify_built_site(out)
-            self.assertTrue(before["ok"], before["errors"])
-            self.assertEqual(pages.MAX_DATA_GZIP_BYTES, 512000)
-            self.assertLess(before["total_gzip_bytes"], pages.MAX_DATA_GZIP_BYTES)
-            rel = "nested/shard.json"
-            extra = out / "data" / rel
-            dump(extra, {"more": "a" * 20})
-            after = pages.verify_built_site(out, max_gzip_bytes=before["total_gzip_bytes"])
-            self.assertFalse(after["ok"])
-            self.assertEqual(after["files"][rel]["gzip_bytes"], len(gzip.compress(extra.read_bytes(), mtime=0)))
-            extra.unlink()
-            for change in ({"release": "7.8.9"}, {"priors_version": "?"}, {"receipt_count": 99}, {"synthetic": True}):
-                dump(out / "data/calibration.json", {**self.cal, **change})
-                self.assertFalse(pages.verify_built_site(out)["ok"])
-
-    def test_untrusted_input_output_and_stage_isolation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "stage"
-            out = Path(tmp) / "out"
-            stage(root)
-            for rel in ("site/index.html", "dashboard/ui/components/core.js",
-                        self.receipts["hybrid_receipts"][0]["receipt_path"]):
-                src = root / rel
-                src.unlink()
-                with self.assertRaises(FileNotFoundError):
-                    build(out, source=root)
-                src.symlink_to(ROOT / rel)
-                with self.assertRaises(ValueError):
-                    build(out, source=root)
-                src.unlink()
-                shutil.copyfile(ROOT / rel, src)
-            with self.assertRaisesRegex(ValueError, "verification"):
-                pages.build_pages_site(source_dir=root, out_dir=out, check=False)
-            with self.assertRaises(ValueError):
-                pages.build_pages_site(source_dir=root, site_src_dir=ROOT / "site", out_dir=out)
-            self.assertFalse(out.exists())
-            out.mkdir()
-            stale = out / "old"
-            stale.write_text("preserve")
-            with self.assertRaises(ValueError):
-                build(out, source=root)
-            self.assertEqual(stale.read_text(), "preserve")
-            with self.assertRaises(ValueError):
-                pages._file(root, "../VERSION")
-            with self.assertRaises(ValueError):
-                pages._file(root, "/VERSION")
-            probe = root / "probe.json"
-            for invalid in ('{"a":1,"a":2}', '{"value":NaN}', '{"lab_only":true}',
-                            '{"publishable":false}', '{"nested":[{"synthetic":true}]}', '{"__proto__":{}}',
-                            '{"synthetic":"true"}', '{"publishable":0}'):
-                probe.write_text(invalid)
-                with self.assertRaises(ValueError):
-                    pages._read_doc(probe)
-
-    def test_shared_card_needs_explicit_release_pair(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            item = self.receipts["hybrid_receipts"][0]
-            rel = item["receipt_path"]
-            raw = pages._read_doc(ROOT / rel)
-            slug = re.sub(r"[^a-z0-9]+", "-", raw["topology"]["model"]["name"].lower()).strip("-") + "-shared"
-            card = f"assets/cards/{slug}/card.svg"
-            src = root / "docs" / card
-            src.parent.mkdir(parents=True)
-            src.write_text('<svg><rect fill="url(#a)"/></svg>')
-            matrix = root / "docs/HARDWARE_MATRIX.md"
-            row = f"| [SVG]({card}) · [JSON](../{rel}) |"
-            out = root / "out"
-            matrix.write_text(row.replace(rel, "other.json"))
-            self.assertIsNone(pages._resolve_card_svg(root, out, raw, rel))
-            matrix.write_text(row)
-            self.assertEqual(pages._resolve_card_svg(root, out, raw, rel), card)
-            self.assertEqual((out / card).read_bytes(), src.read_bytes())
-            matrix.write_text(row + "\n" + row.replace(slug, "other"))
-            with self.assertRaises(ValueError):
-                pages._resolve_card_svg(root, out, raw, rel)
-
-    def test_bad_identity_and_active_svg_are_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            stage(root)
-            item = self.receipts["hybrid_receipts"][0]
-            path = root / item["receipt_path"]
-            raw = pages._read_doc(path)
-            raw["topology"]["model"]["id"] = "wrong"
-            dump(path, raw)
-            out = root / "attempt"
-            with self.assertRaisesRegex(ValueError, "identity"):
-                build(out, source=root)
-            self.assertFalse(out.exists())
-            card = root / "docs/assets/cards" / pages._model_rig_slug(raw) / "card.svg"
-            card.parent.mkdir(parents=True)
-            for unsafe in ("<script/>", '<g onload="alert(1)"/>', '<use href="//example.invalid"/>',
-                           '<style>@import "hidden";</style>', '<rect fill="url(elsewhere)"/>',
-                           '<style>&#64;import "hidden";</style>', '<rect fill="&#117;rl(elsewhere)"/>'):
-                card.write_text(f"<svg>{unsafe}</svg>")
-                with self.assertRaises(ValueError):
-                    pages._resolve_card_svg(root, out, raw)
-            self.assertFalse(out.exists())
-
-    def test_private_paths_and_broken_static_links_fail_verification(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = shutil.copytree(self.out, Path(tmp) / "site")
-            script = out / "app.js"
-            original = script.read_text()
-            for bad in ("/" + "home/operator/private", "192." + "168.1.1", "node." + "lan",
-                        'fetch("https://example.invalid/")', 'import "./absent.js"', 'import "/external.js"',
-                        'import("//example.invalid/")', 'new WebSocket("wss://example.invalid")',
-                        "node." + "local", "/srv/" + "llm/data", "hf_" + "A" * 20,
-                        "withheld-model", "Gate" + " 5", "Road" + "map"):
-                script.write_text(original + "\n" + bad)
-                result = pages.verify_built_site(out, forbidden_slugs=["withheld-model"])
-                self.assertFalse(result["ok"], bad)
-            script.write_text(original)
-            style = out / "styles.css"
-            css = style.read_text()
-            style.write_text(css + '\n@import "//example.invalid";')
-            self.assertFalse(pages.verify_built_site(out)["ok"])
-            style.write_text(css)
-            card = self.receipts["hybrid_receipts"][0]
-            (out / card["receipt_json"]).unlink()
-            self.assertFalse(pages.verify_built_site(out)["ok"])
-
-    def test_shell_relative_fetches_navigation_and_dialog(self):
-        tags = []
-
-        class Shell(HTMLParser):
-            def handle_starttag(self, tag, attrs):
-                tags.append((tag, dict(attrs)))
-
-        Shell().feed((self.out / "index.html").read_text())
-        ids = [a["id"] for _, a in tags if "id" in a]
-        self.assertEqual(len(ids), len(set(ids)))
-        for _, attrs in tags:
-            for ref in ("aria-controls", "aria-labelledby", "for"):
-                if ref in attrs:
-                    self.assertIn(attrs[ref], ids)
-        self.assertTrue(any(tag == "dialog" for tag, _ in tags))
-        self.assertEqual(sum(a.get("role") == "tab" for _, a in tags), 3)
-        app = (self.out / "app.js").read_text()
-        self.assertTrue(set(re.findall(r'\$\("([^"]+)"\)', app)) <= set(ids))
-        self.assertEqual(set(re.findall(r'fetch\("([^"]+)"\)', app)),
-                         {"./data/" + k + ".json" for k in pages.DATA_ROOTS})
-        self.assertNotIn(".sort(", app)
-        self.assertNotIn("eval(", app)
-        self.assertNotIn("/api/", app)
-        self.assertNotIn("/api/", (self.out / "fabric-view.js").read_text())
-
-    def test_upload_and_deploy_are_public_main_only(self):
-        workflow = parse_workflow_yaml((ROOT / ".github/workflows/pages.yml").read_text())
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertEqual(set(workflow["on"]), {"push", "pull_request", "workflow_dispatch"})
-        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
-        for event in ("push", "pull_request"):
-            paths = workflow["on"][event]["paths"]
-            for source in ("cli/**", "packages/eval_contracts/**", "packages/fabrictune/**", "bench/**",
-                           "docs/HARDWARE_MATRIX.md", "slicer/slice.py", "tools/tune_runner.py", "packages/__init__.py",
-                           "models/catalog.json", "benchmarks/receipts/**", "benchmarks/baselines/**"):
-                self.assertIn(source, paths)
-        build_job, deploy = (workflow["jobs"][k] for k in ("build", "deploy"))
-        public = "github.repository == 'swbiggart/HybridAFD' && github.event.repository.visibility == 'public'"
-        trusted = (public + " && github.ref == 'refs/heads/main' && "
-                   "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')")
-        self.assertEqual(build_job["if"], public)
-        self.assertNotIn("permissions", build_job)
-        upload, = [step for step in build_job["steps"] if "upload-pages-artifact@" in step.get("uses", "")]
-        self.assertEqual(upload["if"], trusted)
-        self.assertEqual(upload["with"]["path"], "_site")
-        self.assertEqual(deploy["if"], trusted)
-        self.assertEqual(deploy["needs"], ["build"])
-        self.assertEqual(deploy["permissions"], {"pages": "write", "id-token": "write"})
-        for job in (build_job, deploy):
-            for step in job["steps"]:
-                if "uses" in step:
-                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
-                self.assertNotIn("--no-check", step.get("run", ""))
 
 
 class PairedDraftTests(unittest.TestCase):
