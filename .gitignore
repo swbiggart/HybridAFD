@@ -1,5 +1,10 @@
 # Build artifacts & local state
 .build/
+_site/
+site/data/
+site/assets/
+site/components/
+site/tokens.css
 dist/
 .local/
 .patch_stage/
