@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: Apache-2.0
+name: HybridAFD Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "tools/build_pages_site.py"
+      - "docs/HARDWARE_MATRIX.md"
+      - "slicer/slice.py"
+      - "tools/tune_runner.py"
+      - "packages/__init__.py"
+      - "cli/**"
+      - "packages/eval_contracts/**"
+      - "packages/fabrictune/**"
+      - "tuning/**"
+      - "dashboard/ui/components/core.js"
+      - "dashboard/ui/components/fabric.js"
+      - "bench/**"
+      - "models/catalog.json"
+      - "VERSION"
+      - "benchmarks/receipts/**"
+      - "benchmarks/baselines/**"
+      - "docs/assets/cards/**"
+      - "tests/fixtures/calibration_manifest.json"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "tools/build_pages_site.py"
+      - "docs/HARDWARE_MATRIX.md"
+      - "slicer/slice.py"
+      - "tools/tune_runner.py"
+      - "packages/__init__.py"
+      - "cli/**"
+      - "packages/eval_contracts/**"
+      - "packages/fabrictune/**"
+      - "tuning/**"
+      - "dashboard/ui/components/core.js"
+      - "dashboard/ui/components/fabric.js"
+      - "bench/**"
+      - "models/catalog.json"
+      - "VERSION"
+      - "benchmarks/receipts/**"
+      - "benchmarks/baselines/**"
+      - "docs/assets/cards/**"
+      - "tests/fixtures/calibration_manifest.json"
+      - ".github/workflows/pages.yml"
+      - "tests/test_pages_site_builder.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify Static Site
+    if: github.repository == 'swbiggart/HybridAFD' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: pages-build-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Build release-scoped static Pages artifact
+        run: |
+          set -euo pipefail
+          python3 -B tools/build_pages_site.py --out _site --json
+
+      - name: Verify Pages builder, leak guards, and solver parity
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest tests.test_pages_site_builder -v
+
+      - name: Upload GitHub Pages artifact
+        if: github.repository == 'swbiggart/HybridAFD' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.repository == 'swbiggart/HybridAFD' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
