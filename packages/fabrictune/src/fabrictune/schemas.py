@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any
 
 HARDWARE_RECEIPT_SCHEMA = "fabrictune.hardware_receipt.v1"
@@ -46,7 +47,7 @@ _ALLOWED_CEILING_KEYS = frozenset({
 
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return type(v) in (int, float) and -sys.float_info.max <= v <= sys.float_info.max
 
 
 def _is_pos_num(v: Any) -> bool:
@@ -555,6 +556,11 @@ def validate_model_intelligence(doc: Any) -> list[str]:
         return ["model_intelligence must be a JSON object"]
     if doc.get("schema") != MODEL_INTELLIGENCE_SCHEMA:
         errors.append(f"schema must be {MODEL_INTELLIGENCE_SCHEMA!r}, got {doc.get('schema')!r}")
+    if "staleness_days" in doc and (type(doc["staleness_days"]) is not int or doc["staleness_days"] < 0):
+        errors.append("staleness_days must be a nonnegative integer")
+    defaults = doc.get("heuristic_tier_retention_defaults", {})
+    if not isinstance(defaults, dict) or any(not _is_pos_num(v) or v > 1.05 for v in defaults.values()):
+        errors.append("heuristic_tier_retention_defaults must contain factors in (0, 1.05]")
 
     domains = doc.get("domains")
     if not isinstance(domains, dict) or "composite" not in domains:
@@ -573,6 +579,8 @@ def validate_model_intelligence(doc: Any) -> list[str]:
         errors.append("models must be a non-empty mapping keyed by canonical repo_id")
         return errors
 
+    if not isinstance(domains["composite"], dict):
+        return errors
     comp_source = domains["composite"].get("source_id")
     comp_scale = domains["composite"].get("scale_id")
 
@@ -602,6 +610,9 @@ def validate_model_intelligence(doc: Any) -> list[str]:
         if not isinstance(scores, dict):
             errors.append(f"models[{repo_id!r}].scores must be an object")
         else:
+            for domain, value in scores.items():
+                if value is not None and not _is_nonneg_num(value):
+                    errors.append(f"models[{repo_id!r}].scores[{domain!r}] must be finite and nonnegative")
             if status == "ranked":
                 # Ranked entries MUST match the canonical composite source/scale and have benchmark_date_utc.
                 if entry.get("source_id") != comp_source or entry.get("scale_id") != comp_scale:
@@ -637,7 +648,7 @@ def validate_model_intelligence(doc: Any) -> list[str]:
                 if not _is_pos_num(fac) or float(fac) > 1.05:
                     errors.append(f"models[{repo_id!r}].retention[{qk!r}].factor must be in (0, 1.05]")
                 rsrc = qv.get("retention_source")
-                if rsrc not in VALID_RETENTION_SOURCES:
+                if not isinstance(rsrc, str) or rsrc not in VALID_RETENTION_SOURCES:
                     errors.append(f"models[{repo_id!r}].retention[{qk!r}].retention_source invalid: {rsrc!r}")
                 if rsrc == "cited_eval":
                     if not isinstance(qv.get("source_url"), str) or not _HTTP_URL_RX.fullmatch(qv["source_url"]):

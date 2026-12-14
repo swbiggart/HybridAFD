@@ -2,7 +2,8 @@
 """Layer 1 pure silicon & link-class health engine (Silicon Gut-Check)."""
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any
+from collections.abc import Mapping
 
 from .hw_probe import load_hardware_receipt, load_link_baselines
 
@@ -17,7 +18,7 @@ MACOS_MLX5_MAX_MTU = 2034  # macOS DriverKit-AppleEthernetMLX5 hard MTU ceiling
 
 def check_silicon_health(
     live_probe: Mapping[str, Any],
-    baseline_receipt: Optional[Mapping[str, Any]] = None,
+    baseline_receipt: Mapping[str, Any] | None = None,
     *,
     strict: bool = False,
 ) -> dict[str, Any]:
@@ -139,9 +140,9 @@ def check_silicon_health(
 def check_link_health(
     link_probe: Mapping[str, Any],
     link_class: str,
-    baselines: Optional[Mapping[str, Any]] = None,
+    baselines: Mapping[str, Any] | None = None,
     *,
-    peer_nic: Optional[Mapping[str, Any]] = None,
+    peer_nic: Mapping[str, Any] | None = None,
     strict: bool = False,
     require_wired: bool = False,
 ) -> dict[str, Any]:
@@ -167,10 +168,10 @@ def check_link_health(
         }
 
     rtt_raw = link_probe.get("rtt_p50_us")
-    rtt_p50: Optional[float] = None if rtt_raw is None else float(rtt_raw)
+    rtt_p50: float | None = None if rtt_raw is None else float(rtt_raw)
     jitter_iqr = float(link_probe.get("jitter_iqr_us") or 0.0)
     bw_raw = link_probe.get("bw_bidir_GB_s")
-    bw_bidir: Optional[float] = None if bw_raw is None else float(bw_raw)
+    bw_bidir: float | None = None if bw_raw is None else float(bw_raw)
     backend = str(link_probe.get("probe_backend") or "native_c")
     local_nic = link_probe.get("nic") if isinstance(link_probe.get("nic"), Mapping) else {}
     peer = peer_nic if isinstance(peer_nic, Mapping) else {}
@@ -232,7 +233,7 @@ def check_link_health(
             )
 
     # 4. Quantitative class thresholds
-    bw_ratio: Optional[float] = None
+    bw_ratio: float | None = None
     if bw_bidir is not None:
         bw_ratio = (bw_bidir / expected_bw) if expected_bw > 0 else 1.0
         if bw_bidir < LINK_BW_MIN_RATIO * expected_bw:

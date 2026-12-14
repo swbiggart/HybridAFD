@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 
-from .predictor import SOLVER_PRIORS_VERSION, predict_benchmark, resolve_calibration_tier
+from .predictor import SOLVER_PRIORS_VERSION, predict_benchmark, resolve_calibration_tier, validate_workload
 from .protocols import TopologyAdapter
-from .schemas import PLACEMENT_PLAN_SCHEMA, validate_placement_plan
+from .schemas import PLACEMENT_PLAN_SCHEMA, _is_num, validate_placement_plan
 
 PERF_GOALS = frozenset({"c1", "prefill", "batch", "context", "balanced"})
 EQUIVALENCE_TOLERANCE = 0.015  # 1.5% relative tolerance
@@ -25,7 +28,7 @@ TIER_A_MIN_SPEED_RATIO = 0.75
 class NoFeasibleCandidateError(ValueError):
     """Raised when `solve_placement()` finds zero feasible candidates for the given hardware/constraints."""
 
-    def __init__(self, message: str, *, reasons: Optional[Sequence[Mapping[str, Any]]] = None) -> None:
+    def __init__(self, message: str, *, reasons: Sequence[Mapping[str, Any]] | None = None) -> None:
         super().__init__(message)
         self.code = "ERR_NO_FEASIBLE_CANDIDATE"
         self.reasons = [dict(r) for r in (reasons or ())]
@@ -41,10 +44,29 @@ def _normalize_for_hash(obj: Any) -> Any:
     return obj
 
 
+_InputObserver = Callable[[Mapping[str, Any], str, str], None]
+_observer: ContextVar[_InputObserver | None] = ContextVar("input_observer", default=None)
+
+
+@contextmanager
+def observe_input_hashes(callback: _InputObserver):
+    """Expose canonical inputs to a local serializer only for the duration of this scope."""
+    token = _observer.set(callback)
+    try:
+        yield
+    finally:
+        _observer.reset(token)
+
+
 def compute_inputs_sha256(snapshot: Mapping[str, Any]) -> str:
     """Compute a deterministic canonical SHA-256 over a frozen solver input snapshot."""
-    canonical = json.dumps(_normalize_for_hash(snapshot), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    canonical = json.dumps(_normalize_for_hash(snapshot), sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                           allow_nan=False)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    observer = _observer.get()
+    if observer is not None:
+        observer(snapshot, canonical, digest)
+    return digest
 
 
 def score_goal(metrics: Mapping[str, Any], goal: str = "balanced") -> float:
@@ -52,11 +74,14 @@ def score_goal(metrics: Mapping[str, Any], goal: str = "balanced") -> float:
     if goal not in PERF_GOALS:
         raise ValueError(f"Unsupported solver goal {goal!r}; expected one of {sorted(PERF_GOALS)}")
 
-    c1 = max(1e-6, float(metrics.get("decode_c1_active_tok_s") or metrics.get("decode_c1_speculative_tok_s") or metrics.get("decode_c1_base_tok_s") or metrics.get("c1_tok_s") or 1e-6))
-    c4_raw = None
     db = metrics.get("decode_batch_tok_s")
-    if isinstance(db, Mapping):
-        c4_raw = db.get("4", db.get(4))
+    c4_raw = db.get("4", db.get(4)) if isinstance(db, Mapping) else None
+    keys = ("decode_c1_active_tok_s", "decode_c1_speculative_tok_s", "decode_c1_base_tok_s",
+            "c1_tok_s", "c4_tok_s", "prefill_tok_s", "max_context_tokens", "max_slots")
+    for v in [c4_raw, *(metrics.get(k) for k in keys)]:
+        if v is not None and (not _is_num(v) or v < 0):
+            raise ValueError("Goal inputs must be finite and nonnegative")
+    c1 = max(1e-6, float(metrics.get("decode_c1_active_tok_s") or metrics.get("decode_c1_speculative_tok_s") or metrics.get("decode_c1_base_tok_s") or metrics.get("c1_tok_s") or 1e-6))
     c4 = max(1e-6, float(c4_raw or metrics.get("c4_tok_s") or c1))
     pf = max(1e-6, float(metrics.get("prefill_tok_s") or c1))
     ctx_cap = max(1.0, float(metrics.get("max_context_tokens") or 32768.0))
@@ -75,14 +100,18 @@ def score_goal(metrics: Mapping[str, Any], goal: str = "balanced") -> float:
         # balanced: Tok(C=1)^0.45 * Tok(C=4)^0.30 * Tok_pf^0.25
         raw = (c1 ** 0.45) * (c4 ** 0.30) * (pf ** 0.25)
 
+    if not _is_num(raw):
+        raise ValueError("Goal score must be finite")
     return round(float(raw), 6)
 
 
 def filter_sibling_quality_tiers(
     siblings: Sequence[Mapping[str, Any]],
     *,
-    min_quality: Optional[str] = None,
+    min_quality: str | None = None,
     allow_compressed: bool = False,
+    exclusions: dict[str, dict[str, Any]] | None = None,
+    all_quants: bool = False,
 ) -> list[dict[str, Any]]:
     """Apply quality-tier fidelity guardrails across sibling quantizations of one model family.
 
@@ -100,21 +129,36 @@ def filter_sibling_quality_tiers(
     if not siblings:
         return []
 
-    explicit_max_idx: Optional[int] = None
+    explicit_max_idx: int | None = None
     if min_quality is not None:
         mq_norm = str(min_quality).strip().lower()
         if mq_norm not in TIER_ORDER:
             raise ValueError(f"Unsupported min_quality {min_quality!r}; expected one of {sorted(TIER_ORDER)}")
         explicit_max_idx = TIER_ORDER[mq_norm]
 
+    def exclude(row, reason, **details):
+        if exclusions is not None:
+            exclusions[row.get("model_id", row.get("repo_id"))] = dict(
+                reason=reason, constraints=[dict(reason=reason, **details)])
+
     pool = [dict(s) for s in siblings]
     if explicit_max_idx is not None:
-        pool = [s for s in pool if TIER_ORDER.get(str(s.get("quality_tier", "tier_c")).lower(), 2) <= explicit_max_idx]
-        if not pool:
-            return []
+        kept = []
+        for row in pool:
+            tier = str(row.get("quality_tier", "tier_c")).lower()
+            if TIER_ORDER.get(tier, 2) > explicit_max_idx:
+                exclude(row, "quality_floor", observed=tier, required=min_quality)
+            else:
+                kept.append(row)
+        pool = kept
+    if all_quants or not pool:
+        return pool
 
     non_d = [s for s in pool if str(s.get("quality_tier", "tier_c")).lower() in ("tier_a", "tier_b", "tier_c")]
     if non_d and not allow_compressed:
+        for row in pool:
+            if row not in non_d:
+                exclude(row, "compressed_guard", observed=row.get("quality_tier"), required="tier_c")
         pool = non_d
 
     tier_a = [s for s in pool if str(s.get("quality_tier", "")).lower() == "tier_a"]
@@ -134,14 +178,16 @@ def filter_sibling_quality_tiers(
 def select_best_sibling_quant(
     siblings: Sequence[Mapping[str, Any]],
     *,
-    min_quality: Optional[str] = None,
+    min_quality: str | None = None,
     allow_compressed: bool = False,
-) -> Optional[dict[str, Any]]:
+    exclusions: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """Return the single quality-preferred sibling quant for a model family."""
     eligible = filter_sibling_quality_tiers(
         siblings,
         min_quality=min_quality,
         allow_compressed=allow_compressed,
+        exclusions=exclusions,
     )
     if not eligible:
         return None
@@ -161,7 +207,41 @@ def select_best_sibling_quant(
                 str(s.get("quant") or ""),
             )
         )
-    return eligible[0]
+    best = eligible[0]
+    if exclusions is not None:
+        for row in siblings:
+            key = row.get("model_id", row.get("repo_id"))
+            if key != best.get("model_id", best.get("repo_id")):
+                info = dict(reason="sibling_precedence", preferred=best.get("model_id"),
+                            tier_a_min_speed_ratio=TIER_A_MIN_SPEED_RATIO,
+                            observed=row.get("active_c1_tok_s"), preferred_tok_s=best.get("active_c1_tok_s"))
+                exclusions.setdefault(key, dict(reason="sibling_precedence", constraints=[info]))
+    return best
+
+
+def select_sibling_pool(
+    candidates: Sequence[Mapping[str, Any]], *, min_quality: str | None = None,
+    allow_compressed: bool = False, all_quants: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Apply family precedence once, retaining stable order and the reason for each exclusion."""
+    families: dict[str, list[Mapping[str, Any]]] = {}
+    for row in candidates:
+        value = row.get("active_c1_tok_s")
+        if not _is_num(value) or value < 0:
+            raise ValueError("Candidate speed must be finite and nonnegative")
+        families.setdefault(row["repo_id"], []).append(row)
+    pool: list[dict[str, Any]] = []
+    exclusions: dict[str, dict[str, Any]] = {}
+    for family in (families if all_quants else sorted(families)):
+        if all_quants:
+            pool.extend(filter_sibling_quality_tiers(families[family], min_quality=min_quality,
+                                                     all_quants=True, exclusions=exclusions))
+        else:
+            best = select_best_sibling_quant(families[family], min_quality=min_quality,
+                                             allow_compressed=allow_compressed, exclusions=exclusions)
+            if best is not None:
+                pool.append(best)
+    return pool, exclusions
 
 
 def solve_placement(
@@ -171,21 +251,25 @@ def solve_placement(
     adapter: TopologyAdapter,
     *,
     goal: str = "balanced",
-    constraints: Optional[Mapping[str, Any]] = None,
-    tuning_digests: Optional[Mapping[str, Any]] = None,
-    incumbent_candidate: Optional[Mapping[str, Any]] = None,
+    constraints: Mapping[str, Any] | None = None,
+    tuning_digests: Mapping[str, Any] | None = None,
+    incumbent_candidate: Mapping[str, Any] | None = None,
     equivalence_tol: float = EQUIVALENCE_TOLERANCE,
     include_predicted_benchmark: bool = True,
     prompt_lengths: Sequence[int] = (8192, 32768),
-    calibration_tier: Optional[str] = None,
+    calibration_tier: str | None = None,
 ) -> dict[str, Any]:
     """Run the pure generic deterministic placement solver and emit `fabrictune.placement_plan.v1`."""
     cons = dict(constraints or {})
+    validate_workload(cons)
+    if not _is_num(equivalence_tol) or not 0 <= equivalence_tol <= 1:
+        raise ValueError("Expected an equivalence tolerance in [0, 1]")
     raw_candidates = list(adapter.enumerate(cluster, fabric, graph, cons))
 
     feasible: list[tuple[dict[str, Any], dict[str, Any], float, tuple[Any, ...]]] = []
     infeasible_reasons: list[dict[str, Any]] = []
     for cand in raw_candidates:
+        validate_workload(cand)
         ok, reason = adapter.is_feasible(cand, cluster, fabric, graph, cons)
         if not ok:
             infeasible_reasons.append({"candidate": dict(cand), "reason": reason or "infeasible"})
@@ -206,7 +290,7 @@ def solve_placement(
     cutoff = round(score_max * (1.0 - equivalence_tol), 6)
     equiv = [item for item in feasible if item[2] >= cutoff]
 
-    chosen: Optional[tuple[dict[str, Any], dict[str, Any], float, tuple[Any, ...]]] = None
+    chosen: tuple[dict[str, Any], dict[str, Any], float, tuple[Any, ...]] | None = None
     selection_reason = "best_score_tie_break"
 
     if incumbent_candidate is not None:

@@ -11,10 +11,11 @@ import datetime
 import json
 import math
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
-from .schemas import validate_model_intelligence
-from .solver import TIER_ORDER, select_best_sibling_quant
+from .schemas import _is_num, validate_model_intelligence
+from .solver import TIER_ORDER, select_sibling_pool
 
 WORKLOAD_PROFILES: dict[str, dict[str, float]] = {
     "interactive": {"min_tok_s": 20.0, "v_sat": 60.0},
@@ -28,7 +29,7 @@ DEFAULT_STALENESS_DAYS = 180
 
 
 def load_intelligence_registry(
-    path: Optional[str | Path | Mapping[str, Any]] = None,
+    path: str | Path | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load and validate an explicit user-supplied `fabrictune.model_intelligence.v1` registry.
 
@@ -73,8 +74,8 @@ def _parse_utc(ts: str) -> datetime.datetime:
 def check_intelligence_staleness(
     registry: Mapping[str, Any],
     *,
-    now_utc: Optional[datetime.datetime] = None,
-    max_age_days: Optional[int] = None,
+    now_utc: datetime.datetime | None = None,
+    max_age_days: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return non-blocking staleness warnings for entries older than `max_age_days` (default 180)."""
     now = now_utc or datetime.datetime.now(datetime.timezone.utc)
@@ -182,6 +183,8 @@ def resolve_effective_iq(
         ret_source = "heuristic_default"
 
     eff_iq = round(float(raw_score) * factor, 6)
+    if not math.isfinite(eff_iq):
+        raise ValueError("Nonfinite effective score")
     return {
         "ranked": True,
         "raw_iq": float(raw_score),
@@ -210,7 +213,12 @@ def compute_saturating_utility(
     v_sat = WORKLOAD_PROFILES[workload_profile]["v_sat"]
     v = max(0.0, float(active_tok_s))
     speed_norm = min(1.0, math.log(1.0 + v / v_ref) / math.log(1.0 + v_sat / v_ref))
-    u_val = round((float(effective_iq) ** float(w_iq)) * (speed_norm ** float(w_speed)), 6)
+    try:
+        u_val = round((float(effective_iq) ** float(w_iq)) * (speed_norm ** float(w_speed)), 6)
+    except OverflowError as exc:
+        raise ValueError("Score or weight exceeds the utility range") from exc
+    if not math.isfinite(u_val):
+        raise ValueError("Nonfinite utility")
     return round(speed_norm, 6), u_val
 
 
@@ -240,17 +248,17 @@ def recommend_pareto(
     goal: str = "pareto",
     workload_profile: str = "interactive",
     iq_domain: str = "composite",
-    min_tok_s: Optional[float] = None,
+    min_tok_s: float | None = None,
     floor_mode: str = "lower_band",
     min_ctx: int = DEFAULT_MIN_CTX,
-    min_quality: Optional[str] = None,
+    min_quality: str | None = None,
     allow_compressed: bool = False,
     all_quants: bool = False,
     w_iq: float = DEFAULT_W_IQ,
     w_speed: float = DEFAULT_W_SPEED,
-    registry: Optional[Mapping[str, Any]] = None,
-    intelligence_file: Optional[str | Path] = None,
-    now_utc: Optional[datetime.datetime] = None,
+    registry: Mapping[str, Any] | None = None,
+    intelligence_file: str | Path | None = None,
+    now_utc: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Execute the full Thresholded Saturating Pareto Utility workflow.
 
@@ -269,8 +277,17 @@ def recommend_pareto(
         raise ValueError(f"Unsupported workload_profile {workload_profile!r}")
     if floor_mode not in ("lower_band", "point"):
         raise ValueError(f"Unsupported floor_mode {floor_mode!r}; expected 'lower_band' or 'point'")
+    for v in (w_iq, w_speed, min_tok_s if min_tok_s is not None else 0):
+        if not _is_num(v) or v < 0:
+            raise ValueError("Weights and speed floor must be finite and nonnegative")
+    if type(min_ctx) is not int or min_ctx < 0:
+        raise ValueError("Context floor must be a nonnegative integer")
+    for row in candidates:
+        band, ctx = row.get("active_c1_band_pct", 0), row.get("max_context_tokens", 0)
+        if not _is_num(band) or not 0 <= band <= 100 or type(ctx) is not int or ctx < 0:
+            raise ValueError("Invalid candidate speed band or context")
 
-    explicit_max_tier_idx: Optional[int] = None
+    explicit_max_tier_idx: int | None = None
     if min_quality is not None:
         mq_norm = str(min_quality).strip().lower()
         if mq_norm not in TIER_ORDER:
@@ -281,24 +298,11 @@ def recommend_pareto(
     eff_min_tok_s = float(min_tok_s) if min_tok_s is not None else WORKLOAD_PROFILES[workload_profile]["min_tok_s"]
 
     # Step 0: Pillar 4 sibling-quant precedence per model family (`repo_id`) BEFORE cross-model ranking.
-    by_family: dict[str, list[dict[str, Any]]] = {}
-    for c in candidates:
-        fam = str(c["repo_id"])
-        by_family.setdefault(fam, []).append(dict(c))
-
-    step0_pool: list[dict[str, Any]] = []
-    if all_quants:
-        for fam_cands in by_family.values():
-            step0_pool.extend(fam_cands)
-    else:
-        for fam in sorted(by_family.keys()):
-            best_sib = select_best_sibling_quant(
-                by_family[fam],
-                min_quality=min_quality,
-                allow_compressed=allow_compressed,
-            )
-            if best_sib is not None:
-                step0_pool.append(best_sib)
+    # With all quants, retain the existing order of IQ resolution and explicit floors.
+    step0_pool, exclusions = select_sibling_pool(
+        candidates, min_quality=None if all_quants else min_quality,
+        allow_compressed=allow_compressed, all_quants=all_quants,
+    )
 
     # Step 1: Resolve Effective IQ and apply hard usability floors.
     feasible: list[dict[str, Any]] = []
@@ -328,16 +332,20 @@ def recommend_pareto(
         t_idx = TIER_ORDER.get(qtier, 2)
 
         violations: list[str] = []
+        constraints = []
         margin_score = 0.0
         if eff_speed < eff_min_tok_s:
+            constraints.append(dict(reason="speed_floor", observed=eff_speed, required=eff_min_tok_s, mode=floor_mode))
             violations.append(
                 f"speed {eff_speed:.2f} tok/s ({floor_mode}) < min_tok_s {eff_min_tok_s:.2f}"
             )
             margin_score += (eff_min_tok_s - eff_speed) / max(eff_min_tok_s, 1e-6)
         if ctx < min_ctx:
+            constraints.append(dict(reason="context_floor", observed=ctx, required=min_ctx))
             violations.append(f"context {ctx} < min_ctx {min_ctx}")
             margin_score += (min_ctx - ctx) / max(float(min_ctx), 1.0)
         if explicit_max_tier_idx is not None and t_idx > explicit_max_tier_idx:
+            constraints.append(dict(reason="quality_floor", observed=qtier, required=min_quality))
             violations.append(f"quality_tier {qtier} below min_quality {min_quality}")
             margin_score += float(t_idx - explicit_max_tier_idx)
 
@@ -355,6 +363,7 @@ def recommend_pareto(
             }
         )
         if violations:
+            exclusions[c.get("model_id", repo_id)] = dict(reason=constraints[0]["reason"], constraints=constraints)
             near_misses.append(
                 {
                     "repo_id": repo_id,
@@ -398,6 +407,7 @@ def recommend_pareto(
             "floor_mode": floor_mode,
             "min_ctx": min_ctx,
             "near_misses": top3,
+            "exclusions": exclusions,
             "unranked": unranked,
             "staleness_warnings": active_staleness,
         }
@@ -406,17 +416,27 @@ def recommend_pareto(
     frontier = compute_2d_pareto_frontier(feasible)
 
     # Step 3: Goal picks
-    smartest = max(feasible, key=lambda c: (c["effective_iq"], c["active_c1_tok_s"], str(c.get("model_id", ""))))
-    sweet_spot = max(frontier, key=lambda c: (c["u_balanced_iq"], c["effective_iq"], c["active_c1_tok_s"]))
+    by_iq = sorted(feasible, key=lambda c: (c["effective_iq"], c["active_c1_tok_s"], str(c.get("model_id", ""))), reverse=True)
+
+    def by_utility(c):
+        return c["u_balanced_iq"], c["effective_iq"], c["active_c1_tok_s"]
+
+    by_score = sorted(feasible, key=by_utility, reverse=True)
+    smartest = by_iq[0]
+    sweet_spot = max(frontier, key=by_utility)
     fastest = max(frontier, key=lambda c: (c["active_c1_tok_s"], c["effective_iq"]))
 
     if goal == "intelligence":
         winner = smartest
     elif goal == "balanced_iq":
-        winner = max(feasible, key=lambda c: (c["u_balanced_iq"], c["effective_iq"], c["active_c1_tok_s"]))
+        winner = by_score[0]
     else:
         winner = sweet_spot
 
+    ordered = by_iq if goal == "intelligence" else by_score
+    # The frontier representative of an exact tie can differ from input order.
+    ordered = list(ordered)
+    ordered.insert(0, ordered.pop(ordered.index(winner)))
     return {
         "ok": True,
         "goal": goal,
@@ -432,10 +452,9 @@ def recommend_pareto(
             "fastest_usable": fastest,
         },
         "frontier": frontier,
-        "ranked_candidates": sorted(
-            feasible,
-            key=lambda c: (-c["u_balanced_iq"], -c["effective_iq"], -c["active_c1_tok_s"]),
-        ),
+        "ranked_candidates": by_score,
+        "ranked_ids": [c.get("model_id", c["repo_id"]) for c in ordered],
+        "exclusions": exclusions,
         "unranked": unranked,
         "staleness_warnings": active_staleness,
     }

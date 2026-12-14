@@ -62,7 +62,7 @@ _NATIVE_EXTS = {".c", ".h", ".cpp", ".hpp", ".cc", ".cu", ".cuh", ".m", ".mm", "
 # with an explicit 3.9 fallback set) so accidental third-party imports fail CI.
 _PY39_STDLIB_FALLBACK = frozenset({
     "__future__", "abc", "argparse", "array", "ast", "asyncio", "base64", "bisect",
-    "builtins", "calendar", "collections", "concurrent", "configparser", "contextlib",
+    "builtins", "calendar", "collections", "concurrent", "configparser", "contextlib", "contextvars",
     "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "enum",
     "errno", "fcntl", "fnmatch", "fractions", "functools", "gc", "getpass", "glob",
     "gzip", "hashlib", "heapq", "hmac", "html", "http", "importlib", "inspect", "io",
