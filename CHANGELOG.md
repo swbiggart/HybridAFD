@@ -4,7 +4,40 @@ All notable changes to HybridAFD are documented in this file.
 
 ## [0.4.0] - Unreleased
 
-- v0.4.0 engine, catalog, CLI, and 29 live-certified receipts (full release notes follow in the docs PR).
+### Qwen4-35B-A3B Official-Weights `BF16+FP8` Sandwiches, Fidelity Cards & Multi-Stream `DFlash2`
+- **Zero-Conversion Official-Weights Dual-Quant Sandwiches (`Qwen/Qwen4-35B-A3B` BF16 + `Qwen/Qwen4-35B-A3B-FP8`):** Added official-weights `BF16+FP8` mixed-precision layer placement (exact BF16 KV cache, attention, `lm_head`, and selected routed-MoE layers; FP8-B128 routed experts on remaining layers) with zero weight conversion and fail-closed `expert_contract` validation across both HybridAFD and single-GPU `--standalone` (`--fp8-weights`, `--local-layer-mask`):
+  - **Standalone `1× RTX PRO 6000` `BF16+FP8` `K=8` Prefix (`0xff`, layers `0–7`):** `162.83` OFF / `233.47` MTP-1 / `317.45` DFlash2 `C=1`, `484.3` wall (`544.8` steady) `C=4`, `506.8` wall (`558.0` steady) `C=8`, `15,234 tok/s` `32K` cold prefill, `59.98 GiB` DFlash2 VRAM, `248K` full-vocab FP64 `KL = 0.018141` (`-12.0%` vs pure FP8), Stage 2 exact evals (`IFEval 79.85%`, `GSM8K 92.40%`, `HumanEval+ 92.68%`, `MBPP+ 75.93%`), `7/7` exact parity.
+  - **Hybrid `SIM 1× RTX 5090 + sim-96 GB M5 Ultra (K=8 Sandwich)`:** `116.79` MTP-1 / `175.02` DFlash2 `C=1`, `283.20` DFlash2 `C=8` (`243.17` `C=4` MTP-1), `4× 131K`, `0.00 MB` Mac swap, `7/7` exact parity (`32 GiB` GPU OOM unlock).
+- **Multi-Stream `DFlash2` Graphs, Fused FP8 MoE Decode & Tiled Metal 4 NAX Paged-KV Prefill:** Added per-stream `DFlash2` CUDA Graph capture, batch-consensus `k` window tracking, `0`-ULP fused FP8 up/gate decode (`coordinators/qwen4/`), and tiled Metal 4 NAX paged-KV prefill — lifting standalone `1× RTX PRO 6000` FP8 `DFlash2` `C=4`/`C=8` wall throughput to `484.6` / `507.7 tok/s` (`541.6` / `545.2` steady), standalone `512 GB M5 Ultra` `32K` cold prefill to `9,095` (FP8) / `9,830 tok/s` (BF16), and `SIM 1× RTX 5090 + sim-96 GB M5 Ultra` Nemotron `C=8` to `183.45 tok/s` (`+21.0%` vs `v0.3.0`).
+- **Fidelity-Verified Benchmark Cards (`dashboard/card_svg.py`, `dashboard/publish_tiles.py`, `bench/validate_receipts.py`):** Added validated optional `metrics.fidelity` (`248K` FP64 KL + Stage 2 Standard Suite with Wilson 95% CIs and Holm-corrected exact McNemar `p`-values vs `100%` BF16), rendering inline fidelity strips on summary cards, companion per-arm `fidelity.svg` cards, and the model-level [`qwen4-35b-fidelity.svg`](docs/assets/models/qwen4-35b-fidelity.svg) suite card.
+- **Sandwich Mask Estimator & Stage 1 KL Go/No-Go Gate (`bench/estimate_sandwich_mask.py`):** Published the zero-dependency LOO KL sensitivity mask estimator (`budget_knapsack` and `greedy` placement modes) with an automatic low-headroom gate (`< 0.010` nats baseline KL or `< 0.002` nats expected gain flags `low_headroom` so uniform quantization is kept when mixed precision yields negligible accuracy gain, as verified on Nemotron-3-Super-120B `NVFP4` at `0.00583` nats vs `BF16`).
+
+### Data-Driven `u128` Shared Wire, Declarative CLI Capabilities & 29-Receipt Certification
+- **Data-Driven `u128` Shared Wire (`proto/afd_protocol.h`, `coordinators/`, `metal/`):** Generalized remote-layer bitmasks to `u128` (`128`-layer capacity) and added `fp8_pt` quantization contract support plus `Nemotron-3-Super-120B` `BF16+NVFP4` dual-quant engine support (keeping Uniform `NVFP4` as the headline deployment per the Stage 1 KL Go/No-Go findings in [`docs/models/nemotron-3-super.md`](docs/models/nemotron-3-super.md)).
+- **Declarative Catalog Capabilities (`models/catalog.json`, `cli/serve_cmd.py`):** Moved per-model coordinator launch flags, wire magics, offload env vars, and CUDA tuning defaults into declarative catalog `capabilities` metadata.
+- **29/29 Live-Certified Receipts (`0` Waivers, `0.00 MB` Mac Swap):** Certified all `19` hybrid receipts and `10` standalone baselines on a single sealed engine commit with `0` validation failures, `0` waivers, `0` regression hard failures vs `v0.3.0`, and `0.00 MB` Mac swap across every profile (including `Hy4-flash` on `128 GB M5 Max`).
+
+### Experimental remote expert precision
+
+- Workers and coordinators check the requested quantization, geometry and wire version before inference. A precision mismatch stops the launch unless the operator explicitly selects a supported pair.
+- The experimental handshake accepts Qwen4 BF16 and FP8-B128 in either direction, and GLM-5.3-Flash FP8-B128 on CUDA with ModelOpt NVFP4 experts on the Mac. Each combination still needs live parity and quality measurements. These combinations require authenticated, compatible checkpoints. The statistics endpoint reports the effective formats and experimental status.
+
+### Benchmark evidence
+
+- Schema 2 receipts keep measured rates and memory visible and store detailed stream and timing evidence in a compressed section with a SHA-256 checksum. Run `python3 -m cli.receipt_evidence FILE` to print the full JSON.
+- Preflight and receipt comparisons expand the evidence before checking it. Damaged evidence stops validation.
+
+### Benchmark fingerprints
+
+- Schema 2 now records digest revision `kernel-sha256-r2.1`. A transition from the previous catalog requires fresh measurements. Version-only edits and tuning candidate logs leave the runtime digest unchanged.
+- Run `python3 tools/affected_benchmarks.py --base <ref> --explain --json` to see the files, dependency paths, roles and estimated rerun time for each affected profile. Historical catalogs can serve as the base. The selected head must implement the current revision.
+- Unregistered inputs, inconsistent dependency scopes and malformed metadata stop the audit with `ERR_FINGERPRINT_AUDIT` (exit 28).
+
+### Performance telemetry
+
+- The six released Zig coordinators now use the same two-lane schedule. The statistics endpoint reports the schedule family so that clients can distinguish it from the staggered C ABI schedule.
+- Telemetry version 2 separates shared expert work, time blocked on receives and overlapping work. It reports row counts in five buckets and includes queue and RDMA timing when the worker supplies it.
+- The benchmark runner records counter deltas for each concurrency level, flags resets and reports whether prefill was isolated. The new roofline timing bounds remain informational.
 
 ## [0.3.0] - 2026-12-10
 

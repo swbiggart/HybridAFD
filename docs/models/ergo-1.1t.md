@@ -4,21 +4,21 @@ HybridAFD `v0.3.0` brings **Amazon Ergo 1.1T** (`583.0 GiB` total weights, `55B`
 
 - **Official Checkpoint:** `ergo-1.1t-mxfp4` — [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) (`MXFP4`, `583.0 GiB` total, `8.508 GiB`/MoE layer, `37.0 GiB` coordinator base, `64 KiB/tok` global KV across 16 global-attention layers).
 - **Official Drafter:** [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) (`5`-layer Qwen3-GQA, `6.04 GiB`, adaptive `block=8`).
-- **Why HybridAFD Matters for 1.1T:** At `583 GiB` total weights, Amazon Ergo 1.1T exceeds every single workstation GPU (`96 GiB`) and every single `512 GB` Mac (`440 GiB` wired cap). HybridAFD keeps `K=16` local layers on `2× RTX PRO 6000` (`192 GiB`) + `48` remote layers (`409.38 GiB` wired, `0.00 MB` swap) on `1× 512 GB` M5 Ultra, or splits `55` remote layers across `2× 512 GB` M5 Ultras (`235.36 GiB`/Mac via `4× Thunderbolt 5 RDMA EP=2`) to unlock a pooled **`1,136,128`-token (`1M+`) paged global KV pool** shared across `8` concurrent slots (`1.45×` higher `C=8` throughput; longest live-verified prompt `39,585` tokens).
+- **Why HybridAFD Matters for 1.1T:** At `583 GiB` total weights, Amazon Ergo 1.1T exceeds every single workstation GPU (`96 GiB`) and every single `512 GB` Mac (`440 GiB` wired cap). HybridAFD keeps `K=16` local layers on `2× RTX PRO 6000` (`192 GiB`) + `48` remote layers (`409.38 GiB` wired, `0.00 MB` swap) on `1× 512 GB` M5 Ultra, or splits `55` remote layers across `2× 512 GB` M5 Ultras (`235.36 GiB`/Mac via `4× Thunderbolt 5 RDMA EP=2`) to unlock a pooled **`1,136,128`-token (`1M+`) paged global KV pool** shared across `8` concurrent slots (`1.50×` higher `C=8` throughput; longest live-verified prompt `39,606` tokens).
 
 ---
 
-## Certified `v0.3.0` Profiles
+## Certified `v0.4.0` Profiles
 
-All profiles below are certified on the locked `v0.3.0` engine with adaptive 5-layer `Amazon-FMR/Ergo-dspark` speculative decoding (`block=8`), 8× GQA-grouped global split-KV decode attention, Metal 4 NAX `MXFP4` prefill with exact `8192×4096` `ergo` tuning (`88.6%` of M5 Ultra memcpy floor, `0-ULP`), 0 MB macOS swap growth (`0.00 MB` Δswap), `7/7` SHA-256 bit-exact `Ergo-dspark ON == OFF` parity within each split, and bit-exact `8K` + `32K` `cold == warm` prefix-cache verification.
+All profiles below are certified on the `v0.4.0` engine with adaptive 5-layer `Amazon-FMR/Ergo-dspark` speculative decoding (`block=8`), 8× GQA-grouped global split-KV decode attention, Metal 4 NAX `MXFP4` prefill with exact `8192×4096` `ergo` tuning (`0-ULP`), 0 MB macOS swap growth (`0.00 MB` Δswap), `7/7` SHA-256 bit-exact `Ergo-dspark ON == OFF` parity within each split, and bit-exact `8K` + `32K` `cold == warm` prefix-cache verification.
 
 | Hardware & Link | Split & Context | C=1 (`Ergo-dspark` / OFF) | Peak Batch (`C=2 / 4 / 8`) | 8K / 32K Cold Prefill | Warm TTFT (`8K` / `32K`) | Peak GPU / Mac | Receipt |
 |---|---|---:|---:|---:|---:|---|---|
-| **2× RTX PRO 6000** (`192 GiB`, TP=2) + **2× 512 GB M5 Ultra** (`4× TB5 RDMA EP=2`, `100GbE`) | `K=9`, `1M` paged KV pool, `8` slots | **40.64** / 18.85 tok/s (`2.16×`) | `42.5 / 55.8 /` **70.9** | `249` / `255 tok/s` | **0.160s** / **0.276s** | `187.35 GiB` (`93.86 + 93.49`) / `235.36 GiB`/Mac | [JSON](../../benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json) |
-| **2× RTX PRO 6000** (`192 GiB`, TP=2) + **1× 512 GB M5 Ultra** (`100GbE`) | `K=16`, `131K` paged KV pool, `8` slots | **33.49** / 17.32 tok/s (`1.93×`) | `34.5 / 41.4 /` **48.8** | `198` / `243 tok/s` | **0.147s** / **0.274s** | `187.41 GiB` (`93.89 + 93.52`) / `409.38 GiB` | [JSON](../../benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json) |
+| **2× RTX PRO 6000** (`192 GiB`, TP=2) + **2× 512 GB M5 Ultra** (`4× TB5 RDMA EP=2`, `100GbE`) | `K=9`, `1M` paged KV pool, `8` slots | **41.30** / 20.95 tok/s (`1.97×`) | `47.5 / 59.7 /` **72.9** | `253` / `262 tok/s` | **0.059s** / **0.174s** | `187.35 GiB` (`93.87 + 93.49`) / `235.36 GiB`/Mac | [JSON](../../benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json) |
+| **2× RTX PRO 6000** (`192 GiB`, TP=2) + **1× 512 GB M5 Ultra** (`100GbE`) | `K=16`, `131K` paged KV pool, `8` slots | **36.76** / 21.70 tok/s (`1.69×`) | `35.6 / 39.9 /` **48.7** | `196` / `241 tok/s` | **0.062s** / **0.181s** | `187.41 GiB` (`93.89 + 93.52`) / `409.38 GiB` | [JSON](../../benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json) |
 
-- **Dual-Mac `EP=2` Scaling:** Adding a second `512 GB` M5 Ultra over `4× Thunderbolt 5 RDMA` raises `C=8` aggregate throughput from **`48.79 → 70.89 tok/s`** (`1.45×`), increases `C=4` from **`41.36 → 55.79 tok/s`** (`1.35×`), and unlocks **`8×` longer context (`131K → 1M` paged KV pool: `1,136,128` tokens shared across `8` slots)** while reducing wired memory per Mac from `409.38 GiB` to `235.36 GiB`.
-- **Peak Code Speed:** On `code` prompts, `Ergo-dspark` reaches **`45.88 tok/s`** pooled (`K=9`, `2.43×` over undrafted `18.88 tok/s`) and **`40.73 tok/s`** (`K=16`), SHA-256 bit-exact on all `7/7` prompts.
+- **Dual-Mac `EP=2` Scaling:** Adding a second `512 GB` M5 Ultra over `4× Thunderbolt 5 RDMA` raises `C=8` aggregate throughput from **`48.70 → 72.90 tok/s`** (`1.50×`), increases `C=4` from **`39.92 → 59.74 tok/s`** (`1.50×`), and unlocks **`8×` longer context (`131K → 1M` paged KV pool: `1,136,128` tokens shared across `8` slots)** while reducing wired memory per Mac from `409.38 GiB` to `235.36 GiB`.
+- **Peak Code Speed:** On `code` prompts, `Ergo-dspark` reaches **`48.57 tok/s`** pooled (`K=9`) and **`41.61 tok/s`** (`K=16`), SHA-256 bit-exact on all `7/7` prompts.
 
 ---
 

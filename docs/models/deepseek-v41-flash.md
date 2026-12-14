@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (`685B` / `37B` Active, MXFP4)
 
-Complete HybridAFD `v0.3.0` deployment, benchmark, and parity guide for [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017).
+Complete HybridAFD `v0.4.0` deployment, benchmark, and parity guide for [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017).
 
 ---
 
@@ -31,7 +31,7 @@ Complete HybridAFD `v0.3.0` deployment, benchmark, and parity guide for [`deepse
 
 ### Async-NVMe vs. RTX RAM Engram (`--engram-offload auto|rtx_ram|nvme|l14_nvme`)
 
-`--engram-offload auto` maps both `L1 + L14` Engram tables (`188.8 GiB`) in host RAM (`rtx_ram`) when `>= 220 GiB` host RAM is available, and automatically switches to 24-thread async NVMe `pread` (`nvme`) on smaller hosts (`2.07–2.73 GiB` peak host RSS on RTX workstations; `2.68 GiB` on `2× DGX Spark`; always back `--engram-offload nvme` with genuine PCIe NVMe storage, not SATA/HDD). Both active `v0.3.0` profiles run Host-RAM Engram (`rtx_ram`) + inter-RPC CUDA segment graphs (`152.46 tok/s` C=1 / `395.58` C=16 / `11,762 tok/s` 32K prefill on `2× RTX PRO 6000 + 2× sim-96 GB M5 Ultra` `25G+ TB5 NIC + TB5 RDMA`; `86.06 tok/s` C=1 / `233.25` C=16 on `SIM 1× RTX 5090`).
+`--engram-offload auto` maps both `L1 + L14` Engram tables (`188.8 GiB`) in host RAM (`rtx_ram`) when `>= 220 GiB` host RAM is available, and automatically switches to 24-thread async NVMe `pread` (`nvme`) on smaller hosts (`2.07–2.73 GiB` peak host RSS on RTX workstations; `2.68 GiB` on `2× DGX Spark`; always back `--engram-offload nvme` with genuine PCIe NVMe storage, not SATA/HDD). Both active `v0.4.0` profiles run Host-RAM Engram (`rtx_ram`) + inter-RPC CUDA segment graphs (`155.53 tok/s` C=1 / `482.50` C=16 / `12,174 tok/s` 32K prefill on `2× RTX PRO 6000 + 2× sim-96 GB M5 Ultra` `25G+ TB5 NIC + TB5 RDMA`; `85.34 tok/s` C=1 / `244.74` C=16 on `SIM 1× RTX 5090`).
 
 ### 2-Mac Expert Parallelism (`EP=2`)
 
@@ -70,9 +70,9 @@ Adjust `--local-layers` (`20`, `10`, `0`, `25`, or `8`) to match the hardware pr
 
 ---
 
-## 4. Certified `v0.3.0` Hardware Profiles & Benchmarks (`2` Active + `3` Archived Reference Setups)
+## 4. Certified `v0.4.0` Hardware Profiles & Benchmarks (`2` Active + `3` Archived Reference Setups)
 
-Every row links directly to its exported SVG summary card and Roofline-verified JSON receipt (empirical DRAM/wire/DVFS roofline + concurrency scaling + warm-prefix cache bounds validated by [`bench/validate_receipts.py`](../../bench/validate_receipts.py)). Active `v0.3.0` runs use **Host-RAM Engram (`rtx_ram`)** + **inter-RPC CUDA segment graphs** with 0 MB macOS swap growth (`0.00 MB` Δswap) on lossless BF16 TCP wire. For `25G+ TB5 NIC` / `25GbE–100GbE` Mac + Linux fabric tuning, see [High-Speed Fabric Guide](../HIGH_SPEED_FABRIC.md). *Concurrency prompt-set note:* active `v0.3.0` rows use the standardized `bench/prompts.json` balanced `256`-token technical concurrency suite (`agg_method: "wall"`), whereas archived `v0.2.2` reference rows used earlier `128`-token mixed prompts — concurrency columns are not directly cross-comparable across archived vs. `v0.3.0` rows.
+Every row links directly to its exported SVG summary card and Roofline-verified JSON receipt (empirical DRAM/wire/DVFS roofline + concurrency scaling + warm-prefix cache bounds validated by [`bench/validate_receipts.py`](../../bench/validate_receipts.py)). Active `v0.4.0` runs use **Host-RAM Engram (`rtx_ram`)** + **inter-RPC CUDA segment graphs** with 0 MB macOS swap growth (`0.00 MB` Δswap) on lossless BF16 TCP wire. For `25G+ TB5 NIC` / `25GbE–100GbE` Mac + Linux fabric tuning, see [High-Speed Fabric Guide](../HIGH_SPEED_FABRIC.md). *Concurrency prompt-set note:* active `v0.4.0` rows use the standardized `bench/prompts.json` balanced `256`-token technical concurrency suite (`agg_method: "wall"`), whereas archived `v0.2.2` reference rows used earlier `128`-token mixed prompts — concurrency columns are not directly cross-comparable across archived vs. `v0.4.0` rows.
 
 <table>
 <thead>
@@ -89,9 +89,9 @@ Every row links directly to its exported SVG summary card and Roofline-verified 
 <em>ConnectX-5 via TB5 PCIe (~21–28.5 Gb/s TCP, MTU 2034) + 4× TB5 RDMA EP=2 · <code>61.2 GiB</code>/Mac (<code>&lt;= 78 GiB</code> cap) · Host-RAM Engram + CUDA Segment Graphs</em> · <a href="../../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json">Receipt JSON</a>
 <ul>
 <li><strong>Split:</strong> <code>K=22</code> (22/18) · <strong>GPU VRAM:</strong> <code>93.26 + 93.08 GiB</code></li>
-<li><strong>C=1 Decode:</strong> <strong>152.46 tok/s</strong> (<code>66.29</code> live OFF, <strong>2.30×</strong>, <code>7/7</code> exact)</li>
-<li><strong>C=2 / 4 / 8 / 16 (wall):</strong> 201.3 / 278.6 / 283.3 / <strong>395.6 tok/s</strong> (<code>256</code> tok/slot)</li>
-<li><strong>8K / 32K Prefill:</strong> <strong>7,795</strong> / <strong>11,762 tok/s</strong> (<code>0.021s</code> / <code>0.062s</code> warm)</li>
+<li><strong>C=1 Decode:</strong> <strong>155.53 tok/s</strong> (<code>66.70</code> live OFF, <strong>2.33×</strong>, <code>7/7</code> exact)</li>
+<li><strong>C=2 / 4 / 8 / 16 (wall):</strong> 205.7 / 281.0 / 350.9 / <strong>482.5 tok/s</strong> (<code>256</code> tok/slot)</li>
+<li><strong>8K / 32K Prefill:</strong> <strong>8,223</strong> / <strong>12,174 tok/s</strong> (<code>0.017s</code> / <code>0.056s</code> warm)</li>
 </ul>
 </td>
 <td width="42%" align="right" valign="middle"><a href="../assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="../assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="400" alt="2x RTX PRO 6000 + 2x sim-96 GB M5 Ultra 25G+ TB5 NIC TB5 RDMA card"></a></td>
@@ -131,9 +131,9 @@ Every row links directly to its exported SVG summary card and Roofline-verified 
 <em>25G+ TB5 NIC (ConnectX-5 via TB5 PCIe, MTU 2034) · <code>276.2 GiB</code> Mac · Host-RAM Engram + CUDA Segment Graphs</em> · <a href="../../benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json">Receipt JSON</a>
 <ul>
 <li><strong>Split:</strong> <code>K=0</code> (0/40) · <strong>GPU VRAM:</strong> <code>23.87 GiB</code></li>
-<li><strong>C=1 Decode:</strong> <strong>86.06 tok/s</strong> (<code>41.57</code> OFF, <strong>2.07×</strong>, <code>7/7</code> exact)</li>
-<li><strong>C=2 / 4 / 8 / 16:</strong> 109.0 / 146.9 / 179.3 / <strong>233.2 tok/s</strong></li>
-<li><strong>8K / 32K Prefill:</strong> 1,860 / <strong>2,101 tok/s</strong> (<code>0.096s</code> / <code>0.135s</code> warm)</li>
+<li><strong>C=1 Decode:</strong> <strong>85.34 tok/s</strong> (<code>41.96</code> OFF, <strong>2.03×</strong>, <code>7/7</code> exact)</li>
+<li><strong>C=2 / 4 / 8 / 16:</strong> 113.1 / 149.9 / 181.2 / <strong>244.7 tok/s</strong></li>
+<li><strong>8K / 32K Prefill:</strong> 2,141 / <strong>2,394 tok/s</strong> (<code>0.018s</code> / <code>0.058s</code> warm)</li>
 </ul>
 </td>
 <td width="42%" align="right" valign="middle"><a href="../assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg"><img src="../assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg" width="400" alt="SIM 1x RTX 5090 + 512 GB M5 Ultra card"></a></td>
@@ -330,14 +330,14 @@ HYBRIDAFD_TOKEN=<WORKER_TOKEN> ./hybridafd serve --model deepseek-v41-flash \
 
 ## 6. Receipt-Exact Parity Matrix
 
-Every active `v0.3.0` receipt (`7/7` C=1 prompts) and archived `v0.2.2` reference receipt (`8/8` = `7` C=1 + rewrite) verifies **SHA-256 bit-exact greedy parity** between **Adaptive DSpark-7** and **undrafted decode** on the same HybridAFD engine and `K` split (lossless BF16 TCP wire, 0 MB macOS swap growth / `0.00 MB` Δswap):
+Every active `v0.4.0` receipt (`7/7` C=1 prompts) and archived `v0.2.2` reference receipt (`8/8` = `7` C=1 + rewrite) verifies **SHA-256 bit-exact greedy parity** between **Adaptive DSpark-7** and **undrafted decode** on the same HybridAFD engine and `K` split (lossless BF16 TCP wire, 0 MB macOS swap growth / `0.00 MB` Δswap):
 
 | Profile | Receipt | `parity.matched` | `cold == warm` Prefix Cache | Kernel Fingerprint |
 |---|---|---:|---:|---|
-| 2× RTX PRO 6000 + 2× 512 GB M5 Ultra (25G+ TB5 NIC + TB5 RDMA, Host-RAM Engram, `v0.3.0`) | [`2mac_100gbe_tb5_rdma.json`](../../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json) | `7/7` (C=1) | **Exact** (`8K` + `32K`) | `f3421fa72430181a` |
+| 2× RTX PRO 6000 + 2× 512 GB M5 Ultra (25G+ TB5 NIC + TB5 RDMA, Host-RAM Engram, `v0.4.0`) | [`2mac_100gbe_tb5_rdma.json`](../../benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json) | `7/7` (C=1) | **Exact** (`8K` + `32K`) | `505918a4f0911bb7` |
 | 2× RTX PRO 6000 + 2× 512 GB M5 Ultra (10GbE + TB5 RDMA, Async-NVMe, archived `v0.2.2`) | [`2mac_tb5_rdma_v2.json`](https://github.com/swbiggart/HybridAFD/blob/v0.2.2/benchmarks/receipts/workstation_deepseek_v41_flash_2mac_tb5_rdma_v2.json) | `8/8` (`7` C=1 + rewrite) | **Exact** (`8K` + `32K`) | `86a09ebe94684748` |
 | 1× RTX PRO 6000 (TP=1, K=10) + sim-256 GB M5 Ultra (`215 GiB` cap, archived `v0.2.2`) | [`1x6000_tp1.json`](https://github.com/swbiggart/HybridAFD/blob/v0.2.2/benchmarks/receipts/workstation_deepseek_v41_flash_1x6000_tp1.json) | `8/8` (`7` C=1 + rewrite) | **Exact** (`8K` + `32K`) | `86a09ebe94684748` |
-| SIM 1× RTX 5090 (31.8G CAP, K=0) + 512 GB M5 Ultra (Host-RAM Engram, `v0.3.0`) | [`sim5090_tp1.json`](../../benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json) | `7/7` (C=1) | **Exact** (`8K` + `32K`) | `f3421fa72430181a` |
+| SIM 1× RTX 5090 (31.8G CAP, K=0) + 512 GB M5 Ultra (Host-RAM Engram, `v0.4.0`) | [`sim5090_tp1.json`](../../benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json) | `7/7` (C=1) | **Exact** (`8K` + `32K`) | `505918a4f0911bb7` |
 | 2× DGX Spark + 128 GB M5 Max (K=25) | [`2spark_128g_m5max_v2.json`](https://github.com/swbiggart/HybridAFD/blob/v0.2.2/benchmarks/receipts/workstation_2spark_128g_m5max_deepseek_v41_flash_v2.json) | `8/8` (`7` C=1 + rewrite) | **Exact** (`8K` + `32K`) | `29a57aac0937fd21` |
 | 2× RTX PRO 6000 + sim-256 GB M5 Ultra (25G+ TB5 NIC, K=22, EP=1) | [`2x6000_1mac256_tb5nic.json`](https://github.com/swbiggart/HybridAFD/blob/v0.2.2/benchmarks/receipts/workstation_deepseek_v41_flash_2x6000_1mac256_tb5nic.json) | `8/8` (`7` C=1 + rewrite) | **Exact** (`8K` + `32K`) | `86a09ebe94684748` |
 | 2× RTX PRO 6000 + sim-256 GB M5 Ultra (10GbE, K=22, EP=1) | [`2x6000_1mac256_10gbe.json`](https://github.com/swbiggart/HybridAFD/blob/v0.2.2/benchmarks/receipts/workstation_deepseek_v41_flash_2x6000_1mac256_10gbe.json) | `8/8` (`7` C=1 + rewrite) | **Exact** (`8K` + `32K`) | `86a09ebe94684748` |

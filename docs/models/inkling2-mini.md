@@ -7,17 +7,17 @@ HybridAFD `v0.3.0` adds full Attention-FFN Disaggregation **and single-machine `
 
 ---
 
-## Certified `v0.3.0` Profiles
+## Certified `v0.4.0` Profiles
 
 > [!NOTE]
-> Both `Inkling-2-Mini` profiles remain fully certified and tested in `v0.3.0` (`anchor: false`, moved out of the 16-anchor top-level matrix to make room for `Tencent/Hy4-flash` and `zai-org/GLM-5.3-Flash`).
+> Both `Inkling-2-Mini` profiles remain fully certified and tested in `v0.4.0` (`anchor: false`, moved out of the 16-anchor top-level matrix to make room for `Tencent/Hy4-flash` and `zai-org/GLM-5.3-Flash`).
 
-All profiles below are certified on the locked `v0.3.0` engine with bundled 3-layer DSpark speculative decoding, Metal 4 NAX prefill, 0 MB macOS swap growth (`0.00 MB` Δswap), `0` Metal mid-pass reserve overflows (`R=7` remote layers warms Metal 4's 64-slot command-buffer ring cleanly during boot), `7/7` SHA-256 bit-exact `DSpark ON == OFF` parity, and bit-exact `8K` + `32K` `cold == warm` prefix-cache verification.
+All profiles below are certified on the `v0.4.0` engine with bundled 3-layer DSpark speculative decoding, Metal 4 NAX prefill, 0 MB macOS swap growth (`0.00 MB` Δswap), `0` Metal mid-pass reserve overflows (`R=7` remote layers warms Metal 4's 64-slot command-buffer ring cleanly during boot), `7/7` SHA-256 bit-exact `DSpark ON == OFF` parity, and bit-exact `8K` + `32K` `cold == warm` prefix-cache verification.
 
 | Hardware & Link | Split & Context | C=1 (`DSpark` / OFF) | Peak Batch (`C=2 / 4 / 8`) | 8K / 32K Cold Prefill | Warm TTFT (`8K` / `32K`) | Peak GPU / Mac | Receipt |
 |---|---|---:|---:|---:|---:|---|---|
-| **sim-1× RTX 5090** (`31.8G` cap) + **sim-96 GB M5 Ultra** (`78G` cap, `100GbE`) | `mask=0-16`, `131K × 3` | **96.36** / 60.10 tok/s (`1.60×`) | `116.5 / 130.1 /` **137.6** | `1,448` / `1,548 tok/s` | **0.156s** / **0.102s** | `31.11 GiB` / `14.89 GiB` | [JSON](../../benchmarks/receipts/inkling2_mini_nvfp4_sim5090_m5ultra96.json) |
-| **1× RTX PRO 6000** (`96 GiB`) + **sim-96 GB M5 Ultra** (`78G` cap, `100GbE`) | `mask=5-17,20-23`, `1M × 2` | **93.98** / 63.21 tok/s (`1.49×`) | `118.8 /` **119.8** `/ 117.1` | `1,434` / `1,524 tok/s` | **0.140s** / **0.154s** | `92.34 GiB` / `14.89 GiB` | [JSON](../../benchmarks/receipts/inkling2_mini_nvfp4_1x6000_m5ultra96_1m.json) |
+| **sim-1× RTX 5090** (`31.8G` cap) + **sim-96 GB M5 Ultra** (`78G` cap, `100GbE`) | `mask=0-16`, `131K × 3` | **104.99** / 65.57 tok/s (`1.60×`) | `130.4 / 140.0 /` **151.3** | `2,176` / `2,850 tok/s` | **0.060s** / **0.103s** | `30.37 GiB` / `5.81 GiB` | [JSON](../../benchmarks/receipts/inkling2_mini_nvfp4_sim5090_m5ultra96.json) |
+| **1× RTX PRO 6000** (`96 GiB`) + **sim-96 GB M5 Ultra** (`78G` cap, `100GbE`) | `mask=5-17,20-23`, `1M × 2` | **103.24** / 68.08 tok/s (`1.52×`) | **142.5** `/ 132.4 / 135.0` | `3,006` / `3,296 tok/s` | **0.049s** / **0.059s** | `92.99 GiB` / `4.03 GiB` | [JSON](../../benchmarks/receipts/inkling2_mini_nvfp4_1x6000_m5ultra96_1m.json) |
 
 ---
 
@@ -25,11 +25,11 @@ All profiles below are certified on the locked `v0.3.0` engine with bundled 3-la
 
 | Standalone Host | Context & Slots | C=1 (`DSpark` / OFF) | `C=2 / 4 / 8` | 8K / 32K Cold Prefill | 32K Warm TTFT | Peak Memory | Baseline JSON |
 |---|---|---:|---:|---:|---:|---:|---|
-| **1× RTX PRO 6000** (`96 GiB`, `--standalone`) | `131K × 4` | **104.43** / 70.86 tok/s (`1.47×`) | `133.4 / 171.4 /` **205.4** | `1,397` / `1,451 tok/s` | **0.124s** | `41.76 GiB` | [JSON](../../benchmarks/baselines/standalone_rtx6000_96g_inkling2_mini_nvfp4.json) |
-| **Apple M5 Ultra** (`--standalone`, Metal 4 NAX) | `131K × 4` | **60.77** / 38.22 tok/s (`1.59×`) | `73.6 / 112.4 /` **152.5** | `1,005` / `887 tok/s` | **0.295s** | `19.22 GiB` | [JSON](../../benchmarks/baselines/standalone_m5ultra_512g_inkling2_mini_nvfp4.json) |
+| **1× RTX PRO 6000** (`96 GiB`, `--standalone`) | `8× 40K` | **112.87** / 74.47 tok/s (`1.52×`) | `148.6 / 195.1 /` **238.0** | `3,204` / `3,430 tok/s` | **0.048s** | `36.37 GiB` | [JSON](../../benchmarks/baselines/standalone_rtx6000_96g_inkling2_mini_nvfp4.json) |
+| **Apple M5 Ultra** (`--standalone`, Metal 4 NAX) | `8× 40K` | **61.18** / 39.22 tok/s (`1.56×`) | `74.7 / 101.5 /` **155.2** | `1,008` / `890 tok/s` | **0.284s** | `23.93 GiB` | [JSON](../../benchmarks/baselines/standalone_m5ultra_512g_inkling2_mini_nvfp4.json) |
 
-- Adding **sim-1× RTX 5090** (`31.8 GiB` cap) delivers **`1.59×`** faster `C=1` decode (`60.77 → 96.36 tok/s`) and **`1.75×`** faster `32K` cold prefill (`887 → 1,548 tok/s`) than standalone Apple M5 Ultra while fitting `131K × 3` inside `31.11 GiB` VRAM (a workload that OOMs standalone `32 GiB` RTX 5090).
-- Adding **1× RTX PRO 6000** (`96 GiB`) + Mac unlocks **`1M × 2` context** at **`93.98 tok/s`** (`1.55×` standalone Mac) with `14.89 GiB` wired on Mac and a GPU-resident prompt cache.
+- Adding **sim-1× RTX 5090** (`31.8 GiB` cap) delivers **`1.72×`** faster `C=1` decode (`61.18 → 104.99 tok/s`) and **`3.20×`** faster `32K` cold prefill (`890 → 2,850 tok/s`) than standalone Apple M5 Ultra while fitting `131K × 3` inside `30.37 GiB` VRAM (a workload that OOMs standalone `32 GiB` RTX 5090).
+- Adding **1× RTX PRO 6000** (`96 GiB`) + Mac unlocks **`1M × 2` context** at **`103.24 tok/s`** (`1.69×` standalone Mac) with `4.03 GiB` wired on Mac and a GPU-resident prompt cache.
 
 ---
 
