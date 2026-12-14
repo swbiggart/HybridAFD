@@ -47,6 +47,7 @@
 #include "kernels_sm120_common.cuh"
 #include "kernels_sm120_tc.cuh"
 #include "prefix_cache_match.h"
+#include "prefix_mirror.h"
 #include "safetensors.h"
 #include "segment_graph.cuh"
 
@@ -780,15 +781,21 @@ public:
 
     std::vector<SlotHostState> slot_host;
     std::list<PrefixEntry> prefix_lru;
+    struct FreePinned {
+        void operator()(uint8_t* p) const { (void)cudaFreeHost(p); }
+    };
+    std::unique_ptr<uint8_t, FreePinned> prefix_pin;
+    hybridafd::PrefixMirror prefix_mirror;
     uint64_t prefix_bytes_used = 0;
     uint64_t prefix_bytes_cap = 16ULL << 30;
     uint64_t next_prefix_id = 1;
 
     // Telemetry counters
     std::atomic<uint64_t> st_window_calls{0}, st_window_rows{0}, st_pingpong_calls{0};
+    std::atomic<uint64_t> st_window_row_buckets[AFD_WINDOW_ROW_BUCKETS]{{0}, {0}, {0}, {0}, {0}};
     std::atomic<uint64_t> st_prefill_calls{0}, st_dspark_calls{0};
     std::atomic<uint64_t> st_us_engram{0}, st_us_l0_to_k{0}, st_us_upper_total{0};
-    std::atomic<uint64_t> st_us_rtx_upper_only{0}, st_us_lm_head{0}, st_us_dspark{0};
+    std::atomic<uint64_t> st_us_rtx_upper_only{0}, st_us_coord_shared_expert{0}, st_us_lm_head{0}, st_us_dspark{0};
     std::atomic<uint64_t> st_us_prefill_lower{0}, st_us_prefill_upper_rtx{0}, st_us_prefill_mac_rpc{0};
 
     // Fast 2-rank spin barrier + persistent GPU worker threads (TP=1 or multi_host runs inline on GPU 0!)
@@ -1167,6 +1174,22 @@ public:
             CUDA_CHECK(cudaHostAlloc(&h_pf_routed, (size_t)CED_CONE_MAX * H_DIM * 2, cudaHostAllocPortable));
         }
         CUDA_CHECK(cudaHostAlloc(&h_dec_meta_pin, sizeof(DecodeMetaDev), cudaHostAllocPortable));
+        // Allocate once, outside inference. Keep the existing pageable path
+        // if the optional host reservation is unavailable.
+        if (const size_t n = hybridafd::PrefixMirror::reservation(prefix_bytes_cap)) {
+            uint8_t* pin = nullptr;
+            const cudaError_t status = cudaHostAlloc(&pin, n, cudaHostAllocPortable);
+            if (status == cudaErrorMemoryAllocation) {
+                const cudaError_t last = cudaGetLastError();
+                if (last != cudaSuccess && last != status) CUDA_CHECK(last);
+                fprintf(stderr, "[afd_engine] prefix mirror unavailable, using pageable snapshots\n");
+            } else {
+                CUDA_CHECK(status);
+                prefix_pin.reset(pin);
+                prefix_mirror.bind(pin, n);
+                fprintf(stderr, "[afd_engine] prefix mirror reserved %zu bytes within host cache\n", n);
+            }
+        }
         CUDA_CHECK(cudaHostAlloc(&h_dec_meta_mb[0], sizeof(DecodeMetaDev), cudaHostAllocPortable));
         CUDA_CHECK(cudaHostAlloc(&h_dec_meta_mb[1], sizeof(DecodeMetaDev), cudaHostAllocPortable));
 
@@ -1237,7 +1260,7 @@ public:
             dual_cfg.peer1_port = cfg.peer1_port;
             mac.connect_peer(peer_host, cfg.peer_port ? cfg.peer_port : AFD_DEFAULT_PORT,
                              cfg.transport, cfg.mtu ? cfg.mtu : 1500, cfg.prefill_compress != 0,
-                             H_DIM, TOPK, want_fp8_wire, &dual_cfg);
+                             H_DIM, TOPK, want_fp8_wire, &dual_cfg, EXP_W_FULL, N_EXPERTS, NUM_LAYERS, spec.fp4_mode);
         }
 
         for (uint32_t s = 0; s < max_slots; ++s) reset_slot(s);
@@ -1968,9 +1991,11 @@ public:
         const size_t k1_b    = (size_t)pr1 * 68;
         const size_t carry_b = 4 * HEAD_DIM * sizeof(float);
         const size_t total   = (size_t)win_layers * win_b + 3 * (p2_b + k2_b + carry_b) + (p1_b + k1_b);
-        if (total > prefix_bytes_cap) return;
+        const uint64_t available = hybridafd::PrefixMirror::lru_budget(prefix_bytes_cap);
+        if (total > available) return;
 
-        while (!prefix_lru.empty() && prefix_bytes_used + total > prefix_bytes_cap) {
+        while (!prefix_lru.empty() && prefix_bytes_used > available - total) {
+            prefix_mirror.forget(prefix_lru.back().id);
             prefix_bytes_used -= prefix_lru.back().kv_data.size();
             prefix_lru.pop_back();
         }
@@ -1986,7 +2011,10 @@ public:
         PrefixEntry ent;
         ent.id = next_prefix_id++;
         ent.tokens = toks;
-        ent.kv_data.resize(total);
+        uint8_t* staged = prefix_mirror.begin(total, (size_t)win_layers * win_b,
+                                              !lower_only && mark_has_logits);
+        if (!staged) ent.kv_data.resize(total);
+        uint8_t* destination = staged ? staged : ent.kv_data.data();
         ent.lower_only = lower_only;
         ent.ring_hi = eff_ring_hi;
         ent.upper_win_valid_rows = upper_valid_rows;
@@ -2008,18 +2036,19 @@ public:
         auto& sl = rc[rloc].slots[slot_id];
         size_t off = 0;
         for (uint32_t l = 0; l < win_layers; ++l) {
-            CUDA_CHECK(cudaMemcpyAsync(ent.kv_data.data() + off, sl.windows[l], win_b, cudaMemcpyDeviceToHost, rc[rloc].stream));
+            CUDA_CHECK(cudaMemcpyAsync(destination + off, sl.windows[l], win_b, cudaMemcpyDeviceToHost, rc[rloc].stream));
             off += win_b;
         }
         for (uint32_t k = 0; k < 3; ++k) {
-            CUDA_CHECK(cudaMemcpyAsync(ent.kv_data.data() + off, sl.pools[k], p2_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += p2_b;
-            CUDA_CHECK(cudaMemcpyAsync(ent.kv_data.data() + off, sl.keys[k],  k2_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += k2_b;
-            CUDA_CHECK(cudaMemcpyAsync(ent.kv_data.data() + off, sl.carries[k], carry_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += carry_b;
+            CUDA_CHECK(cudaMemcpyAsync(destination + off, sl.pools[k], p2_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += p2_b;
+            CUDA_CHECK(cudaMemcpyAsync(destination + off, sl.keys[k],  k2_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += k2_b;
+            CUDA_CHECK(cudaMemcpyAsync(destination + off, sl.carries[k], carry_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += carry_b;
         }
-        CUDA_CHECK(cudaMemcpyAsync(ent.kv_data.data() + off, sl.pools[3], p1_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += p1_b;
-        CUDA_CHECK(cudaMemcpyAsync(ent.kv_data.data() + off, sl.keys[3],  k1_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += k1_b;
+        CUDA_CHECK(cudaMemcpyAsync(destination + off, sl.pools[3], p1_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += p1_b;
+        CUDA_CHECK(cudaMemcpyAsync(destination + off, sl.keys[3],  k1_b, cudaMemcpyDeviceToHost, rc[rloc].stream)); off += k1_b;
         CUDA_CHECK(cudaStreamSynchronize(rc[rloc].stream));
 
+        if (staged) prefix_mirror.publish(ent.id, ent.kv_data);
         prefix_bytes_used += total;
         prefix_lru.push_front(std::move(ent));
     }
@@ -2052,6 +2081,7 @@ public:
         }
         prefix_lru.splice(prefix_lru.begin(), prefix_lru, best_it);
         const auto& ent = prefix_lru.front();
+        const uint8_t* source = prefix_mirror.source(ent.id, ent.kv_data);
         const uint32_t seq_len = (uint32_t)ent.tokens.size();
         const uint32_t cached_len = best_match.cached_len;
         const uint32_t win_layers = ent.lower_only ? std::min<uint32_t>(CED_BOUNDARY, NUM_LAYERS) : NUM_LAYERS;
@@ -2076,24 +2106,24 @@ public:
             auto& sl = ctx.slots[slot_id];
             size_t off = 0;
             for (uint32_t l = 0; l < win_layers; ++l) {
-                CUDA_CHECK(cudaMemcpyAsync(sl.windows[l], ent.kv_data.data() + off, win_b, cudaMemcpyHostToDevice, ctx.stream));
+                CUDA_CHECK(cudaMemcpyAsync(sl.windows[l], source + off, win_b, cudaMemcpyHostToDevice, ctx.stream));
                 off += win_b;
             }
             for (uint32_t l = win_layers; l < NUM_LAYERS; ++l) {
                 CUDA_CHECK(cudaMemsetAsync(sl.windows[l], 0, win_b, ctx.stream));
             }
             for (uint32_t k = 0; k < 3; ++k) {
-                CUDA_CHECK(cudaMemcpyAsync(sl.pools[k], ent.kv_data.data() + off, p2_b, cudaMemcpyHostToDevice, ctx.stream)); off += p2_b;
-                CUDA_CHECK(cudaMemcpyAsync(sl.keys[k],  ent.kv_data.data() + off, k2_b, cudaMemcpyHostToDevice, ctx.stream)); off += k2_b;
+                CUDA_CHECK(cudaMemcpyAsync(sl.pools[k], source + off, p2_b, cudaMemcpyHostToDevice, ctx.stream)); off += p2_b;
+                CUDA_CHECK(cudaMemcpyAsync(sl.keys[k],  source + off, k2_b, cudaMemcpyHostToDevice, ctx.stream)); off += k2_b;
                 if (best_match.reset_carries) {
                     CUDA_CHECK(cudaMemcpyAsync(sl.carries[k], init_carry.data(), carry_b, cudaMemcpyHostToDevice, ctx.stream));
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(sl.carries[k], ent.kv_data.data() + off, carry_b, cudaMemcpyHostToDevice, ctx.stream));
+                    CUDA_CHECK(cudaMemcpyAsync(sl.carries[k], source + off, carry_b, cudaMemcpyHostToDevice, ctx.stream));
                 }
                 off += carry_b;
             }
-            CUDA_CHECK(cudaMemcpyAsync(sl.pools[3], ent.kv_data.data() + off, p1_b, cudaMemcpyHostToDevice, ctx.stream)); off += p1_b;
-            CUDA_CHECK(cudaMemcpyAsync(sl.keys[3],  ent.kv_data.data() + off, k1_b, cudaMemcpyHostToDevice, ctx.stream)); off += k1_b;
+            CUDA_CHECK(cudaMemcpyAsync(sl.pools[3], source + off, p1_b, cudaMemcpyHostToDevice, ctx.stream)); off += p1_b;
+            CUDA_CHECK(cudaMemcpyAsync(sl.keys[3],  source + off, k1_b, cudaMemcpyHostToDevice, ctx.stream)); off += k1_b;
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
         });
 
@@ -3179,21 +3209,18 @@ public:
     // ========================================================================
     // Decode / Verify Window: L0..K-1 local + LK..39 AFD (1-MB or 2-MB Ping-Pong!) + lm_head
     // ========================================================================
+    // A verify window may contain up to MAX_DEC_ROWS across slots. Switching
+    // to prefill GEMM above 32 changes reductions for the same input when
+    // unrelated requests join. Tile the decode kernels across the full window.
     void decode_hc_mix_pre_norm_quant(
             cudaStream_t st, RankContext& ctx, const uint16_t* x_in, const float* p_in,
             const float* fn, const float* sc, const float* base, const float* norm_w,
             uint16_t* hn_out, uint8_t* q_out, uint8_t* s_out,
             float* pre_out, float* post_out, float* comb_out, uint32_t R) {
-        if (R <= 32) {
-            sm120::hc_mix_decode_part<<<160, 128, 0, st>>>(x_in, fn, ctx.d_hc_part, R);
-            sm120::hc_mix_finish_plus_pre_norm_quant<<<dim3(R, 2), 512, 0, st>>>(
-                x_in, p_in, norm_w, hn_out, q_out, s_out, ctx.d_hc_part, sc, base,
-                pre_out, post_out, comb_out, R, HC_ITERS, RMS_EPS, HC_EPS, HC_ALPHA);
-        } else {
-            sm120::hc_mix_prefill_tc<<<(R + 15) / 16, 256, 0, st>>>(
-                x_in, fn, sc, base, pre_out, post_out, comb_out, R, 4 * H_DIM, HC_ITERS, RMS_EPS, HC_EPS, HC_ALPHA);
-            sm120::hc_pre_rmsnorm_quant<<<R, 256, 0, st>>>(x_in, p_in, norm_w, hn_out, q_out, s_out, R, RMS_EPS, H_DIM);
-        }
+        sm120::hc_mix_decode_part<<<dim3(160, (R + 31) / 32), 128, 0, st>>>(x_in, fn, ctx.d_hc_part, R);
+        sm120::hc_mix_finish_plus_pre_norm_quant<<<dim3(R, 2), 512, 0, st>>>(
+            x_in, p_in, norm_w, hn_out, q_out, s_out, ctx.d_hc_part, sc, base,
+            pre_out, post_out, comb_out, R, HC_ITERS, RMS_EPS, HC_EPS, HC_ALPHA);
     }
 
     void decode_p2p_ar_hc_post(
@@ -3245,7 +3272,7 @@ public:
             const uint16_t* eng_src = (ei == 0) ? ctx.d_engram_in_l1 : ctx.d_engram_in_l14;
             uint32_t nblks = (R * ENGRAM_ROW_W) >> 5;
             sm120::act_quant_fp8<<<(nblks + 63) / 64, 256, 0, st>>>(eng_src, ctx.d_q_fp8, ctx.d_s_fp8, R, ENGRAM_ROW_W);
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.engram_wkv.w, lw.engram_wkv.s, ctx.d_engram_kv, nullptr, R, ENGRAM_KV_DIM, ENGRAM_ROW_W, 1, R > 32);
+            sm120::dispatch_fp8_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.engram_wkv.w, lw.engram_wkv.s, ctx.d_engram_kv, nullptr, R, ENGRAM_KV_DIM, ENGRAM_ROW_W, 1);
             sm120::engram_gate_kernel<<<R * 4, 256, 0, st>>>(x_in, ctx.d_engram_kv, lw.engram_q, lw.engram_k, ctx.d_engram_gate, R, H_DIM, RMS_EPS, 1.0f / sqrtf((float)H_DIM));
             sm120::engram_add_vec4_kernel<<<dim3((H_DIM + 255) / 256, R), 256, 0, st>>>(x_in, ctx.d_engram_kv, ctx.d_engram_gate, R, H_DIM);
         }
@@ -3257,43 +3284,38 @@ public:
                                      ctx.d_mix_a_pre, ctx.d_mix_a_post, ctx.d_mix_a_comb, R);
 
         // 2. wq_a + wkv
-        if (R <= 32) {
-            sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wq_a.w, lw.wq_a.s, ctx.d_qa, Q_LORA, lw.wkv.w, lw.wkv.s, ctx.d_kv, HEAD_DIM, R, H_DIM);
-        } else {
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wq_a.w, lw.wq_a.s, ctx.d_qa, nullptr, R, Q_LORA, H_DIM, 1, true);
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wkv.w,  lw.wkv.s,  ctx.d_kv, nullptr, R, HEAD_DIM, H_DIM, 1, true);
-        }
+        sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wq_a.w, lw.wq_a.s, ctx.d_qa, Q_LORA, lw.wkv.w, lw.wkv.s, ctx.d_kv, HEAD_DIM, R, H_DIM);
         sm120::qkv_norm_rope_quant_scatter<<<dim3(R, 2), 512, 0, st>>>(
             ctx.d_qa, lw.q_norm, ctx.d_qr_q, ctx.d_qr_s, ctx.d_kv, lw.kv_norm, dm->pos, rope_tbl,
             ctx.d_win_ptrs[l], dm->row_slot, R, WIN_SLOTS, RMS_EPS);
 
         // 3. wq_b + RoPE
-        sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.wq_b.w, lw.wq_b.s, ctx.d_q, nullptr, R, HEADS_LOCAL * HEAD_DIM, Q_LORA, 1, R > 32);
+        sm120::dispatch_fp8_decode(st, ctx.d_qr_q, ctx.d_qr_s, lw.wq_b.w, lw.wq_b.s, ctx.d_q, nullptr, R, HEADS_LOCAL * HEAD_DIM, Q_LORA, 1);
         sm120::rope_last64_kernel<<<dim3(HEADS_LOCAL, R), 32, 0, st>>>(ctx.d_q, dm->pos, rope_tbl, R, HEADS_LOCAL, HEAD_DIM);
 
         // 4. KV Source Compressor (L2, L8, L14 ratio=2; L20 ratio=1 when K>=21)
         int kidx = kv_source_idx(l);
         if (kidx >= 0) {
             if (compress_ratio(l) == 2) {
-                sm120::launch_bf16_linear(st, ctx.d_hn, lw.comp_wkv,   nullptr, ctx.d_cf, R, HEAD_DIM, H_DIM, R > 32, R <= 32 ? ctx.d_bf16_sk : nullptr);
-                sm120::launch_bf16_linear(st, ctx.d_hn, lw.comp_wgate, nullptr, ctx.d_cg, R, HEAD_DIM, H_DIM, R > 32, R <= 32 ? ctx.d_bf16_sk : nullptr);
+                sm120::launch_bf16_decode(st, ctx.d_hn, lw.comp_wkv,   nullptr, ctx.d_cf, R, HEAD_DIM, H_DIM, ctx.d_bf16_sk);
+                sm120::launch_bf16_decode(st, ctx.d_hn, lw.comp_wgate, nullptr, ctx.d_cg, R, HEAD_DIM, H_DIM, ctx.d_bf16_sk);
                 k_afd::pool2_segs_off_kernel<<<dim3((HEAD_DIM + 255) / 256, nsegs), 256, 0, st>>>(
                     ctx.d_cf, ctx.d_cg, ctx.d_carry_ptrs[kidx], ctx.d_input_ptrs[kidx],
                     dm->seg_base, dm->seg_rows, dm->seg_slot, dm->pos, ctx.d_lat, nsegs, HEAD_DIM, MAX_DEC_ROWS, in_off);
                 sm120::rmsnorm_kernel<<<R, 256, 0, st>>>(ctx.d_lat, lw.comp_norm, ctx.d_latn, R, HEAD_DIM, RMS_EPS);
                 sm120::rope_kernel<<<dim3((HEAD_DIM / 2 + 63) / 64, 1, R), 64, 0, st>>>(ctx.d_latn, ctx.d_latr, dm->cpos, rope_tbl, R, 1, HEAD_DIM);
                 sm120::fp4rt_segs_kernel<<<dim3((HEAD_DIM / 16 + 31) / 32, R), 32, 0, st>>>(ctx.d_latr, ctx.d_pool_ptrs[kidx], dm->row_slot, dm->dest, R, HEAD_DIM);
-                sm120::launch_bf16_linear(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, R, IX_DIM, HEAD_DIM, R > 32);
+                sm120::launch_bf16_decode(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, R, IX_DIM, HEAD_DIM);
                 sm120::rmsnorm_kernel<<<R, 256, 0, st>>>(ctx.d_ik, lw.ix_k_norm, ctx.d_ikn, R, IX_DIM, RMS_EPS);
                 sm120::rope_last64_kernel<<<dim3(1, R), 32, 0, st>>>(ctx.d_ikn, dm->cpos, rope_tbl, R, 1, IX_DIM);
                 sm120::fp4pack_kernel<<<dim3(1, R), 32, 0, st>>>(ctx.d_ikn, nullptr, nullptr, ctx.d_key_ptrs[kidx], dm->row_slot, dm->dest, R, IX_DIM);
             } else {
                 // L20 ratio=1
-                sm120::launch_bf16_linear(st, ctx.d_hn, lw.comp_wkv, ctx.d_lat, nullptr, R, HEAD_DIM, H_DIM, R > 32, R <= 32 ? ctx.d_bf16_sk : nullptr);
+                sm120::launch_bf16_decode(st, ctx.d_hn, lw.comp_wkv, ctx.d_lat, nullptr, R, HEAD_DIM, H_DIM, ctx.d_bf16_sk);
                 sm120::rmsnorm_kernel<<<R, 256, 0, st>>>(ctx.d_lat, lw.comp_norm, ctx.d_latn, R, HEAD_DIM, RMS_EPS);
                 sm120::rope_kernel<<<dim3((HEAD_DIM / 2 + 63) / 64, 1, R), 64, 0, st>>>(ctx.d_latn, ctx.d_latr, dm->pos, rope_tbl, R, 1, HEAD_DIM);
                 sm120::fp4rt_segs_kernel<<<dim3((HEAD_DIM / 16 + 31) / 32, R), 32, 0, st>>>(ctx.d_latr, ctx.d_pool_ptrs[3], dm->row_slot, dm->pos, R, HEAD_DIM);
-                sm120::launch_bf16_linear(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, R, IX_DIM, HEAD_DIM, R > 32);
+                sm120::launch_bf16_decode(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, R, IX_DIM, HEAD_DIM);
                 sm120::rmsnorm_kernel<<<R, 256, 0, st>>>(ctx.d_ik, lw.ix_k_norm, ctx.d_ikn, R, IX_DIM, RMS_EPS);
                 sm120::rope_last64_kernel<<<dim3(1, R), 32, 0, st>>>(ctx.d_ikn, dm->pos, rope_tbl, R, 1, IX_DIM);
                 sm120::fp4pack_kernel<<<dim3(1, R), 32, 0, st>>>(ctx.d_ikn, nullptr, nullptr, ctx.d_key_ptrs[3], dm->row_slot, dm->pos, R, IX_DIM);
@@ -3305,10 +3327,10 @@ public:
             const int src_k = kv_source_idx((uint32_t)kv_source_layer(l));
             const int32_t* vis_p = (compress_ratio(l) == 2) ? dm->vis_r2 : dm->vis_r1;
             const uint32_t* mv_p = (compress_ratio(l) == 2) ? &dm->max_vis_r2 : &dm->max_vis_r1;
-            sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.ix_wq_b.w, lw.ix_wq_b.s, ctx.d_ixq, nullptr, R, IX_HEADS * IX_DIM, Q_LORA, 1, R > 32);
+            sm120::dispatch_fp8_decode(st, ctx.d_qr_q, ctx.d_qr_s, lw.ix_wq_b.w, lw.ix_wq_b.s, ctx.d_ixq, nullptr, R, IX_HEADS * IX_DIM, Q_LORA, 1);
             sm120::rope_last64_kernel<<<dim3(IX_HEADS, R), 32, 0, st>>>(ctx.d_ixq, dm->pos, rope_tbl, R, IX_HEADS, IX_DIM);
             sm120::fp4pack_kernel<<<dim3(((IX_HEADS * IX_DIM / 32) + 31) / 32, R), 32, 0, st>>>(ctx.d_ixq, ctx.d_ixqc, ctx.d_ixqs, nullptr, nullptr, nullptr, R, IX_HEADS * IX_DIM);
-            sm120::launch_bf16_linear(st, ctx.d_hn, lw.ix_wp, ctx.d_ixw, nullptr, R, IX_HEADS, H_DIM, R > 32, R <= 32 ? ctx.d_bf16_sk : nullptr);
+            sm120::launch_bf16_decode(st, ctx.d_hn, lw.ix_wp, ctx.d_ixw, nullptr, R, IX_HEADS, H_DIM, ctx.d_bf16_sk);
             const bool masked = uses_candidates(l);
             k_afd::ix_scores_decode_masked_tc<<<dim3(188, R), 128, 0, st>>>(
                 ctx.d_ixqc, ctx.d_ixqs, ctx.d_ixw, ctx.d_key_ptrs[src_k], dm->row_slot, vis_p,
@@ -3334,10 +3356,10 @@ public:
         sm120::csa2_decode_split_p2_quant<<<dim3(R, HEADS_LOCAL), 32, 0, st>>>(
             ctx.d_csa_pacc, ctx.d_csa_pm, ctx.d_csa_pl, ctx.d_csa_pcnt, dm->pos, lw.sink, rope_tbl, ctx.d_oq_q, ctx.d_oq_s, R, HEADS_LOCAL, is_comp);
 
-        sm120::launch_fp8_linear(st, ctx.d_oq_q, ctx.d_oq_s, lw.wo_a.w, lw.wo_a.s, ctx.d_oa, nullptr, R, O_LORA, 4096, O_GROUPS_L, R > 32);
+        sm120::dispatch_fp8_decode(st, ctx.d_oq_q, ctx.d_oq_s, lw.wo_a.w, lw.wo_a.s, ctx.d_oa, nullptr, R, O_LORA, 4096, O_GROUPS_L);
         uint32_t blks2 = (R * O_GROUPS_L * O_LORA) >> 5;
         sm120::act_quant_ungroup_wob<<<(blks2 + 63) / 64, 256, 0, st>>>(ctx.d_oa, ctx.d_q_fp8, ctx.d_s_fp8, R, O_GROUPS_L, O_LORA);
-        sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wo_b.w, lw.wo_b.s, nullptr, ctx.d_p2p_my[0], R, H_DIM, O_GROUPS_L * O_LORA, 1, R > 32);
+        sm120::dispatch_fp8_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wo_b.w, lw.wo_b.s, nullptr, ctx.d_p2p_my[0], R, H_DIM, O_GROUPS_L * O_LORA, 1);
         decode_p2p_ar_hc_post(r, 2 * l, gen_a, ctx.d_p2p_my[0], peer.d_p2p_rx[0], ctx.d_p2p_rx[0],
                               x_in, ctx.d_mix_a_post, ctx.d_mix_a_comb, ctx.d_x1, R);
 
@@ -3345,14 +3367,11 @@ public:
         decode_hc_mix_pre_norm_quant(st, ctx, ctx.d_x1, ctx.d_mix_a_pre, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base, lw.ffn_norm,
                                      ctx.d_hn, ctx.d_q_fp8, ctx.d_s_fp8, p_out, ctx.d_mix_f_post, ctx.d_mix_f_comb, R);
 
-        if (R <= 32) {
+        {
             const int sk = sm120::dispatch_bf16_decode_sk_partial(st, ctx.d_hn, lw.gate_w, ctx.d_bf16_sk, R, N_EXPERTS, H_DIM);
             if (sk == 2)      sm120::router_reduce_select<2><<<R, 384, 0, st>>>(ctx.d_bf16_sk, lw.gate_b, ctx.d_picks, ctx.d_wts, R, ROUTED_SCALE);
             else if (sk == 4) sm120::router_reduce_select<4><<<R, 384, 0, st>>>(ctx.d_bf16_sk, lw.gate_b, ctx.d_picks, ctx.d_wts, R, ROUTED_SCALE);
             else              sm120::router_reduce_select<8><<<R, 384, 0, st>>>(ctx.d_bf16_sk, lw.gate_b, ctx.d_picks, ctx.d_wts, R, ROUTED_SCALE);
-        } else {
-            sm120::launch_bf16_linear(st, ctx.d_hn, lw.gate_w, nullptr, ctx.d_gate_logits, R, N_EXPERTS, H_DIM, true);
-            k_afd::router_reduce_select_any_kernel<<<R, 256, 0, st>>>(ctx.d_gate_logits, lw.gate_b, reinterpret_cast<uint32_t*>(ctx.d_picks), ctx.d_wts, R, ROUTED_SCALE);
         }
         sm120::moe_plan_kernel<<<1, 384, 0, st>>>(
             ctx.d_picks, ctx.d_wts, (int)(R * TOPK), ctx.d_off, ctx.d_erow, ctx.d_ewt,
@@ -3366,16 +3385,11 @@ public:
             ctx.d_q2, ctx.d_s2, ctx.d_off, ctx.d_erow, ctx.d_ek, ctx.d_ewt, ctx.d_active_e, ctx.d_nactive, lw.experts_pack, ctx.d_eout_dec,
             exp_layout, (int)TOPK);
 
-        if (R <= 32) {
-            sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, EXP_W_LOCAL, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, EXP_W_LOCAL, R, H_DIM);
-        } else {
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, nullptr, R, EXP_W_LOCAL, H_DIM, 1, true);
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, nullptr, R, EXP_W_LOCAL, H_DIM, 1, true);
-        }
+        sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, EXP_W_LOCAL, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, EXP_W_LOCAL, R, H_DIM);
         {
             uint32_t sblks = (R * EXP_W_LOCAL) >> 5;
             sm120::swiglu_quant_fp8_kernel<<<(sblks + 7) / 8, 256, 0, st>>>(ctx.d_sg, ctx.d_su, ctx.d_qr_q, ctx.d_qr_s, R, EXP_W_LOCAL, 10.0f);
-            sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.shared_w2.w, lw.shared_w2.s, nullptr, ctx.d_sout_f32, R, H_DIM, EXP_W_LOCAL, 1, R > 32);
+            sm120::dispatch_fp8_decode(st, ctx.d_qr_q, ctx.d_qr_s, lw.shared_w2.w, lw.shared_w2.s, nullptr, ctx.d_sout_f32, R, H_DIM, EXP_W_LOCAL, 1);
         }
 
         sm120::moe_combine_local_vec4_kernel<<<((size_t)R * (H_DIM / 4) + 255) / 256, 256, 0, st>>>(
@@ -3408,7 +3422,7 @@ public:
             const uint16_t* eng_src = ((ei == 0) ? ctx.d_engram_in_l1 : ctx.d_engram_in_l14) + (size_t)mb_row_off * ENGRAM_ROW_W;
             uint32_t nblks = (Rm * ENGRAM_ROW_W) >> 5;
             sm120::act_quant_fp8<<<(nblks + 63) / 64, 256, 0, st>>>(eng_src, ctx.d_q_fp8, ctx.d_s_fp8, Rm, ENGRAM_ROW_W);
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.engram_wkv.w, lw.engram_wkv.s, ctx.d_engram_kv, nullptr, Rm, ENGRAM_KV_DIM, ENGRAM_ROW_W, 1, Rm > 32);
+            sm120::dispatch_fp8_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.engram_wkv.w, lw.engram_wkv.s, ctx.d_engram_kv, nullptr, Rm, ENGRAM_KV_DIM, ENGRAM_ROW_W, 1);
             sm120::engram_gate_kernel<<<Rm * 4, 256, 0, st>>>(x_in, ctx.d_engram_kv, lw.engram_q, lw.engram_k, ctx.d_engram_gate, Rm, H_DIM, RMS_EPS, 1.0f / sqrtf((float)H_DIM));
             sm120::engram_add_vec4_kernel<<<dim3((H_DIM + 255) / 256, Rm), 256, 0, st>>>(x_in, ctx.d_engram_kv, ctx.d_engram_gate, Rm, H_DIM);
         }
@@ -3427,41 +3441,36 @@ public:
                                      u.d_mix_a_pre, u.d_mix_a_post, u.d_mix_a_comb, Rm);
 
         // 2. wq_a + wkv + qnorm/kvnorm/rope/scatter
-        if (Rm <= 32) {
-            sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wq_a.w, lw.wq_a.s, ctx.d_qa, Q_LORA, lw.wkv.w, lw.wkv.s, ctx.d_kv, HEAD_DIM, Rm, H_DIM);
-        } else {
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wq_a.w, lw.wq_a.s, ctx.d_qa, nullptr, Rm, Q_LORA, H_DIM, 1, true);
-            sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wkv.w,  lw.wkv.s,  ctx.d_kv, nullptr, Rm, HEAD_DIM, H_DIM, 1, true);
-        }
+        sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wq_a.w, lw.wq_a.s, ctx.d_qa, Q_LORA, lw.wkv.w, lw.wkv.s, ctx.d_kv, HEAD_DIM, Rm, H_DIM);
         sm120::qkv_norm_rope_quant_scatter<<<dim3(Rm, 2), 512, 0, st>>>(
             ctx.d_qa, lw.q_norm, ctx.d_qr_q, ctx.d_qr_s, ctx.d_kv, lw.kv_norm, u.d_pos, rope_tbl,
             ctx.d_win_ptrs[l], u.d_row_slot, Rm, WIN_SLOTS, RMS_EPS);
 
         // 3. wq_b + RoPE
-        sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.wq_b.w, lw.wq_b.s, ctx.d_q, nullptr, Rm, HEADS_LOCAL * HEAD_DIM, Q_LORA, 1, Rm > 32);
+        sm120::dispatch_fp8_decode(st, ctx.d_qr_q, ctx.d_qr_s, lw.wq_b.w, lw.wq_b.s, ctx.d_q, nullptr, Rm, HEADS_LOCAL * HEAD_DIM, Q_LORA, 1);
         sm120::rope_last64_kernel<<<dim3(HEADS_LOCAL, Rm), 32, 0, st>>>(ctx.d_q, u.d_pos, rope_tbl, Rm, HEADS_LOCAL, HEAD_DIM);
 
         // 4. KV Source Compressor (L2, L8, L14 ratio=2 when K < 20; L20 ratio=1)
         if (kidx >= 0) {
             if (compress_ratio(l) == 2u) {
-                sm120::launch_bf16_linear(st, u.d_hn, lw.comp_wkv,   nullptr, ctx.d_cf, Rm, HEAD_DIM, H_DIM, Rm > 32, Rm <= 32 ? ctx.d_bf16_sk : nullptr);
-                sm120::launch_bf16_linear(st, u.d_hn, lw.comp_wgate, nullptr, ctx.d_cg, Rm, HEAD_DIM, H_DIM, Rm > 32, Rm <= 32 ? ctx.d_bf16_sk : nullptr);
+                sm120::launch_bf16_decode(st, u.d_hn, lw.comp_wkv,   nullptr, ctx.d_cf, Rm, HEAD_DIM, H_DIM, ctx.d_bf16_sk);
+                sm120::launch_bf16_decode(st, u.d_hn, lw.comp_wgate, nullptr, ctx.d_cg, Rm, HEAD_DIM, H_DIM, ctx.d_bf16_sk);
                 k_afd::pool2_segs_off_kernel<<<dim3((HEAD_DIM + 255) / 256, mb_nsegs), 256, 0, st>>>(
                     ctx.d_cf, ctx.d_cg, ctx.d_carry_ptrs[kidx], ctx.d_input_ptrs[kidx],
                     u.d_seg_base, u.d_seg_rows, u.d_seg_slot, u.d_pos, ctx.d_lat, mb_nsegs, HEAD_DIM, MAX_DEC_ROWS, mb_in_off);
                 sm120::rmsnorm_kernel<<<Rm, 256, 0, st>>>(ctx.d_lat, lw.comp_norm, ctx.d_latn, Rm, HEAD_DIM, RMS_EPS);
                 sm120::rope_kernel<<<dim3((HEAD_DIM / 2 + 63) / 64, 1, Rm), 64, 0, st>>>(ctx.d_latn, ctx.d_latr, u.d_cpos, rope_tbl, Rm, 1, HEAD_DIM);
                 sm120::fp4rt_segs_kernel<<<dim3((HEAD_DIM / 16 + 31) / 32, Rm), 32, 0, st>>>(ctx.d_latr, ctx.d_pool_ptrs[kidx], u.d_row_slot, u.d_dest, Rm, HEAD_DIM);
-                sm120::launch_bf16_linear(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, Rm, IX_DIM, HEAD_DIM, Rm > 32);
+                sm120::launch_bf16_decode(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, Rm, IX_DIM, HEAD_DIM);
                 sm120::rmsnorm_kernel<<<Rm, 256, 0, st>>>(ctx.d_ik, lw.ix_k_norm, ctx.d_ikn, Rm, IX_DIM, RMS_EPS);
                 sm120::rope_last64_kernel<<<dim3(1, Rm), 32, 0, st>>>(ctx.d_ikn, u.d_cpos, rope_tbl, Rm, 1, IX_DIM);
                 sm120::fp4pack_kernel<<<dim3(1, Rm), 32, 0, st>>>(ctx.d_ikn, nullptr, nullptr, ctx.d_key_ptrs[kidx], u.d_row_slot, u.d_dest, Rm, IX_DIM);
             } else {
-                sm120::launch_bf16_linear(st, u.d_hn, lw.comp_wkv, ctx.d_lat, nullptr, Rm, HEAD_DIM, H_DIM, Rm > 32, Rm <= 32 ? ctx.d_bf16_sk : nullptr);
+                sm120::launch_bf16_decode(st, u.d_hn, lw.comp_wkv, ctx.d_lat, nullptr, Rm, HEAD_DIM, H_DIM, ctx.d_bf16_sk);
                 sm120::rmsnorm_kernel<<<Rm, 256, 0, st>>>(ctx.d_lat, lw.comp_norm, ctx.d_latn, Rm, HEAD_DIM, RMS_EPS);
                 sm120::rope_kernel<<<dim3((HEAD_DIM / 2 + 63) / 64, 1, Rm), 64, 0, st>>>(ctx.d_latn, ctx.d_latr, u.d_pos, rope_tbl, Rm, 1, HEAD_DIM);
                 sm120::fp4rt_segs_kernel<<<dim3((HEAD_DIM / 16 + 31) / 32, Rm), 32, 0, st>>>(ctx.d_latr, ctx.d_pool_ptrs[3], u.d_row_slot, u.d_pos, Rm, HEAD_DIM);
-                sm120::launch_bf16_linear(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, Rm, IX_DIM, HEAD_DIM, Rm > 32);
+                sm120::launch_bf16_decode(st, ctx.d_latn, lw.ix_wk, ctx.d_ik, nullptr, Rm, IX_DIM, HEAD_DIM);
                 sm120::rmsnorm_kernel<<<Rm, 256, 0, st>>>(ctx.d_ik, lw.ix_k_norm, ctx.d_ikn, Rm, IX_DIM, RMS_EPS);
                 sm120::rope_last64_kernel<<<dim3(1, Rm), 32, 0, st>>>(ctx.d_ikn, u.d_pos, rope_tbl, Rm, 1, IX_DIM);
                 sm120::fp4pack_kernel<<<dim3(1, Rm), 32, 0, st>>>(ctx.d_ikn, nullptr, nullptr, ctx.d_key_ptrs[3], u.d_row_slot, u.d_pos, Rm, IX_DIM);
@@ -3474,10 +3483,10 @@ public:
             const bool is_r2 = (compress_ratio(l) == 2u);
             const int32_t* vis_p = is_r2 ? u.d_vis_r2 : u.d_vis;
             const uint32_t* mv_p = is_r2 ? u.d_max_vis_r2 : u.d_max_vis;
-            sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.ix_wq_b.w, lw.ix_wq_b.s, ctx.d_ixq, nullptr, Rm, IX_HEADS * IX_DIM, Q_LORA, 1, Rm > 32);
+            sm120::dispatch_fp8_decode(st, ctx.d_qr_q, ctx.d_qr_s, lw.ix_wq_b.w, lw.ix_wq_b.s, ctx.d_ixq, nullptr, Rm, IX_HEADS * IX_DIM, Q_LORA, 1);
             sm120::rope_last64_kernel<<<dim3(IX_HEADS, Rm), 32, 0, st>>>(ctx.d_ixq, u.d_pos, rope_tbl, Rm, IX_HEADS, IX_DIM);
             sm120::fp4pack_kernel<<<dim3(((IX_HEADS * IX_DIM / 32) + 31) / 32, Rm), 32, 0, st>>>(ctx.d_ixq, ctx.d_ixqc, ctx.d_ixqs, nullptr, nullptr, nullptr, Rm, IX_HEADS * IX_DIM);
-            sm120::launch_bf16_linear(st, u.d_hn, lw.ix_wp, ctx.d_ixw, nullptr, Rm, IX_HEADS, H_DIM, Rm > 32, Rm <= 32 ? ctx.d_bf16_sk : nullptr);
+            sm120::launch_bf16_decode(st, u.d_hn, lw.ix_wp, ctx.d_ixw, nullptr, Rm, IX_HEADS, H_DIM, ctx.d_bf16_sk);
 
             const bool masked = uses_candidates(l);
             k_afd::ix_scores_decode_masked_tc<<<dim3(188, Rm), 128, 0, st>>>(
@@ -3504,10 +3513,10 @@ public:
         sm120::csa2_decode_split_p2_quant<<<dim3(Rm, HEADS_LOCAL), 32, 0, st>>>(
             ctx.d_csa_pacc, ctx.d_csa_pm, ctx.d_csa_pl, ctx.d_csa_pcnt, u.d_pos, lw.sink, rope_tbl, ctx.d_oq_q, ctx.d_oq_s, Rm, HEADS_LOCAL, is_comp);
 
-        sm120::launch_fp8_linear(st, ctx.d_oq_q, ctx.d_oq_s, lw.wo_a.w, lw.wo_a.s, ctx.d_oa, nullptr, Rm, O_LORA, 4096, O_GROUPS_L, Rm > 32);
+        sm120::dispatch_fp8_decode(st, ctx.d_oq_q, ctx.d_oq_s, lw.wo_a.w, lw.wo_a.s, ctx.d_oa, nullptr, Rm, O_LORA, 4096, O_GROUPS_L);
         uint32_t blks2 = (Rm * O_GROUPS_L * O_LORA) >> 5;
         sm120::act_quant_ungroup_wob<<<(blks2 + 63) / 64, 256, 0, st>>>(ctx.d_oa, ctx.d_q_fp8, ctx.d_s_fp8, Rm, O_GROUPS_L, O_LORA);
-        sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wo_b.w, lw.wo_b.s, nullptr, ctx.d_p2p_my[0], Rm, H_DIM, O_GROUPS_L * O_LORA, 1, Rm > 32);
+        sm120::dispatch_fp8_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.wo_b.w, lw.wo_b.s, nullptr, ctx.d_p2p_my[0], Rm, H_DIM, O_GROUPS_L * O_LORA, 1);
         decode_p2p_ar_hc_post(r, 80 + 2 * m, gen_a, ctx.d_p2p_my[0], peer.d_p2p_rx[0], ctx.d_p2p_rx[0],
                               x_in, u.d_mix_a_post, u.d_mix_a_comb, u.d_x1, Rm);
 
@@ -3515,14 +3524,11 @@ public:
         decode_hc_mix_pre_norm_quant(st, ctx, u.d_x1, u.d_mix_a_pre, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base, lw.ffn_norm,
                                      u.d_hn, ctx.d_q_fp8, ctx.d_s_fp8, p_out, u.d_mix_f_post, u.d_mix_f_comb, Rm);
 
-        if (Rm <= 32) {
+        {
             const int sk = sm120::dispatch_bf16_decode_sk_partial(st, u.d_hn, lw.gate_w, ctx.d_bf16_sk, Rm, N_EXPERTS, H_DIM);
             if (sk == 2)      sm120::router_reduce_select<2><<<Rm, 384, 0, st>>>(ctx.d_bf16_sk, lw.gate_b, u.d_picks, u.d_wts, Rm, ROUTED_SCALE);
             else if (sk == 4) sm120::router_reduce_select<4><<<Rm, 384, 0, st>>>(ctx.d_bf16_sk, lw.gate_b, u.d_picks, u.d_wts, Rm, ROUTED_SCALE);
             else              sm120::router_reduce_select<8><<<Rm, 384, 0, st>>>(ctx.d_bf16_sk, lw.gate_b, u.d_picks, u.d_wts, Rm, ROUTED_SCALE);
-        } else {
-            sm120::launch_bf16_linear(st, u.d_hn, lw.gate_w, nullptr, ctx.d_gate_logits, Rm, N_EXPERTS, H_DIM, true);
-            k_afd::router_reduce_select_any_kernel<<<Rm, 256, 0, st>>>(ctx.d_gate_logits, lw.gate_b, reinterpret_cast<uint32_t*>(u.d_picks), u.d_wts, Rm, ROUTED_SCALE);
         }
 
         // Rank 0 D2H of (ids, wts, hn) so host fires Mac MoE RPC immediately!
@@ -3565,15 +3571,10 @@ public:
             // Re-quant u.d_hn to FP8 cleanly (safe even if another MB ran between Attn and Shared!)
             uint32_t nblks = (Rm * H_DIM) >> 5;
             sm120::act_quant_fp8<<<(nblks + 63) / 64, 256, 0, st>>>(u.d_hn, ctx.d_q_fp8, ctx.d_s_fp8, Rm, H_DIM);
-            if (Rm <= 32) {
-                sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, EXP_W_LOCAL, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, EXP_W_LOCAL, Rm, H_DIM);
-            } else {
-                sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, nullptr, Rm, EXP_W_LOCAL, H_DIM, 1, true);
-                sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, nullptr, Rm, EXP_W_LOCAL, H_DIM, 1, true);
-            }
+            sm120::launch_fp8_dual_decode(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.shared_w1.w, lw.shared_w1.s, ctx.d_sg, EXP_W_LOCAL, lw.shared_w3.w, lw.shared_w3.s, ctx.d_su, EXP_W_LOCAL, Rm, H_DIM);
             uint32_t sblks = (Rm * EXP_W_LOCAL) >> 5;
             sm120::swiglu_quant_fp8_kernel<<<(sblks + 7) / 8, 256, 0, st>>>(ctx.d_sg, ctx.d_su, ctx.d_qr_q, ctx.d_qr_s, Rm, EXP_W_LOCAL, 10.0f);
-            sm120::launch_fp8_linear(st, ctx.d_qr_q, ctx.d_qr_s, lw.shared_w2.w, lw.shared_w2.s, nullptr, u.d_sout_f32, Rm, H_DIM, EXP_W_LOCAL, 1, Rm > 32);
+            sm120::dispatch_fp8_decode(st, ctx.d_qr_q, ctx.d_qr_s, lw.shared_w2.w, lw.shared_w2.s, nullptr, u.d_sout_f32, Rm, H_DIM, EXP_W_LOCAL, 1);
         };
 
         if (ctx.seg_graphs.enabled() && Rm <= 32u) {
@@ -3756,11 +3757,13 @@ public:
         const uint64_t mac_gpu_0 = mac.total_mac_gpu_us.load(std::memory_order_relaxed);
         const uint64_t mac_wall_0 = mac.total_mac_wall_us.load(std::memory_order_relaxed);
         const uint64_t wire_rtt_0 = mac.total_wire_rtt_us.load(std::memory_order_relaxed);
+        const uint64_t recv_blocked_0 = mac.total_recv_blocked_us.load(std::memory_order_relaxed);
         if (last_row_only) {
             st_prefill_calls.fetch_add(n_segs, std::memory_order_relaxed);
         } else {
             st_window_calls.fetch_add(1, std::memory_order_relaxed);
             st_window_rows.fetch_add(R, std::memory_order_relaxed);
+            st_window_row_buckets[afd_window_row_bucket(R)].fetch_add(1, std::memory_order_relaxed);
         }
         const bool has_engram = has_engram_flag;
 
@@ -3871,7 +3874,7 @@ public:
             }
         }
 
-        // Exact BF16 TP2 lm_head launcher (warp-matvec for <=8 rows, Blackwell TC GEMM for >8 rows!)
+        // Use the same warp reduction for every verified token, including wide windows.
         auto launch_lm_head_slice = [&](int r, uint32_t ro, uint32_t rl, uint32_t m_src) {
             auto& ctx = rc[r];
             auto& u = ctx.mb[m_src];
@@ -3880,15 +3883,9 @@ public:
                 u.d_streams[0], u.d_pres[0], ctx.d_hf + (size_t)ro * H_DIM, rl, H_DIM);
             sm120::rmsnorm_kernel<<<rl, 256, 0, st>>>(
                 ctx.d_hf + (size_t)ro * H_DIM, ctx.final_norm, ctx.d_hfn + (size_t)ro * H_DIM, rl, H_DIM, RMS_EPS);
-            if (rl <= 32u) {
-                k_afd::dispatch_bf16_lm_head_decode(
-                    st, ctx.d_hfn + (size_t)ro * H_DIM, ctx.head_w_local,
-                    ctx.d_logits_local + (size_t)ro * VOCAB_LOCAL, rl, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
-            } else {
-                sm120::launch_bf16_linear(
-                    st, ctx.d_hfn + (size_t)ro * H_DIM, ctx.head_w_local, nullptr,
-                    ctx.d_logits_local + (size_t)ro * VOCAB_LOCAL, (int)rl, (int)VOCAB_LOCAL, (int)H_DIM, rl > 32u, nullptr);
-            }
+            k_afd::dispatch_bf16_lm_head_decode(
+                st, ctx.d_hfn + (size_t)ro * H_DIM, ctx.head_w_local,
+                ctx.d_logits_local + (size_t)ro * VOCAB_LOCAL, rl, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
             gather_logits_to_host(r, ro, rl, st);
             if (r == 0) {
                 CUDA_CHECK(cudaMemcpyAsync(
@@ -3984,6 +3981,8 @@ public:
             // Phase B: launch mb0 L=K to Mac, prime mb1 lower + Shared(mb0, K) while mb0 flies!
             uint64_t t_up0 = afd_now_ns();
             uint64_t rtx_upper_ns = 0;
+            uint64_t shared_upper_ns = 0;
+            uint64_t lm_hidden_ns = 0;
             AfdMacClient::PendingRpc pend[2];
             uint32_t pend_gs[2] = { 0, 0 };
             uint32_t layer_of[2] = { K, K };
@@ -4002,11 +4001,16 @@ public:
                 layer_of[0] = K;
                 has_pend[0] = true;
 
-                // Prime mb1 meta/engram/embed + Shared(mb0, K) concurrently behind mb0 L=K Mac RPC!
+                // Prime Shared(mb0, K) then mb1 meta/engram/embed concurrently behind mb0 L=K Mac RPC!
+                uint64_t tsh0 = afd_now_ns();
+                run_both([&](int r) {
+                    run_upper_mb_shared_push(r, K, 0, R0, gs);
+                    CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
+                });
+                shared_upper_ns += (afd_now_ns() - tsh0);
                 run_both([&](int r) {
                     auto& ctx = rc[r];
                     auto st = ctx.stream;
-                    run_upper_mb_shared_push(r, K, 0, R0, gs);
                     CUDA_CHECK(cudaMemcpyAsync(ctx.d_dec_meta, h_dec_meta_mb[1], sizeof(DecodeMetaDev), cudaMemcpyHostToDevice, st));
                     if (has_engram) {
                         CUDA_CHECK(cudaMemcpyAsync(ctx.d_engram_in_l1,  h_engram_pin[0] + (size_t)R0 * ENGRAM_ROW_W, (size_t)R1 * ENGRAM_ROW_W * 2, cudaMemcpyHostToDevice, st));
@@ -4058,10 +4062,12 @@ public:
                     pend_gs[1] = gs1_k;
                     layer_of[1] = K;
                     has_pend[1] = true;
+                    uint64_t tsh0 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_shared_push(r, K, 1, R1, gs1_k);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
+                    shared_upper_ns += (afd_now_ns() - tsh0);
                     break;
                 }
 
@@ -4080,19 +4086,26 @@ public:
                     pend[0] = mac.send_moe(0, (uint16_t)(l0 + 1), R0, h_mb_ids[0], h_mb_wts[0], h_mb_hn[0], false);
                     pend_gs[0] = gs_n;
                     layer_of[0] = l0 + 1;
+                    uint64_t tsh0 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_shared_push(r, l0 + 1, 0, R0, gs_n);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
+                    shared_upper_ns += (afd_now_ns() - tsh0);
                 } else {
                     has_pend[0] = false;
                     uint64_t tr0 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_combine_post(r, 39, 0, R0, pend_gs[0]);
-                        launch_lm_head_slice(r, 0u, R0, 0u);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
                     rtx_upper_ns += (afd_now_ns() - tr0);
+                    uint64_t tlm0 = afd_now_ns();
+                    run_both([&](int r) {
+                        launch_lm_head_slice(r, 0u, R0, 0u);
+                        CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
+                    });
+                    lm_hidden_ns += (afd_now_ns() - tlm0);
                     mb0_lm_done = true;
                 }
             }
@@ -4115,21 +4128,27 @@ public:
                         pend[m] = mac.send_moe(m, (uint16_t)(lm + 1), mb_len[m], h_mb_ids[m], h_mb_wts[m], h_mb_hn[m], false);
                         pend_gs[m] = gs_n;
                         layer_of[m] = lm + 1;
+                        uint64_t tsh0 = afd_now_ns();
                         run_both([&](int r) {
                             run_upper_mb_shared_push(r, lm + 1, m, mb_len[m], gs_n);
                             CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                         });
+                        shared_upper_ns += (afd_now_ns() - tsh0);
                     } else {
                         has_pend[m] = false;
                         const bool hide_mb0_lm = (m == 0 && has_pend[1]);
                         uint64_t tr0 = afd_now_ns();
                         run_both([&](int r) {
                             run_upper_mb_combine_post(r, 39, m, mb_len[m], pend_gs[m]);
-                            if (hide_mb0_lm) launch_lm_head_slice(r, 0u, R0, 0u);
                             CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                         });
                         rtx_upper_ns += (afd_now_ns() - tr0);
                         if (hide_mb0_lm) {
+                            uint64_t tlm0 = afd_now_ns();
+                            run_both([&](int r) {
+                                launch_lm_head_slice(r, 0u, R0, 0u);
+                                CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
+                            });
                             for (uint32_t row = 0; row < R0; ++row) {
                                 float* dst = out_logits + (size_t)row * VOCAB_SIZE;
                                 memcpy(dst, h_logits_pin[0] + (size_t)row * VOCAB_LOCAL, VOCAB_LOCAL * sizeof(float));
@@ -4137,13 +4156,18 @@ public:
                                     memcpy(dst + VOCAB_LOCAL, h_logits_pin[1] + (size_t)row * VOCAB_LOCAL, VOCAB_LOCAL * sizeof(float));
                                 }
                             }
+                            lm_hidden_ns += (afd_now_ns() - tlm0);
                             mb0_lm_done = true;
                         }
                     }
                 }
             }
-            st_us_upper_total.fetch_add((afd_now_ns() - t_up0) / 1000ULL, std::memory_order_relaxed);
+            const uint64_t up_ns_co = afd_now_ns() - t_up0;
+            const uint64_t up_no_lm_us_co = (up_ns_co > lm_hidden_ns) ? ((up_ns_co - lm_hidden_ns) / 1000ULL) : 0ULL;
+            st_us_upper_total.fetch_add(up_no_lm_us_co, std::memory_order_relaxed);
             st_us_rtx_upper_only.fetch_add(rtx_upper_ns / 1000ULL, std::memory_order_relaxed);
+            st_us_coord_shared_expert.fetch_add(shared_upper_ns / 1000ULL, std::memory_order_relaxed);
+            st_us_lm_head.fetch_add(lm_hidden_ns / 1000ULL, std::memory_order_relaxed);
         } else {
             // Standard (1-MB or cross_overlap=0): Stage 0 L0..K-1 -> Stage 1 LK..39
             uint64_t t_l0 = afd_now_ns();
@@ -4221,6 +4245,8 @@ public:
 
             uint64_t t_up0 = afd_now_ns();
             uint64_t rtx_upper_ns = 0;
+            uint64_t shared_upper_ns = 0;
+            uint64_t lm_hidden_ns = 0;
             if (!use_pp) {
                 const uint32_t Rm = mb_len[0];
                 for (uint32_t l = K; l < NUM_LAYERS; ++l) {
@@ -4235,10 +4261,12 @@ public:
                     if (!multi_host || my_rank == 0) {
                         rpc = mac.send_moe(0, (uint16_t)l, Rm, h_mb_ids[0], h_mb_wts[0], h_mb_hn[0], false);
                     }
+                    uint64_t tsh0 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_shared_push(r, l, 0, Rm, gs);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
+                    shared_upper_ns += (afd_now_ns() - tsh0);
                     if (!multi_host || my_rank == 0) {
                         mac.recv_moe(rpc, h_mb_routed[0]);
                     }
@@ -4265,19 +4293,28 @@ public:
                         pend[0] = mac.send_moe(0, (uint16_t)K, mb_len[0], h_mb_ids[0], h_mb_wts[0], h_mb_hn[0], false);
                     }
                     pend_gs[0] = gs0;
+                    uint64_t tsh0 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_shared_push(r, K, 0, mb_len[0], gs0);
+                        CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
+                    });
+                    shared_upper_ns += (afd_now_ns() - tsh0);
+                    uint64_t tr1 = afd_now_ns();
+                    run_both([&](int r) {
                         run_upper_mb_attn_router(r, K, 1, mb_len[1], ga1, has_engram, mb_off[1], mb_nseg[1], mb_in_off[1]);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
+                    rtx_upper_ns += (afd_now_ns() - tr1);
                     if (!multi_host || my_rank == 0) {
                         pend[1] = mac.send_moe(1, (uint16_t)K, mb_len[1], h_mb_ids[1], h_mb_wts[1], h_mb_hn[1], false);
                     }
                     pend_gs[1] = gs1;
+                    uint64_t tsh1 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_shared_push(r, K, 1, mb_len[1], gs1);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
+                    shared_upper_ns += (afd_now_ns() - tsh1);
                 }
                 for (uint32_t l = K; l + 1 < NUM_LAYERS; ++l) {
                     for (uint32_t m = 0; m < 2; ++m) {
@@ -4296,10 +4333,12 @@ public:
                             pend[m] = mac.send_moe(m, (uint16_t)(l + 1), mb_len[m], h_mb_ids[m], h_mb_wts[m], h_mb_hn[m], false);
                         }
                         pend_gs[m] = gs_next;
+                        uint64_t tsh0 = afd_now_ns();
                         run_both([&](int r) {
                             run_upper_mb_shared_push(r, l + 1, m, mb_len[m], gs_next);
                             CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                         });
+                        shared_upper_ns += (afd_now_ns() - tsh0);
                     }
                 }
                 for (uint32_t m = 0; m < 2; ++m) {
@@ -4310,11 +4349,15 @@ public:
                     uint64_t tr0 = afd_now_ns();
                     run_both([&](int r) {
                         run_upper_mb_combine_post(r, 39, m, mb_len[m], pend_gs[m]);
-                        if (hide_mb0_lm) launch_lm_head_slice(r, 0u, mb_len[0], 0u);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
                     rtx_upper_ns += (afd_now_ns() - tr0);
                     if (hide_mb0_lm) {
+                        uint64_t tlm0 = afd_now_ns();
+                        run_both([&](int r) {
+                            launch_lm_head_slice(r, 0u, mb_len[0], 0u);
+                            CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
+                        });
                         if (!multi_host || my_rank == 0) {
                             for (uint32_t row = 0; row < mb_len[0]; ++row) {
                                 float* dst = out_logits + (size_t)row * VOCAB_SIZE;
@@ -4324,21 +4367,27 @@ public:
                                 }
                             }
                         }
+                        lm_hidden_ns += (afd_now_ns() - tlm0);
                         mb0_lm_done = true;
                     }
                 }
             }
-            const uint64_t up_us = (afd_now_ns() - t_up0) / 1000ULL;
+            const uint64_t up_ns = afd_now_ns() - t_up0;
+            const uint64_t up_us = up_ns / 1000ULL;
             if (last_row_only) {
-                const uint64_t rtx_us = rtx_upper_ns / 1000ULL;
+                const uint64_t rtx_us = (rtx_upper_ns + shared_upper_ns) / 1000ULL;
                 st_us_prefill_upper_rtx.fetch_add(rtx_us, std::memory_order_relaxed);
                 st_us_prefill_mac_rpc.fetch_add(up_us > rtx_us ? (up_us - rtx_us) : 0ULL, std::memory_order_relaxed);
                 mac.total_mac_gpu_us.store(mac_gpu_0, std::memory_order_relaxed);
                 mac.total_mac_wall_us.store(mac_wall_0, std::memory_order_relaxed);
                 mac.total_wire_rtt_us.store(wire_rtt_0, std::memory_order_relaxed);
+                mac.total_recv_blocked_us.store(recv_blocked_0, std::memory_order_relaxed);
             } else {
-                st_us_upper_total.fetch_add(up_us, std::memory_order_relaxed);
+                const uint64_t up_no_lm_us = (up_ns > lm_hidden_ns) ? ((up_ns - lm_hidden_ns) / 1000ULL) : 0ULL;
+                st_us_upper_total.fetch_add(up_no_lm_us, std::memory_order_relaxed);
                 st_us_rtx_upper_only.fetch_add(rtx_upper_ns / 1000ULL, std::memory_order_relaxed);
+                st_us_coord_shared_expert.fetch_add(shared_upper_ns / 1000ULL, std::memory_order_relaxed);
+                st_us_lm_head.fetch_add(lm_hidden_ns / 1000ULL, std::memory_order_relaxed);
             }
         }
 
@@ -4360,14 +4409,8 @@ public:
                         ctx.d_hf + (size_t)si * H_DIM, 1u, H_DIM);
                 }
                 sm120::rmsnorm_kernel<<<n_segs, 256, 0, st>>>(ctx.d_hf, ctx.final_norm, ctx.d_hfn, n_segs, H_DIM, RMS_EPS);
-                if (n_segs <= 32u) {
-                    k_afd::dispatch_bf16_lm_head_decode(
-                        st, ctx.d_hfn, ctx.head_w_local, ctx.d_logits_local, n_segs, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
-                } else {
-                    sm120::launch_bf16_linear(
-                        st, ctx.d_hfn, ctx.head_w_local, nullptr, ctx.d_logits_local,
-                        (int)n_segs, (int)VOCAB_LOCAL, (int)H_DIM, false, nullptr);
-                }
+                k_afd::dispatch_bf16_lm_head_decode(
+                    st, ctx.d_hfn, ctx.head_w_local, ctx.d_logits_local, n_segs, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
                 gather_logits_to_host(r, 0u, n_segs, st);
                 if (r == 0) {
                     for (uint32_t m = 0; m < n_mb; ++m) {
@@ -4386,14 +4429,8 @@ public:
                         u.d_streams[0], u.d_pres[0], ctx.d_hf + (size_t)ro * H_DIM, rl, H_DIM);
                 }
                 sm120::rmsnorm_kernel<<<R, 256, 0, st>>>(ctx.d_hf, ctx.final_norm, ctx.d_hfn, R, H_DIM, RMS_EPS);
-                if (R <= 32u) {
-                    k_afd::dispatch_bf16_lm_head_decode(
-                        st, ctx.d_hfn, ctx.head_w_local, ctx.d_logits_local, R, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
-                } else {
-                    sm120::launch_bf16_linear(
-                        st, ctx.d_hfn, ctx.head_w_local, nullptr, ctx.d_logits_local,
-                        (int)R, (int)VOCAB_LOCAL, (int)H_DIM, R > 32u, nullptr);
-                }
+                k_afd::dispatch_bf16_lm_head_decode(
+                    st, ctx.d_hfn, ctx.head_w_local, ctx.d_logits_local, R, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
                 gather_logits_to_host(r, 0u, R, st);
                 if (r == 0) {
                     for (uint32_t m = 0; m < n_mb; ++m) {
@@ -4857,7 +4894,7 @@ public:
         out->host_rss_bytes = read_proc_kb("VmRSS:");
         out->host_hwm_bytes = read_proc_kb("VmHWM:");
         out->engram_bytes   = engram.total_engram_bytes;
-        out->snapshot_bytes = prefix_bytes_used;
+        out->snapshot_bytes = prefix_bytes_used + prefix_mirror.capacity();
 
         // Lock-free snapshot from initial Mac handshake (zero shared-socket traffic mid-decode;
         // live Mac telemetry is polled independently on Mac's dedicated AFD_OP_HEALTH socket).
@@ -4875,6 +4912,9 @@ public:
 
         out->window_calls         = st_window_calls.load(std::memory_order_relaxed);
         out->window_rows          = st_window_rows.load(std::memory_order_relaxed);
+        for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+            out->window_row_buckets[b] = st_window_row_buckets[b].load(std::memory_order_relaxed);
+        }
         out->pingpong_calls       = st_pingpong_calls.load(std::memory_order_relaxed);
         out->prefill_calls        = st_prefill_calls.load(std::memory_order_relaxed);
         out->dspark_calls         = st_dspark_calls.load(std::memory_order_relaxed);
@@ -4882,9 +4922,11 @@ public:
         out->us_l0_to_k           = st_us_l0_to_k.load(std::memory_order_relaxed);
         out->us_upper_total       = st_us_upper_total.load(std::memory_order_relaxed);
         out->us_rtx_upper_only    = st_us_rtx_upper_only.load(std::memory_order_relaxed);
+        out->us_coord_shared_expert = st_us_coord_shared_expert.load(std::memory_order_relaxed);
         out->us_mac_gpu           = mac.total_mac_gpu_us.load(std::memory_order_relaxed);
         out->us_mac_wall          = mac.total_mac_wall_us.load(std::memory_order_relaxed);
         out->us_wire_rtt          = mac.total_wire_rtt_us.load(std::memory_order_relaxed);
+        out->us_recv_blocked      = mac.total_recv_blocked_us.load(std::memory_order_relaxed);
         out->us_lm_head           = st_us_lm_head.load(std::memory_order_relaxed);
         out->us_dspark            = st_us_dspark.load(std::memory_order_relaxed);
         out->us_prefill_lower     = st_us_prefill_lower.load(std::memory_order_relaxed);
@@ -4893,7 +4935,7 @@ public:
         out->wire_bytes_tx        = mac.total_tx_bytes.load(std::memory_order_relaxed);
         out->wire_bytes_rx        = mac.total_rx_bytes.load(std::memory_order_relaxed);
         out->fp8_wire_calls       = mac.total_fp8_wire_calls.load(std::memory_order_relaxed);
-        const uint64_t serial_upper = out->us_rtx_upper_only + out->us_mac_wall;
+        const uint64_t serial_upper = out->us_rtx_upper_only + out->us_coord_shared_expert + out->us_mac_wall;
         out->us_overlap_saved     = (serial_upper > out->us_upper_total) ? (serial_upper - out->us_upper_total) : 0ULL;
         out->overlap_hidden_ratio = (out->us_mac_wall > 0ULL)
             ? std::min(1.0, (double)out->us_overlap_saved / (double)out->us_mac_wall) : 0.0;
@@ -4922,15 +4964,19 @@ public:
 
     void reset_stats() {
         st_window_calls = 0; st_window_rows = 0; st_pingpong_calls = 0;
+        for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+            st_window_row_buckets[b].store(0, std::memory_order_relaxed);
+        }
         st_prefill_calls = 0; st_dspark_calls = 0;
         st_us_engram = 0; st_us_l0_to_k = 0; st_us_upper_total = 0;
-        st_us_rtx_upper_only = 0; st_us_lm_head = 0; st_us_dspark = 0;
+        st_us_rtx_upper_only = 0; st_us_coord_shared_expert = 0; st_us_lm_head = 0; st_us_dspark = 0;
         st_us_prefill_lower = 0; st_us_prefill_upper_rtx = 0; st_us_prefill_mac_rpc = 0;
         // Zero coordinator-local and client-side wire atomics without touching active decode sockets
         // from the HTTP sidecar thread (avoids racing send_moe/recv_moe on tcp_fd[0]).
         mac.total_mac_gpu_us.store(0, std::memory_order_relaxed);
         mac.total_mac_wall_us.store(0, std::memory_order_relaxed);
         mac.total_wire_rtt_us.store(0, std::memory_order_relaxed);
+        mac.total_recv_blocked_us.store(0, std::memory_order_relaxed);
         mac.total_tx_bytes.store(0, std::memory_order_relaxed);
         mac.total_rx_bytes.store(0, std::memory_order_relaxed);
         mac.total_fp8_wire_calls.store(0, std::memory_order_relaxed);

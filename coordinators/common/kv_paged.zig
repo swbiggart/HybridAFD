@@ -514,7 +514,17 @@ pub fn SharedPool(comptime kv: type, comptime B: type) type {
                 h = pagePrefixHash(h, tokens[pi * pt ..][0..pt]);
                 const cur_id = lease.ids.items[pi];
                 if (self.prefix_map.get(h)) |canon_id| {
-                    // Identical prefix page already exists -> deduplicate via `Pool.share` (`Seg.share`)!
+                    // An equal token prefix only identifies a candidate. A backend
+                    // may veto replacement when KV bytes differ. Its private page
+                    // stays leased and can still be retained by an exact snapshot.
+                    if (comptime @hasDecl(B, "canRemapPage")) {
+                        if (cur_id != canon_id and !try self.backend.canRemapPage(
+                            self.backing,
+                            self.pageByteOffset(cur_id),
+                            self.pageByteOffset(canon_id),
+                            @intCast(self.cfg.page_bytes),
+                        )) continue;
+                    }
                     self.lru_clock += 1;
                     self.prefix_by_page[canon_id].lru_tick = self.lru_clock;
                     if (cur_id != canon_id) {

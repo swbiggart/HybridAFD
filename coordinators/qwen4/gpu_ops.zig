@@ -282,9 +282,17 @@ pub fn Ops(comptime G: type) type {
             if (comptime !(is_cuda and @hasDecl(G, "hcWbNormInject") and @hasDecl(G, "hcUpMix") and @hasField(G, "in_prefill"))) return false;
             return o.gpu.in_prefill and o.trace == null;
         }
-        inline fn canFuseHcDec(o: *const Self, rows: usize) bool {
+        inline fn canFuseHcDec(o: *const Self) bool {
             if (comptime !(is_cuda and @hasDecl(G, "hcWbNormDec") and @hasDecl(G, "hcDownActInjDec") and @hasDecl(G, "hcUpMixDec") and @hasField(G, "in_prefill"))) return false;
-            return !o.gpu.in_prefill and o.trace == null and rows <= 16 and o.gpu.use_hc_fused and o.gpu.hc_wb_norm_dec_fn != null and o.gpu.hc_down_act_inj_dec_r[0] != null and o.gpu.hc_up_mix_dec_r[0] != null;
+            // A single 16-row verification window fits one tile. Several
+            // streams can exceed that width. The projections already tile
+            // internally, and writeback launches one block per row/stream.
+            // Select the same reduction order for every decode batch.
+            if (o.gpu.in_prefill or o.trace != null or !o.gpu.use_hc_fused or o.gpu.hc_wb_norm_dec_fn == null) return false;
+            inline for (o.gpu.hc_down_act_inj_dec_r, o.gpu.hc_up_mix_dec_r) |down, up| {
+                if (down == null or up == null) return false;
+            }
+            return true;
         }
         fn flushPendingWb(o: *Self) !void {
             if (o.pending_wb) |wb| {
@@ -530,7 +538,7 @@ pub fn Ops(comptime G: type) type {
                 }
             }
             if (comptime is_cuda and @hasDecl(G, "hcWbNormDec")) {
-                if (o.canFuseHcDec(h.rows) and o.model.c.hidden <= 4096 and (o.model.c.hidden & 7) == 0 and o.model.c.streams <= 8) {
+                if (o.canFuseHcDec() and o.model.c.hidden <= 4096 and (o.model.c.hidden & 7) == 0 and o.model.c.streams <= 8) {
                     const hc_w = o.hc(layer, b);
                     if (hc_w.norm.prepared) {
                         var wb_opt: ?PendingWb = null;
@@ -605,7 +613,7 @@ pub fn Ops(comptime G: type) type {
             if (comptime is_cuda) {
                 if (p == .down) {
                     if (comptime @hasDecl(G, "hcDownActInjDec")) {
-                        if (o.canFuseHcDec(x.rows) and (x.width & 7) == 0) {
+                        if (o.canFuseHcDec() and (x.width & 7) == 0) {
                             const h = o.hc(layer, b);
                             const want_inj = (h.inject != null and h.inject.?.params.format == .bf16);
                             if (h.down.params.format == .bf16 and (h.inject == null or want_inj)) {
@@ -629,7 +637,7 @@ pub fn Ops(comptime G: type) type {
                 }
                 if (p == .up) {
                     if (comptime @hasDecl(G, "hcUpMixDec")) {
-                        if (o.canFuseHcDec(x.rows) and o.model.c.lowrank == 256 and o.hc(layer, b).up.params.format == .bf16) {
+                        if (o.canFuseHcDec() and o.model.c.lowrank == 256 and o.hc(layer, b).up.params.format == .bf16) {
                             o.deferred_hc_up = .{ .layer = layer, .boundary = b, .low = x };
                             return x;
                         }
@@ -764,7 +772,7 @@ pub fn Ops(comptime G: type) type {
             }
             if (comptime is_cuda and @hasDecl(G, "hcUpMixDec")) {
                 if (o.deferred_hc_up) |du| {
-                    if (o.canFuseHcDec(normed.rows)) {
+                    if (o.canFuseHcDec()) {
                         o.deferred_hc_up = null;
                         if (streams != o.model.c.streams or du.low.rows != normed.rows) return error.Qwen4HcGeometry;
                         const out = try o.take(normed.rows, o.model.c.hidden);
@@ -795,7 +803,7 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
             if (comptime is_cuda and @hasDecl(G, "hcWbNormDec")) {
-                if (o.canFuseHcDec(h.rows) and o.model.c.hidden <= 4096 and (o.model.c.hidden & 7) == 0 and o.model.c.streams <= 8) {
+                if (o.canFuseHcDec() and o.model.c.hidden <= 4096 and (o.model.c.hidden & 7) == 0 and o.model.c.streams <= 8) {
                     try o.flushPendingWb();
                     o.pending_wb = .{ .h = h, .branch = branch, .injection = injection };
                     return h;

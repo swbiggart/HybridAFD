@@ -170,7 +170,6 @@ pub const Engine = struct {
             e.side.s.deinit();
             e.side.fork.deinit();
             e.side.join.deinit();
-            if (e.afd) |st| st.deinit(e.gpa);
         };
         e.k = try kern.Kernels.load(gpa, io, ctx, triton_dir);
         const wide = @import("cuda_wide.zig");
@@ -182,9 +181,10 @@ pub const Engine = struct {
             if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
             try e.k.loadModelopt(ctx);
         }
-        if (e.c.salm) try e.k.loadBf16Experts(ctx);
+        if (e.c.salm or e.c.local_quant == .bf16) try e.k.loadBf16Experts(ctx);
         if (e.c.latent > 0) try e.k.loadLatent();
         if (e.c.ck) try e.k.loadCk(ctx);
+        try afd_mod.validateEnv(e.c);
         // the ranks' lines first: a rank that never comes, refuses, fails or dies is named, not waited on
         if (e.c.world > 1) try cuda.tp_watch.start(io, e.c.rank, e.c.world); // the caller tells the others a failure
         if (e.c.world > 1) e.tp = try cuda.tp_group.Group.open(ctx.d, e.c.rank, e.c.world);
@@ -239,7 +239,7 @@ pub const Engine = struct {
         e.b = try state.Buffers.init(ctx.d, e.c, e.max_len, e.nch, e.carve);
         errdefer if (!keep_owner) e.b.deinit();
         try e.b.initShared(e.ops(), e.c);
-        e.afd = try afd_mod.State.init(gpa, ctx.d, e.c, state.pass_rows);
+        e.afd = try afd_mod.State.init(gpa, io, ctx.d, e.c, model_dir, state.pass_rows);
         errdefer if (!keep_owner) if (e.afd) |st| st.deinit(gpa);
         if (e.segments > 1) e.seg = try segs.Segments.init(e, e.segments);
         errdefer if (!keep_owner) if (e.seg) |*s| s.deinit();
@@ -321,6 +321,7 @@ pub const Engine = struct {
         seq_graphs.free(e.gpa, &e.own.graphs); // masked windows'
         for (&e.windows) |*set| for (set) |*g| if (g.*) |*x| x.deinit();
         if (e.seg) |*s| s.deinit();
+        if (e.afd) |st| st.deinit(e.gpa);
         for (&e.done) |*ev| ev.deinit();
         e.copied.deinit();
         e.sampled_ready.deinit();

@@ -16,6 +16,48 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const stats_http = @import("stats_http.zig");
+const afd_codec = @import("afd_codec.zig");
+const afd_worker_info = @import("afd_worker_info.zig");
+
+pub const ZstdCompressFn = afd_codec.ZstdCompressFn;
+pub const ZstdIsErrFn = afd_codec.ZstdIsErrFn;
+pub const ZlibUncompressFn = afd_codec.ZlibUncompressFn;
+pub const CodecApi = afd_codec.CodecApi;
+pub const fp8WireAllowed = afd_codec.fp8WireAllowed;
+pub const shuffleBf16 = afd_codec.shuffleBf16;
+pub const unshuffleBf16 = afd_codec.unshuffleBf16;
+pub const TxCompTask = afd_codec.TxCompTask;
+pub const RxDecompTask = afd_codec.RxDecompTask;
+pub const bf16ToF32 = afd_codec.bf16ToF32;
+pub const f32ToBf16 = afd_codec.f32ToBf16;
+pub const f32ToE4m3fn = afd_codec.f32ToE4m3fn;
+pub const E4M3_LUT = afd_codec.E4M3_LUT;
+pub const quantizeBf16RowsToFp8 = afd_codec.quantizeBf16RowsToFp8;
+pub const dequantizeFp8RowsToBf16 = afd_codec.dequantizeFp8RowsToBf16;
+
+pub const parseJsonFloatField = afd_worker_info.parseJsonFloatField;
+pub const parseJsonIntField = afd_worker_info.parseJsonIntField;
+pub const parseJsonBoolField = afd_worker_info.parseJsonBoolField;
+pub const parseJsonHexStringField = afd_worker_info.parseJsonHexStringField;
+pub const safeFloatToScaledI64 = afd_worker_info.safeFloatToScaledI64;
+pub const WorkerInfoSnapshot = afd_worker_info.WorkerInfoSnapshot;
+pub const parseWorkerInfoJson = afd_worker_info.parseWorkerInfoJson;
+pub const applyWorkerInfoToStats = afd_worker_info.applyWorkerInfoToStats;
+pub const WorkerTelemetry = afd_worker_info.WorkerTelemetry;
+
+/// Parse an unsigned 64-bit integer JSON field (used by `queryWorkerRemoteMask128`
+/// admission checks; kept in numerics-role `afd_client.zig` rather than telemetry).
+pub fn parseJsonU64Field(json: []const u8, key: []const u8) ?u64 {
+    var needle_buf: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":", .{key}) catch return null;
+    const pos = std.mem.indexOf(u8, json, needle) orelse return null;
+    var i = pos + needle.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
+    const start = i;
+    while (i < json.len and json[i] >= '0' and json[i] <= '9') : (i += 1) {}
+    if (i == start) return null;
+    return std.fmt.parseInt(u64, json[start..i], 10) catch null;
+}
 
 // ============================================================================
 // Canonical Wire ABI Constants (1:1 with proto/afd_protocol.h)
@@ -32,8 +74,8 @@ pub const AFD_HELLO_MAX_TOKEN_LEN: u32 = 256;
 pub const AFD_MAX_CTRL_PAYLOAD: u32 = 65536;
 pub const AFD_MAX_BENCH_PROBE_BYTES: u32 = 4 * 1024 * 1024;
 pub const AFD_PROBE_IDLE_WINDOW_NS: u64 = 5_000_000_000;
-pub const AFD_FP8_WIRE_MIN_ROWS: u32 = 33;
-pub const MAX_COMP_THREADS: usize = 8;
+pub const AFD_FP8_WIRE_MIN_ROWS: u32 = afd_codec.AFD_FP8_WIRE_MIN_ROWS;
+pub const MAX_COMP_THREADS: usize = afd_codec.MAX_COMP_THREADS;
 
 pub const AFD_OP_HEALTH: u16 = 1;
 pub const AFD_OP_MOE_REQ: u16 = 2;
@@ -45,6 +87,7 @@ pub const AFD_OP_WORKER_INFO: u16 = 7;
 pub const AFD_OP_HELLO: u16 = 8;
 pub const AFD_OP_BENCH_PROBE: u16 = 9;
 pub const AFD_OP_TUNING_DIGEST: u16 = 10;
+pub const AFD_OP_EXPERT_CONTRACT: u16 = 11;
 pub const AFD_OP_ERR: u16 = 0xFFFF;
 
 pub const AFD_STATUS_OK: u32 = 0;
@@ -72,12 +115,100 @@ pub const AFD_CAP_AUTH_REQUIRED: u32 = 0x0000_0010;
 pub const AFD_CAP_DUAL_STRIPED: u32 = 0x0000_0020;
 pub const AFD_CAP_BENCH_PROBE: u32 = 0x0000_0040;
 pub const AFD_CAP_TUNING_DIGEST: u32 = 0x0000_0080;
+pub const AFD_CAP_EXPERT_CONTRACT: u32 = 1 << 9;
 pub const AFD_CAP_PROBE_ONLY: u32 = 0x0000_0100;
 
 pub const AFD_QUANT_MXFP4: u32 = 0;
 pub const AFD_QUANT_NVFP4: u32 = 1;
 pub const AFD_QUANT_FP8B128: u32 = 2;
 pub const AFD_QUANT_BF16: u32 = 3;
+pub const AFD_QUANT_FP8_PER_TENSOR: u32 = 4;
+
+/// Opaque callback injected by dual-quant coordinators to verify the 112-byte
+/// `AFD_OP_EXPERT_CONTRACT` payload on every inference lane without coupling
+/// non-dual-quant coordinators to `expert_contract.zig`.
+pub const ContractVerifier = struct {
+    ctx: *const anyopaque,
+    verify_fn: *const fn (ctx: *const anyopaque, peer_bytes: *const [112]u8, peer_quant: u32, flags: u32) anyerror!void,
+};
+
+/// Standard catalog families admit one quantization. Experimental pairs must
+/// also complete the authenticated contract exchange on each actual data lane.
+pub fn requireModel(mi: ModelInfoResp, hidden: usize, inter: usize, experts: usize, topk: usize, layers: usize, quant: u32) !void {
+    if (mi.wire_version != AFD_PROTO_VERSION or mi.cap_flags & AFD_CAP_PROBE_ONLY != 0)
+        return error.AfdProtocolError;
+    if (hidden == 0 or inter == 0 or experts == 0 or topk == 0 or topk > experts or layers == 0 or
+        mi.hidden_dim != hidden or mi.inter_dim != inter or mi.num_experts != experts or
+        mi.topk != topk or mi.total_layers != layers or mi.fp4_mode != quant or quant > AFD_QUANT_FP8_PER_TENSOR)
+        return error.AfdModelMismatch;
+}
+
+pub fn requireHomogeneous(mi: ModelInfoResp, hidden: usize, inter: usize, experts: usize, topk: usize, layers: usize, quant: u32) !void {
+    const policy = try resolveRemoteQuantFromEnv(quant);
+    if (policy.dual_quant) return error.UnsupportedDualQuantFamily;
+    try requireModel(mi, hidden, inter, experts, topk, layers, quant);
+}
+
+pub const RemoteQuantPolicy = struct {
+    local_quant: u32,
+    expected_remote_quant: u32,
+    dual_quant: bool,
+};
+
+/// Human-readable canonical slug for `AFD_QUANT_*` wire IDs.
+pub fn quantModeName(mode: u32) []const u8 {
+    return switch (mode) {
+        AFD_QUANT_MXFP4 => "mxfp4",
+        AFD_QUANT_NVFP4 => "nvfp4",
+        AFD_QUANT_FP8B128 => "fp8",
+        AFD_QUANT_BF16 => "bf16",
+        AFD_QUANT_FP8_PER_TENSOR => "fp8_pt",
+        else => "unknown",
+    };
+}
+
+/// Fail-closed parser for explicit `AFD_REMOTE_QUANT` / `--remote-quant` opt-in values.
+pub fn parseQuantModeStrict(raw: []const u8) !u32 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "mxfp4")) return AFD_QUANT_MXFP4;
+    if (std.ascii.eqlIgnoreCase(s, "nvfp4")) return AFD_QUANT_NVFP4;
+    if (std.ascii.eqlIgnoreCase(s, "fp8") or std.ascii.eqlIgnoreCase(s, "fp8b128") or std.ascii.eqlIgnoreCase(s, "fp8-block128")) return AFD_QUANT_FP8B128;
+    if (std.ascii.eqlIgnoreCase(s, "bf16")) return AFD_QUANT_BF16;
+    if (std.ascii.eqlIgnoreCase(s, "fp8_pt") or std.ascii.eqlIgnoreCase(s, "fp8-per-tensor") or std.ascii.eqlIgnoreCase(s, "fp8_per_tensor")) return AFD_QUANT_FP8_PER_TENSOR;
+    return error.InvalidRemoteQuant;
+}
+
+/// Resolve the expected remote worker quantization mode.
+/// - Without explicit opt-in (`env_override == null` or empty), the remote worker MUST match `local_quant`
+///   (fail-closed: never silently downgrades precision).
+/// - With explicit opt-in (`AFD_REMOTE_QUANT`), parses strictly and enforces an exact match against the
+///   explicitly requested remote quant.
+pub fn resolveRemoteQuantPolicy(local_quant: u32, env_override: ?[]const u8) !RemoteQuantPolicy {
+    if (env_override) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len > 0) {
+            const remote = try parseQuantModeStrict(s);
+            return .{
+                .local_quant = local_quant,
+                .expected_remote_quant = remote,
+                .dual_quant = (remote != local_quant),
+            };
+        }
+    }
+    return .{
+        .local_quant = local_quant,
+        .expected_remote_quant = local_quant,
+        .dual_quant = false,
+    };
+}
+
+/// Read `AFD_REMOTE_QUANT` from the environment and resolve the fail-closed dual-quant policy.
+pub fn resolveRemoteQuantFromEnv(local_quant: u32) !RemoteQuantPolicy {
+    if (std.c.getenv("AFD_REMOTE_QUANT")) |p| {
+        return resolveRemoteQuantPolicy(local_quant, std.mem.span(p));
+    }
+    return resolveRemoteQuantPolicy(local_quant, null);
+}
 
 // ============================================================================
 // Packed Wire Structs (1:1 with proto/afd_protocol.h)
@@ -235,8 +366,6 @@ comptime {
 // ============================================================================
 
 extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
-extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
-extern "c" fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn writev(fd: c_int, iov: [*]const std.posix.iovec_const, iovcnt: c_int) isize;
 extern "c" fn readv(fd: c_int, iov: [*]const std.posix.iovec, iovcnt: c_int) isize;
 
@@ -245,7 +374,6 @@ pub const LINUX_SO_BINDTODEVICE: u32 = 25;
 pub const LINUX_SO_BUSY_POLL: u32 = 46;
 pub const LINUX_MSG_NOSIGNAL: u32 = 0x4000;
 pub const DARWIN_SO_NOSIGPIPE: u32 = 0x1022;
-const RTLD_NOW: c_int = 2;
 
 var busy_poll_warned: std.atomic.Value(bool) = .init(false);
 
@@ -537,12 +665,12 @@ pub fn authenticateSocket(fd: c_int, magic: u32, tok: []const u8) !void {
     if (tok.len > 0) try sendAll(fd, tok);
     var rh: WireHdr = undefined;
     try readAll(fd, std.mem.asBytes(&rh));
-    if (rh.magic != magic or rh.op != AFD_OP_HELLO or rh.seq_id != 0 or rh.payload_len != @sizeOf(HelloResp)) {
+    if (rh.magic != magic or rh.op != AFD_OP_HELLO or rh.flags != 0 or rh.seq_id != 0 or rh.payload_len != @sizeOf(HelloResp)) {
         return error.AfdAuthFailed;
     }
     var resp: HelloResp = undefined;
     try readAll(fd, std.mem.asBytes(&resp));
-    if (resp.status != AFD_STATUS_OK) return error.AfdAuthFailed;
+    if (resp.status != AFD_STATUS_OK or resp.wire_version != AFD_PROTO_VERSION) return error.AfdAuthFailed;
 }
 
 pub fn connectSocket(host_ip: []const u8, port: u16, opts: SocketOptions) !c_int {
@@ -637,486 +765,6 @@ pub fn connectSocket(host_ip: []const u8, port: u16, opts: SocketOptions) !c_int
     }
     return error.AfdConnectFailed;
 }
-
-// ============================================================================
-// Runtime-Dimensioned Wire Codecs (BF16 SIMD Shuffle + Zstd/Zlib + Opt-In FP8)
-// ============================================================================
-
-pub const ZstdCompressFn = *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize;
-pub const ZstdIsErrFn = *const fn (usize) callconv(.c) c_uint;
-pub const ZlibUncompressFn = *const fn ([*]u8, *c_ulong, [*]const u8, c_ulong) callconv(.c) c_int;
-
-pub const CodecApi = struct {
-    zstd_compress: ?ZstdCompressFn = null,
-    zstd_is_err: ?ZstdIsErrFn = null,
-    zlib_uncompress: ?ZlibUncompressFn = null,
-
-    pub fn load() CodecApi {
-        var api: CodecApi = .{};
-        const zstd_handle: ?*anyopaque = if (comptime builtin.os.tag == .macos)
-            dlopen("libzstd.1.dylib", RTLD_NOW) orelse
-                dlopen("/opt/homebrew/lib/libzstd.1.dylib", RTLD_NOW) orelse
-                dlopen("/usr/local/lib/libzstd.1.dylib", RTLD_NOW)
-        else
-            dlopen("libzstd.so.1", RTLD_NOW) orelse
-                dlopen("/usr/lib/x86_64-linux-gnu/libzstd.so.1", RTLD_NOW) orelse
-                dlopen("/lib/x86_64-linux-gnu/libzstd.so.1", RTLD_NOW) orelse
-                dlopen("/lib/aarch64-linux-gnu/libzstd.so.1", RTLD_NOW) orelse
-                dlopen("/usr/lib/aarch64-linux-gnu/libzstd.so.1", RTLD_NOW);
-        if (zstd_handle) |zh| {
-            if (dlsym(zh, "ZSTD_compress")) |p| api.zstd_compress = @ptrCast(@alignCast(p));
-            if (dlsym(zh, "ZSTD_isError")) |p| api.zstd_is_err = @ptrCast(@alignCast(p));
-        }
-
-        const zlib_handle: ?*anyopaque = if (comptime builtin.os.tag == .macos)
-            dlopen("libz.1.dylib", RTLD_NOW) orelse
-                dlopen("/usr/lib/libz.1.dylib", RTLD_NOW)
-        else
-            dlopen("libz.so.1", RTLD_NOW) orelse
-                dlopen("/usr/lib/x86_64-linux-gnu/libz.so.1", RTLD_NOW) orelse
-                dlopen("/lib/x86_64-linux-gnu/libz.so.1", RTLD_NOW) orelse
-                dlopen("/lib/aarch64-linux-gnu/libz.so.1", RTLD_NOW) orelse
-                dlopen("/usr/lib/aarch64-linux-gnu/libz.so.1", RTLD_NOW);
-        if (zlib_handle) |lh| {
-            if (dlsym(lh, "uncompress")) |p| api.zlib_uncompress = @ptrCast(@alignCast(p));
-        }
-        return api;
-    }
-};
-
-pub inline fn fp8WireAllowed(is_prefill: bool, fp8_wire: bool, n_rows: u32) bool {
-    return is_prefill and fp8_wire and n_rows >= AFD_FP8_WIRE_MIN_ROWS;
-}
-
-pub inline fn shuffleBf16(src_bytes: []const u8, hi: []u8, lo: []u8) void {
-    const n = hi.len;
-    const V = @Vector(16, u8);
-    const mask_lo: [16]i32 = .{ 0, 2, 4, 6, 8, 10, 12, 14, -1, -3, -5, -7, -9, -11, -13, -15 };
-    const mask_hi: [16]i32 = .{ 1, 3, 5, 7, 9, 11, 13, 15, -2, -4, -6, -8, -10, -12, -14, -16 };
-    var i: usize = 0;
-    while (i + 16 <= n) : (i += 16) {
-        const a: V = src_bytes[2 * i ..][0..16].*;
-        const b: V = src_bytes[2 * i + 16 ..][0..16].*;
-        lo[i..][0..16].* = @shuffle(u8, a, b, mask_lo);
-        hi[i..][0..16].* = @shuffle(u8, a, b, mask_hi);
-    }
-    const src_u16: [*]align(1) const u16 = @ptrCast(src_bytes.ptr);
-    while (i < n) : (i += 1) {
-        const v = src_u16[i];
-        hi[i] = @truncate(v >> 8);
-        lo[i] = @truncate(v & 0xFF);
-    }
-}
-
-pub inline fn unshuffleBf16(hi: []const u8, lo: []const u8, dst_bytes: []u8) void {
-    const n = hi.len;
-    const V = @Vector(16, u8);
-    const mask_lo: [16]i32 = .{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 };
-    const mask_hi: [16]i32 = .{ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 };
-    var i: usize = 0;
-    while (i + 16 <= n) : (i += 16) {
-        const lo_v: V = lo[i..][0..16].*;
-        const hi_v: V = hi[i..][0..16].*;
-        dst_bytes[2 * i ..][0..16].* = @shuffle(u8, lo_v, hi_v, mask_lo);
-        dst_bytes[2 * i + 16 ..][0..16].* = @shuffle(u8, lo_v, hi_v, mask_hi);
-    }
-    const dst_u16: [*]align(1) u16 = @ptrCast(dst_bytes.ptr);
-    while (i < n) : (i += 1) {
-        dst_u16[i] = (@as(u16, hi[i]) << 8) | @as(u16, lo[i]);
-    }
-}
-
-const TxCompTask = struct {
-    zstd_compress: ZstdCompressFn,
-    zstd_is_err: ZstdIsErrFn,
-    src_bytes: [*]const u8,
-    shuf: []u8,
-    out: []u8,
-    row_offset: u32,
-    row_count: u32,
-    hidden: usize,
-    comp_len: usize = 0,
-    failed: bool = false,
-
-    fn run(self: *TxCompTask) void {
-        const bf_cnt = @as(usize, self.row_count) * self.hidden;
-        const raw_b = bf_cnt * 2;
-        if (raw_b > self.shuf.len or self.out.len == 0) {
-            self.failed = true;
-            return;
-        }
-        const src_off = @as(usize, self.row_offset) * self.hidden * 2;
-        shuffleBf16(self.src_bytes[src_off .. src_off + raw_b], self.shuf[0..bf_cnt], self.shuf[bf_cnt .. 2 * bf_cnt]);
-        const csz = self.zstd_compress(self.out.ptr, self.out.len, self.shuf.ptr, raw_b, 1);
-        if (self.zstd_is_err(csz) != 0) {
-            self.failed = true;
-            return;
-        }
-        self.comp_len = csz;
-    }
-};
-
-const RxDecompTask = struct {
-    zlib_uncompress: ZlibUncompressFn,
-    comp: []const u8,
-    raw_buf: []u8,
-    raw_bytes: usize,
-    row_offset: u32,
-    row_count: u32,
-    hidden: usize,
-    dst_bytes: [*]u8,
-    failed: bool = false,
-
-    fn run(self: *RxDecompTask) void {
-        var dlen: c_ulong = @intCast(self.raw_bytes);
-        const rc = self.zlib_uncompress(self.raw_buf.ptr, &dlen, self.comp.ptr, @intCast(self.comp.len));
-        if (rc != 0 or dlen != self.raw_bytes) {
-            self.failed = true;
-            return;
-        }
-        const cnt = @as(usize, self.row_count) * self.hidden;
-        const out_off = @as(usize, self.row_offset) * self.hidden * 2;
-        unshuffleBf16(self.raw_buf[0..cnt], self.raw_buf[cnt .. 2 * cnt], self.dst_bytes[out_off .. out_off + cnt * 2]);
-    }
-};
-
-pub inline fn bf16ToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
-
-pub inline fn f32ToBf16(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    const lsb = (bits >> 16) & 1;
-    return @truncate((bits +% (0x7FFF + lsb)) >> 16);
-}
-
-pub inline fn f32ToE4m3fn(x: f32) u8 {
-    if (std.math.isNan(x) or std.math.isInf(x) or x == 0.0) return 0;
-    const neg = std.math.signbit(x);
-    const a = @abs(x);
-    if (a >= 448.0) return if (neg) 0xFE else 0x7E;
-    var mag: u32 = 0;
-    if (a < 0.015625) {
-        const q: u32 = @intFromFloat(@round(a * 512.0));
-        mag = @min(8, q);
-    } else {
-        var bits: u32 = @bitCast(a);
-        bits +%= 0x0007FFFF +% ((bits >> 20) & 1);
-        const exp: i32 = @as(i32, @intCast((bits >> 23) & 0xFF)) - 120;
-        const mant: u32 = (bits >> 20) & 0x07;
-        if (exp <= 0) {
-            mag = 0;
-        } else if (exp >= 15) {
-            mag = if (exp == 15 and mant <= 6) ((15 << 3) | mant) else 0x7E;
-        } else {
-            mag = (@as(u32, @intCast(exp)) << 3) | mant;
-        }
-    }
-    if (mag == 0) return 0;
-    return @truncate(if (neg) (mag | 0x80) else mag);
-}
-
-pub const E4M3_LUT: [256]f32 = blk: {
-    @setEvalBranchQuota(20000);
-    var lut: [256]f32 = undefined;
-    for (0..256) |i| {
-        const c: u8 = @intCast(i);
-        const mag: u32 = c & 0x7F;
-        if (mag == 0x7F or mag == 0) {
-            lut[i] = 0.0;
-        } else {
-            const exp: i32 = @intCast((mag >> 3) & 0xF);
-            const mant: f32 = @floatFromInt(mag & 0x7);
-            var val: f32 = undefined;
-            if (exp == 0) {
-                val = mant / 512.0;
-            } else {
-                val = (1.0 + mant / 8.0) * std.math.ldexp(@as(f32, 1.0), exp - 7);
-            }
-            lut[i] = if ((c & 0x80) != 0) -val else val;
-        }
-    }
-    break :blk lut;
-};
-
-const Fp8QuantTask = struct {
-    src: [*]const u16,
-    scales: [*]f32,
-    dst: [*]u8,
-    hidden: usize,
-    r0: usize,
-    r1: usize,
-
-    fn run(self: *const Fp8QuantTask) void {
-        const h = self.hidden;
-        for (self.r0..self.r1) |r| {
-            const row = self.src + r * h;
-            var amax: f32 = 0.0;
-            for (0..h) |ci| {
-                const v = bf16ToF32(row[ci]);
-                if (std.math.isFinite(v)) {
-                    const av = @abs(v);
-                    if (av > amax) amax = av;
-                }
-            }
-            const sc: f32 = if (amax > 1e-30) (amax / 448.0) else 1.0;
-            const inv: f32 = if (amax > 1e-30) (448.0 / amax) else 0.0;
-            self.scales[r] = sc;
-            const out = self.dst + r * h;
-            if (amax > 1e-30) {
-                for (0..h) |ci| {
-                    out[ci] = f32ToE4m3fn(bf16ToF32(row[ci]) * inv);
-                }
-            } else {
-                @memset(out[0..h], 0);
-            }
-        }
-    }
-};
-
-const Fp8DequantTask = struct {
-    scales: [*]const f32,
-    src: [*]const u8,
-    dst: [*]u16,
-    hidden: usize,
-    r0: usize,
-    r1: usize,
-
-    fn run(self: *const Fp8DequantTask) void {
-        const h = self.hidden;
-        for (self.r0..self.r1) |r| {
-            const sc_raw = self.scales[r];
-            const sc: f32 = if (std.math.isFinite(sc_raw)) sc_raw else 0.0;
-            const inp = self.src + r * h;
-            const out = self.dst + r * h;
-            for (0..h) |ci| {
-                out[ci] = f32ToBf16(E4M3_LUT[inp[ci]] * sc);
-            }
-        }
-    }
-};
-
-pub fn quantizeBf16RowsToFp8(src: [*]const u16, scales: [*]f32, dst: [*]u8, n_rows: usize, hidden: usize) void {
-    const nth: usize = if (n_rows >= 64) @min(MAX_COMP_THREADS, n_rows / 16) else 1;
-    var qtasks: [MAX_COMP_THREADS]Fp8QuantTask = undefined;
-    var ths: [MAX_COMP_THREADS]?std.Thread = @splat(null);
-    const rpt = n_rows / nth;
-    const rem = n_rows % nth;
-    var rcur: usize = 0;
-    for (0..nth) |ti| {
-        const take = rpt + @as(usize, if (ti < rem) 1 else 0);
-        qtasks[ti] = .{ .src = src, .scales = scales, .dst = dst, .hidden = hidden, .r0 = rcur, .r1 = rcur + take };
-        rcur += take;
-        if (nth > 1 and ti + 1 < nth) {
-            ths[ti] = std.Thread.spawn(.{}, Fp8QuantTask.run, .{&qtasks[ti]}) catch null;
-        }
-    }
-    for (0..nth) |ti| if (ths[ti] == null) qtasks[ti].run();
-    for (0..nth) |ti| if (ths[ti]) |th| th.join();
-}
-
-pub fn dequantizeFp8RowsToBf16(scales: [*]const f32, src: [*]const u8, dst: [*]u16, n_rows: usize, hidden: usize) void {
-    const nth: usize = if (n_rows >= 64) @min(MAX_COMP_THREADS, n_rows / 16) else 1;
-    var dtasks: [MAX_COMP_THREADS]Fp8DequantTask = undefined;
-    var ths: [MAX_COMP_THREADS]?std.Thread = @splat(null);
-    const rpt = n_rows / nth;
-    const rem = n_rows % nth;
-    var rcur: usize = 0;
-    for (0..nth) |ti| {
-        const take = rpt + @as(usize, if (ti < rem) 1 else 0);
-        dtasks[ti] = .{ .scales = scales, .src = src, .dst = dst, .hidden = hidden, .r0 = rcur, .r1 = rcur + take };
-        rcur += take;
-        if (nth > 1 and ti + 1 < nth) {
-            ths[ti] = std.Thread.spawn(.{}, Fp8DequantTask.run, .{&dtasks[ti]}) catch null;
-        }
-    }
-    for (0..nth) |ti| if (ths[ti] == null) dtasks[ti].run();
-    for (0..nth) |ti| if (ths[ti]) |th| th.join();
-}
-
-// ============================================================================
-// Hardened JSON Field Parsers & Lightweight WorkerTelemetry
-// ============================================================================
-
-pub fn parseJsonFloatField(json: []const u8, key: []const u8) ?f64 {
-    var needle_buf: [64]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":", .{key}) catch return null;
-    const pos = std.mem.indexOf(u8, json, needle) orelse return null;
-    var i = pos + needle.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
-    if (i >= json.len or json[i] == 'n') return null;
-    const start = i;
-    while (i < json.len and (json[i] == '-' or json[i] == '+' or json[i] == '.' or json[i] == 'e' or json[i] == 'E' or (json[i] >= '0' and json[i] <= '9'))) : (i += 1) {}
-    if (i == start) return null;
-    return std.fmt.parseFloat(f64, json[start..i]) catch null;
-}
-
-pub fn parseJsonIntField(json: []const u8, key: []const u8) ?i64 {
-    var needle_buf: [64]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":", .{key}) catch return null;
-    const pos = std.mem.indexOf(u8, json, needle) orelse return null;
-    var i = pos + needle.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
-    if (i >= json.len or json[i] == 'n') return null;
-    const start = i;
-    if (json[i] == '-') i += 1;
-    while (i < json.len and json[i] >= '0' and json[i] <= '9') : (i += 1) {}
-    if (i == start or (i == start + 1 and json[start] == '-')) return null;
-    return std.fmt.parseInt(i64, json[start..i], 10) catch null;
-}
-
-pub fn parseJsonBoolField(json: []const u8, key: []const u8) ?bool {
-    var needle_buf: [64]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":", .{key}) catch return null;
-    const pos = std.mem.indexOf(u8, json, needle) orelse return null;
-    var i = pos + needle.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
-    if (std.mem.startsWith(u8, json[i..], "true")) return true;
-    if (std.mem.startsWith(u8, json[i..], "false")) return false;
-    return null;
-}
-
-pub fn parseJsonHexStringField(json: []const u8, key: []const u8, out: []u8) usize {
-    var needle_buf: [64]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":", .{key}) catch return 0;
-    const pos = std.mem.indexOf(u8, json, needle) orelse return 0;
-    var i = pos + needle.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
-    if (i >= json.len or json[i] != '"') return 0;
-    i += 1;
-    var n: usize = 0;
-    while (i < json.len and json[i] != '"' and n < out.len) : (i += 1) {
-        const ch = json[i];
-        if ((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F')) {
-            out[n] = ch;
-            n += 1;
-        } else break;
-    }
-    return n;
-}
-
-/// Safely convert a non-negative finite float to a scaled `i64`, clamping before `@intFromFloat`
-/// so extreme/malformed worker telemetry floats can never trigger UB or overflow.
-pub fn safeFloatToScaledI64(val: f64, scale: f64, max_scaled: f64) ?i64 {
-    if (!std.math.isFinite(val) or val < 0.0) return null;
-    const scaled = @round(val * scale);
-    if (!std.math.isFinite(scaled) or scaled < 0.0) return null;
-    const clamped = @min(scaled, max_scaled);
-    return @intFromFloat(clamped);
-}
-
-pub const WorkerInfoSnapshot = struct {
-    swap_used_mb_x100: ?i64 = null,
-    mac_wired_gib_x1000: ?i64 = null,
-    wired_limit_mb: ?i64 = null,
-    low_power_mode: ?i32 = null,
-    tuning_sha_buf: [64]u8 = @splat(0),
-    tuning_sha_len: usize = 0,
-};
-
-pub fn parseWorkerInfoJson(json: []const u8) WorkerInfoSnapshot {
-    var out: WorkerInfoSnapshot = .{};
-    if (parseJsonFloatField(json, "swap_used_mb")) |v| {
-        out.swap_used_mb_x100 = safeFloatToScaledI64(v, 100.0, 1.0e15);
-    }
-    if (parseJsonFloatField(json, "mac_wired_gib")) |v| {
-        out.mac_wired_gib_x1000 = safeFloatToScaledI64(v, 1000.0, 1.0e15);
-    }
-    if (parseJsonIntField(json, "wired_limit_mb")) |v| {
-        if (v >= 0) out.wired_limit_mb = v;
-    }
-    if (parseJsonBoolField(json, "low_power_mode")) |v| {
-        out.low_power_mode = if (v) 1 else 0;
-    }
-    out.tuning_sha_len = parseJsonHexStringField(json, "tuning_sha256", &out.tuning_sha_buf);
-    return out;
-}
-
-pub fn applyWorkerInfoToStats(stats: *stats_http.GlobalStats, snap: WorkerInfoSnapshot) void {
-    if (snap.swap_used_mb_x100) |v| stats.worker_swap_used_mb_x100.store(v, .release);
-    if (snap.mac_wired_gib_x1000) |v| stats.worker_mac_wired_gib_x1000.store(v, .release);
-    if (snap.wired_limit_mb) |v| stats.worker_wired_limit_mb.store(v, .release);
-    if (snap.low_power_mode) |v| stats.worker_low_power_mode.store(v, .release);
-    if (snap.tuning_sha_len > 0) {
-        @memcpy(stats.worker_tuning_sha_buf[0..snap.tuning_sha_len], snap.tuning_sha_buf[0..snap.tuning_sha_len]);
-        stats.worker_tuning_sha_len.store(snap.tuning_sha_len, .release);
-    }
-}
-
-/// Lightweight persistent control-socket poller for `AFD_OP_WORKER_INFO` telemetry.
-/// Checks `seq_id` strictly and closes/reconnects its socket on timeout or protocol desync.
-pub const WorkerTelemetry = struct {
-    magic: u32 = AFD_WIRE_MAGIC,
-    auth_token: ?[]const u8 = null,
-    use_env_auth: bool = true,
-    ctrl_fd: c_int = -1,
-    seq: u32 = 1,
-    swap_used_mb_x100: i64 = -1,
-    mac_wired_gib_x1000: i64 = -1,
-    wired_limit_mb: i64 = -1,
-    low_power_mode: i32 = -1,
-    tuning_sha_buf: [64]u8 = @splat(0),
-    tuning_sha_len: usize = 0,
-
-    pub fn closeFd(self: *WorkerTelemetry) void {
-        if (self.ctrl_fd >= 0) {
-            _ = std.c.close(self.ctrl_fd);
-            self.ctrl_fd = -1;
-        }
-    }
-
-    pub fn connect(self: *WorkerTelemetry, host_ip: []const u8, port: u16) !void {
-        if (self.ctrl_fd >= 0) return;
-        self.ctrl_fd = try connectSocket(host_ip, port, .{
-            .magic = self.magic,
-            .auth_token = self.auth_token,
-            .use_env_auth = self.use_env_auth,
-            .retries = 1,
-            .buf_bytes = 0,
-            .busy_poll_us = 0,
-            .timeout_sec = 1,
-            .timeout_usec = 500_000,
-        });
-    }
-
-    pub fn poll(self: *WorkerTelemetry, host_ip: []const u8, port: u16) void {
-        self.pollOnce(host_ip, port) catch {
-            self.closeFd();
-        };
-    }
-
-    pub fn pollOnce(self: *WorkerTelemetry, host_ip: []const u8, port: u16) !void {
-        try self.connect(host_ip, port);
-        errdefer self.closeFd();
-        const seq = self.seq;
-        self.seq +%= 1;
-        const h: WireHdr = .{
-            .magic = self.magic,
-            .op = AFD_OP_WORKER_INFO,
-            .flags = 0,
-            .seq_id = seq,
-            .payload_len = 0,
-        };
-        try sendAll(self.ctrl_fd, std.mem.asBytes(&h));
-        var rh: WireHdr = undefined;
-        try readAll(self.ctrl_fd, std.mem.asBytes(&rh));
-        if (rh.magic != self.magic or rh.op != AFD_OP_WORKER_INFO or rh.seq_id != seq or rh.payload_len == 0 or rh.payload_len > 4096) {
-            return error.BadWorkerInfo;
-        }
-        var jbuf: [4096]u8 = undefined;
-        const json = jbuf[0..rh.payload_len];
-        try readAll(self.ctrl_fd, json);
-        const snap = parseWorkerInfoJson(json);
-        if (snap.swap_used_mb_x100) |v| self.swap_used_mb_x100 = v;
-        if (snap.mac_wired_gib_x1000) |v| self.mac_wired_gib_x1000 = v;
-        if (snap.wired_limit_mb) |v| self.wired_limit_mb = v;
-        if (snap.low_power_mode) |v| self.low_power_mode = v;
-        if (snap.tuning_sha_len > 0) {
-            @memcpy(self.tuning_sha_buf[0..snap.tuning_sha_len], snap.tuning_sha_buf[0..snap.tuning_sha_len]);
-            self.tuning_sha_len = snap.tuning_sha_len;
-        }
-    }
-};
 
 // ============================================================================
 // Parameterized Backend-Agnostic Dual-Socket AFD Client
@@ -1355,6 +1003,10 @@ pub const Client = struct {
     fn ctrlRpcFixedLocked(c: *Client, op: u16, out_bytes: []u8) !void {
         const fd = try c.ensureCtrlFdLocked();
         errdefer if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
+        try c.fixedRpc(fd, op, out_bytes);
+    }
+
+    fn fixedRpc(c: *Client, fd: c_int, op: u16, out_bytes: []u8) !void {
         const seq = c.seq.fetchAdd(1, .acq_rel);
         const h: WireHdr = .{
             .magic = c.magic,
@@ -1366,7 +1018,7 @@ pub const Client = struct {
         try sendAll(fd, std.mem.asBytes(&h));
         var rh: WireHdr = undefined;
         try readAll(fd, std.mem.asBytes(&rh));
-        if (rh.magic != c.magic or rh.op != op or rh.seq_id != seq or rh.payload_len != out_bytes.len) {
+        if (rh.magic != c.magic or rh.op != op or rh.flags != 0 or rh.seq_id != seq or rh.payload_len != out_bytes.len) {
             return error.AfdProtocolError;
         }
         if (out_bytes.len > 0) {
@@ -1403,6 +1055,21 @@ pub const Client = struct {
         var raw: [@sizeOf(ModelInfoResp)]u8 = undefined;
         try c.ctrlRpcFixedLocked(AFD_OP_MODEL_INFO, &raw);
         return std.mem.bytesToValue(ModelInfoResp, &raw);
+    }
+
+    /// Admission only, before either inference socket is handed to the scheduler.
+    pub fn checkInferenceLanes(c: *Client, expected: ModelInfoResp, verifier: ?ContractVerifier) !void {
+        for (c.fds) |fd| {
+            var mi: ModelInfoResp = undefined;
+            try c.fixedRpc(fd, AFD_OP_MODEL_INFO, std.mem.asBytes(&mi));
+            if (!std.meta.eql(expected, mi)) return error.AfdLaneMismatch;
+            if (verifier) |v| {
+                if (mi.cap_flags & AFD_CAP_EXPERT_CONTRACT == 0 or mi.cap_flags & AFD_CAP_AUTH_REQUIRED == 0 or c.fp8_wire) return error.ExpertContractRequired;
+                var peer: [112]u8 = undefined;
+                try c.fixedRpc(fd, AFD_OP_EXPERT_CONTRACT, &peer);
+                try v.verify_fn(v.ctx, &peer, mi.fp4_mode, if (c.wts_prescaled) AFD_FLAG_WTS_PRESCALED else 0);
+            }
+        }
     }
 
     pub fn sendResetStats(c: *Client) !void {
@@ -1457,17 +1124,54 @@ pub const Client = struct {
             if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
             return;
         };
-        if (rh.magic != c.magic or rh.op != AFD_OP_WORKER_INFO or rh.seq_id != seq or rh.payload_len == 0 or rh.payload_len > 4096) {
+        if (rh.magic != c.magic or rh.op != AFD_OP_WORKER_INFO or rh.seq_id != seq or rh.payload_len == 0 or rh.payload_len > 8192) {
             if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
             return;
         }
-        var jbuf: [4096]u8 = undefined;
+        var jbuf: [8192]u8 = undefined;
         const json = jbuf[0..rh.payload_len];
         readAll(fd, json) catch {
             if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
             return;
         };
         applyWorkerInfoToStats(stats, parseWorkerInfoJson(json));
+    }
+
+    pub fn queryWorkerRemoteMask128(c: *Client) !u128 {
+        if (!c.has_worker_info) return error.AfdProtocolError;
+        c.lockCtrl();
+        defer c.ctrl_mu.unlock();
+        const fd = try c.ensureCtrlFdLocked();
+        const seq = c.seq.fetchAdd(1, .acq_rel);
+        const h: WireHdr = .{
+            .magic = c.magic,
+            .op = AFD_OP_WORKER_INFO,
+            .flags = 0,
+            .seq_id = seq,
+            .payload_len = 0,
+        };
+        sendAll(fd, std.mem.asBytes(&h)) catch |err| {
+            if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
+            return err;
+        };
+        var rh: WireHdr = undefined;
+        readAll(fd, std.mem.asBytes(&rh)) catch |err| {
+            if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
+            return err;
+        };
+        if (rh.magic != c.magic or rh.op != AFD_OP_WORKER_INFO or rh.seq_id != seq or rh.payload_len == 0 or rh.payload_len > 8192) {
+            if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
+            return error.AfdProtocolError;
+        }
+        var jbuf: [8192]u8 = undefined;
+        const json = jbuf[0..rh.payload_len];
+        readAll(fd, json) catch |err| {
+            if (c.open_ctrl_socket and fd == c.ctrl_fd) c.closeCtrlLocked();
+            return err;
+        };
+        const lo = parseJsonU64Field(json, "remote_mask_lo") orelse return error.AfdProtocolError;
+        const hi = parseJsonU64Field(json, "remote_mask_hi") orelse return error.AfdProtocolError;
+        return (@as(u128, hi) << 64) | @as(u128, lo);
     }
 
     pub fn refreshTelemetry(c: *Client, stats: *stats_http.GlobalStats) void {
@@ -1686,6 +1390,7 @@ pub const Client = struct {
         y_bf16_dst: [*]u16,
         stats: ?*stats_http.GlobalStats,
     ) !MoeRespMeta {
+        const t_recv_enter_ns = nowNs();
         const mb = p.mb;
         const y_b = @as(usize, p.n_rows) * c.hidden * 2;
         const dst_bytes: [*]u8 = @ptrCast(y_bf16_dst);
@@ -1805,411 +1510,15 @@ pub const Client = struct {
         }
 
         if (stats) |st| {
-            const elapsed_us = (nowNs() -| p.t_send_ns) / 1000;
+            const t_done_ns = nowNs();
+            const elapsed_us = (t_done_ns -| p.t_send_ns) / 1000;
+            const recv_blocked_us = (t_done_ns -| t_recv_enter_ns) / 1000;
             const net_us = if (elapsed_us > rmeta.mac_wall_us) elapsed_us - rmeta.mac_wall_us else 0;
+            if (!p.is_prefill) {
+                _ = st.total_recv_blocked_us.fetchAdd(recv_blocked_us, .monotonic);
+            }
             st.recordRpc(p.n_rows, p.is_prefill, elapsed_us, net_us, rmeta.mac_gpu_us, rmeta.mac_wall_us);
         }
         return rmeta;
     }
 };
-
-// ============================================================================
-// High-Level AFD3 Session & Registry (Shared by AFD3 Family Coordinators)
-// ============================================================================
-
-pub const Afd3SessionConfig = struct {
-    tag: []const u8,
-    hidden: usize,
-    topk: usize,
-    total_layers: usize,
-    local_mask: u64,
-    remote_mask: u64,
-    wts_prescaled: bool = true,
-    default_port: u16 = AFD_DEFAULT_PORT,
-    max_prefill_buf_rows: usize = 4096,
-};
-
-fn buildAfd3ClientConfig(hp: HostPort, cfg: Afd3SessionConfig) ClientConfig {
-    return .{
-        .host = hp.host,
-        .port = hp.port,
-        .magic = AFD3_WIRE_MAGIC,
-        .hidden = cfg.hidden,
-        .topk = cfg.topk,
-        .wts_prescaled = cfg.wts_prescaled,
-        .pingpong = envBool("TF_AFD_PINGPONG", true),
-        .pingpong_min_rows = envU32("TF_AFD_PINGPONG_MIN_ROWS", 16),
-        .overlap_shared = envBool("TF_AFD_OVERLAP_SHARED", true),
-        .prefill_compress = envBool("TF_AFD_PREFILL_COMPRESS", false),
-        .fp8_wire = envBool("TF_AFD_FP8_WIRE", envBool("AFD_FP8_WIRE", false)),
-        .compress_min_rows = envU32("TF_AFD_COMPRESS_MIN_ROWS", 128),
-        .max_prefill_buf_rows = cfg.max_prefill_buf_rows,
-        .io_timeout_sec = 30,
-        .load_codec = true,
-    };
-}
-
-fn publishAfd3HandshakeStats(
-    stats: *stats_http.GlobalStats,
-    hp: HostPort,
-    local_mask: u64,
-    n_local: u32,
-    n_remote: u32,
-    open_cfg: ClientConfig,
-    hr: Afd3HealthResp,
-) void {
-    stats.setHost(hp.host, hp.port);
-    stats.local_mask.store(local_mask, .monotonic);
-    stats.local_layers.store(n_local, .monotonic);
-    stats.remote_layers.store(n_remote, .monotonic);
-    stats.pingpong_enabled.store(open_cfg.pingpong, .monotonic);
-    stats.overlap_shared_enabled.store(open_cfg.overlap_shared, .monotonic);
-    stats.prefill_compress_enabled.store(open_cfg.prefill_compress, .monotonic);
-    stats.fp8_wire_enabled.store(open_cfg.fp8_wire, .monotonic);
-    stats.mac_metal_active_bytes.store(hr.metal_active_bytes, .monotonic);
-    stats.mac_metal_peak_bytes.store(hr.metal_peak_bytes, .monotonic);
-    stats.mac_phys_cur_bytes.store(hr.phys_cur_bytes, .monotonic);
-    stats.mac_phys_peak_bytes.store(hr.phys_peak_bytes, .monotonic);
-    stats.mac_reserve_overflows.store(hr.reserve_overflows, .monotonic);
-    stats.mac_max_mid_pass_growth.store(hr.max_mid_pass_growth, .monotonic);
-}
-
-pub const Afd3Session = struct {
-    a: std.mem.Allocator,
-    inner: *Client,
-    local_mask: u64,
-    total_layers: usize,
-    hidden: usize,
-    topk: usize,
-    pingpong: bool,
-    pingpong_min_rows: usize,
-    overlap_shared: bool,
-    fp8_wire: bool,
-
-    pub fn openFromEnv(
-        a: std.mem.Allocator,
-        cfg: Afd3SessionConfig,
-        stats: *stats_http.GlobalStats,
-    ) !?*Afd3Session {
-        if (cfg.remote_mask == 0) return null;
-        const remote_c = std.c.getenv("TF_AFD_REMOTE") orelse return null;
-        const hp = try parseHostPort(std.mem.span(remote_c), cfg.default_port);
-        const open_cfg = buildAfd3ClientConfig(hp, cfg);
-
-        const inner = try Client.open(a, open_cfg);
-        errdefer inner.deinit();
-
-        const mi = inner.queryModelInfo() catch |err| {
-            std.log.err("[{s}] Mac worker AFD_OP_MODEL_INFO handshake failed: {s}", .{ cfg.tag, @errorName(err) });
-            return error.AfdModelMismatch;
-        };
-        if (mi.hidden_dim != cfg.hidden or mi.topk != cfg.topk or mi.total_layers != cfg.total_layers) {
-            std.log.err("[{s}] Mac worker model mismatch: worker(H={d},K={d},L={d}) != local(H={d},K={d},L={d})", .{
-                cfg.tag, mi.hidden_dim, mi.topk, mi.total_layers, cfg.hidden, cfg.topk, cfg.total_layers,
-            });
-            return error.AfdModelMismatch;
-        }
-        inner.has_worker_info = (mi.cap_flags & AFD_CAP_WORKER_INFO) != 0;
-
-        const hr = try inner.queryHealthAfd3();
-        if (hr.status != 0 or (hr.remote_mask & cfg.remote_mask) != cfg.remote_mask) {
-            std.log.err("[{s}] Mac worker mask mismatch: worker=0x{x}, needed=0x{x}", .{ cfg.tag, hr.remote_mask, cfg.remote_mask });
-            return error.AfdLayerMismatch;
-        }
-
-        const n_remote: u32 = @popCount(cfg.remote_mask);
-        const n_local: u32 = @intCast(cfg.total_layers - n_remote);
-        const sess = try a.create(Afd3Session);
-        sess.* = .{
-            .a = a,
-            .inner = inner,
-            .local_mask = cfg.local_mask,
-            .total_layers = cfg.total_layers,
-            .hidden = cfg.hidden,
-            .topk = cfg.topk,
-            .pingpong = open_cfg.pingpong,
-            .pingpong_min_rows = open_cfg.pingpong_min_rows,
-            .overlap_shared = open_cfg.overlap_shared,
-            .fp8_wire = open_cfg.fp8_wire,
-        };
-
-        publishAfd3HandshakeStats(stats, hp, cfg.local_mask, n_local, n_remote, open_cfg, hr);
-        if (inner.has_worker_info) inner.refreshWorkerInfo(stats);
-        stats.active.store(true, .release);
-
-        std.log.info("[{s}] Connected to Mac Metal worker {s}:{d} (local={d}, remote={d}, mask=0x{x}, H={d}, topk={d}, mac_metal={d:.2} GiB, fp8_wire={}, pingpong={}@{d})", .{
-            cfg.tag,
-            hp.host,
-            hp.port,
-            n_local,
-            n_remote,
-            cfg.local_mask,
-            cfg.hidden,
-            cfg.topk,
-            @as(f64, @floatFromInt(hr.metal_active_bytes)) / @as(f64, 1 << 30),
-            open_cfg.fp8_wire,
-            open_cfg.pingpong,
-            open_cfg.pingpong_min_rows,
-        });
-        return sess;
-    }
-
-    pub fn deinit(s: *Afd3Session, stats: *stats_http.GlobalStats) void {
-        stats.active.store(false, .release);
-        s.inner.deinit();
-        s.a.destroy(s);
-    }
-
-    pub fn refreshTelemetry(s: *Afd3Session, stats: *stats_http.GlobalStats) void {
-        s.inner.refreshTelemetry(stats);
-    }
-
-    /// Execute remote MoE over up to 2048-row chunks with optional 2-microbatch ping-pong
-    /// and GPU shared-expert overlap. Casts `[*]const i32` expert IDs to wire bytes safely.
-    pub fn runChunkedMoe(
-        s: *Afd3Session,
-        stats: *stats_http.GlobalStats,
-        layer_id: u16,
-        rows: usize,
-        prompt: bool,
-        ids_ptr: [*]const i32,
-        wts_ptr: [*]const f32,
-        x_ptr: [*]const u16,
-        y_ptr: [*]u16,
-        shared_ctx: anytype,
-        comptime runSharedFn: fn (@TypeOf(shared_ctx)) anyerror!void,
-    ) !void {
-        const h = s.hidden;
-        const tk = s.topk;
-        const max_chunk: usize = 2048;
-        var shared_launched = false;
-        var off: usize = 0;
-        while (off < rows) {
-            const chunk = @min(max_chunk, rows - off);
-            const is_pf = prompt or (chunk > 128);
-            const min_pp_rows = @max(@as(usize, 2), s.pingpong_min_rows);
-            const can_pp = s.pingpong and chunk >= min_pp_rows and (!is_pf or !s.fp8_wire or chunk >= 2 * AFD_FP8_WIRE_MIN_ROWS);
-            if (can_pp) {
-                const half = chunk / 2;
-                const rem = chunk - half;
-                const t_pp0 = nowNs();
-                const ids0: [*]const u8 = @ptrCast(ids_ptr + off * tk);
-                const ids1: [*]const u8 = @ptrCast(ids_ptr + (off + half) * tk);
-                var p0_live: ?PendingRpc = try s.inner.sendMoe(0, layer_id, @intCast(half), ids0, wts_ptr + off * tk, x_ptr + off * h, is_pf, stats);
-                errdefer if (p0_live) |p| {
-                    _ = s.inner.recvMoe(p, y_ptr + off * h, null) catch {};
-                };
-                var p1_live: ?PendingRpc = try s.inner.sendMoe(1, layer_id, @intCast(rem), ids1, wts_ptr + (off + half) * tk, x_ptr + (off + half) * h, is_pf, stats);
-                errdefer if (p1_live) |p| {
-                    _ = s.inner.recvMoe(p, y_ptr + (off + half) * h, null) catch {};
-                };
-                if (!shared_launched and s.overlap_shared) {
-                    try runSharedFn(shared_ctx);
-                    shared_launched = true;
-                }
-                const p0 = p0_live.?;
-                p0_live = null;
-                const m0 = try s.inner.recvMoe(p0, y_ptr + off * h, stats);
-                const p1 = p1_live.?;
-                p1_live = null;
-                const m1 = try s.inner.recvMoe(p1, y_ptr + (off + half) * h, stats);
-                const pp_wall_us = (nowNs() - t_pp0) / 1000;
-                const serial_est_us: u64 = @as(u64, m0.mac_wall_us) + @as(u64, m1.mac_wall_us) + 480;
-                if (serial_est_us > pp_wall_us) {
-                    _ = stats.total_overlap_saved_us.fetchAdd(serial_est_us - pp_wall_us, .monotonic);
-                }
-                _ = stats.pingpong_calls.fetchAdd(1, .monotonic);
-            } else {
-                const ids0: [*]const u8 = @ptrCast(ids_ptr + off * tk);
-                var p0_live: ?PendingRpc = try s.inner.sendMoe(0, layer_id, @intCast(chunk), ids0, wts_ptr + off * tk, x_ptr + off * h, is_pf, stats);
-                errdefer if (p0_live) |p| {
-                    _ = s.inner.recvMoe(p, y_ptr + off * h, null) catch {};
-                };
-                if (!shared_launched and s.overlap_shared) {
-                    try runSharedFn(shared_ctx);
-                    shared_launched = true;
-                }
-                const p0 = p0_live.?;
-                p0_live = null;
-                _ = try s.inner.recvMoe(p0, y_ptr + off * h, stats);
-            }
-            off += chunk;
-        }
-        if (!shared_launched) try runSharedFn(shared_ctx);
-    }
-};
-
-/// Thread-safe active-session holder + `/afd_stats` helper shared across AFD3 coordinators.
-pub const Afd3SessionSlot = struct {
-    mu: std.atomic.Mutex = .unlocked,
-    session: ?*Afd3Session = null,
-
-    fn lock(self: *Afd3SessionSlot) void {
-        while (!self.mu.tryLock()) std.Thread.yield() catch {};
-    }
-
-    pub fn bind(self: *Afd3SessionSlot, sess: *Afd3Session) void {
-        self.lock();
-        self.session = sess;
-        self.mu.unlock();
-    }
-
-    pub fn unbind(self: *Afd3SessionSlot, sess: *Afd3Session) void {
-        self.lock();
-        if (self.session == sess) self.session = null;
-        self.mu.unlock();
-    }
-
-    pub fn formatStatsJson(
-        self: *Afd3SessionSlot,
-        a: std.mem.Allocator,
-        stats: *stats_http.GlobalStats,
-        spec: stats_http.StatsFormatSpec,
-    ) ![]u8 {
-        self.lock();
-        if (self.session) |sess| sess.refreshTelemetry(stats);
-        self.mu.unlock();
-        return stats_http.formatStatsJson(a, stats, spec, null);
-    }
-};
-
-// ============================================================================
-// Unit Tests (`zig test -lc coordinators/common/afd_client.zig`)
-// ============================================================================
-
-test "wire ABI struct sizes match proto/afd_protocol.h" {
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(WireHdr));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(HelloResp));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ModelInfoResp));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(MoeReqMeta));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(DualStripeMeta));
-    try std.testing.expectEqual(@as(usize, 20), @sizeOf(MoeRespMeta));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(CompHdr));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(CompBlock));
-    try std.testing.expectEqual(@as(usize, 144), @sizeOf(HealthResp));
-    try std.testing.expectEqual(@as(usize, 144), @sizeOf(Afd2HealthResp));
-    try std.testing.expectEqual(@as(usize, 144), @sizeOf(Afd3HealthResp));
-}
-
-test "SIMD BF16 shuffle/unshuffle is bit-exact lossless across aligned and tail lengths" {
-    const a = std.testing.allocator;
-    for ([_]usize{ 1, 7, 16, 33, 264, 768 }) |n| {
-        const src = try a.alloc(u16, n);
-        defer a.free(src);
-        const dst = try a.alloc(u16, n);
-        defer a.free(dst);
-        const hi = try a.alloc(u8, n);
-        defer a.free(hi);
-        const lo = try a.alloc(u8, n);
-        defer a.free(lo);
-        for (src, 0..) |*v, i| v.* = @truncate((i * 2654435761) ^ 0x3F80);
-        shuffleBf16(std.mem.sliceAsBytes(src), hi, lo);
-        unshuffleBf16(hi, lo, std.mem.sliceAsBytes(dst));
-        try std.testing.expectEqualSlices(u16, src, dst);
-    }
-}
-
-test "FP8 wire threshold strictly enforces is_prefill and n_rows >= 33" {
-    try std.testing.expect(!fp8WireAllowed(false, true, 64));
-    try std.testing.expect(!fp8WireAllowed(true, false, 64));
-    try std.testing.expect(!fp8WireAllowed(true, true, 32));
-    try std.testing.expect(fp8WireAllowed(true, true, 33));
-}
-
-test "safeFloatToScaledI64 clamps extreme floats and rejects NaN/Inf/negative" {
-    try std.testing.expectEqual(@as(?i64, null), safeFloatToScaledI64(std.math.nan(f64), 100.0, 1.0e15));
-    try std.testing.expectEqual(@as(?i64, null), safeFloatToScaledI64(std.math.inf(f64), 100.0, 1.0e15));
-    try std.testing.expectEqual(@as(?i64, null), safeFloatToScaledI64(-1.0, 100.0, 1.0e15));
-    try std.testing.expectEqual(@as(?i64, 12345), safeFloatToScaledI64(123.45, 100.0, 1.0e15));
-    try std.testing.expectEqual(@as(?i64, 1_000_000_000_000_000), safeFloatToScaledI64(1.0e30, 100.0, 1.0e15));
-}
-
-test "parseWorkerInfoJson handles valid, null, and extreme fields safely" {
-    const raw =
-        \\{"swap_used_mb": 12.5, "mac_wired_gib": 1.0e40, "wired_limit_mb": 0, "low_power_mode": false, "tuning_sha256": "deadbeef01234567"}
-    ;
-    const snap = parseWorkerInfoJson(raw);
-    try std.testing.expectEqual(@as(?i64, 1250), snap.swap_used_mb_x100);
-    try std.testing.expectEqual(@as(?i64, 1_000_000_000_000_000), snap.mac_wired_gib_x1000);
-    try std.testing.expectEqual(@as(?i64, 0), snap.wired_limit_mb);
-    try std.testing.expectEqual(@as(?i32, 0), snap.low_power_mode);
-    try std.testing.expectEqualStrings("deadbeef01234567", snap.tuning_sha_buf[0..snap.tuning_sha_len]);
-}
-
-test "Afd3Session openFromEnv returns null when remote_mask is empty and runChunkedMoe compiles" {
-    var st = stats_http.GlobalStats.initWithDefaults(.{});
-    const res = try Afd3Session.openFromEnv(std.testing.allocator, .{
-        .tag = "test-afd",
-        .hidden = 16,
-        .topk = 2,
-        .total_layers = 4,
-        .local_mask = 0xF,
-        .remote_mask = 0,
-    }, &st);
-    try std.testing.expect(res == null);
-
-    var slot: Afd3SessionSlot = .{};
-    const json = try slot.formatStatsJson(std.testing.allocator, &st, .{
-        .style = .standard,
-        .model_name = "test-model",
-        .drafter_label = "none",
-        .include_local_mask = true,
-    });
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"active\":false") != null);
-
-    // Force semantic analysis of `Afd3Session.runChunkedMoe` (including i32->u8 wire pointer cast).
-    const Dummy = struct {
-        called: bool = false,
-        fn run(self: *@This()) !void {
-            self.called = true;
-        }
-    };
-    var dummy: Dummy = .{};
-    var fake_sess: Afd3Session = .{
-        .a = std.testing.allocator,
-        .inner = undefined,
-        .local_mask = 0,
-        .total_layers = 1,
-        .hidden = 4,
-        .topk = 2,
-        .pingpong = false,
-        .pingpong_min_rows = 2,
-        .overlap_shared = false,
-        .fp8_wire = false,
-    };
-    var ids = [_]i32{ 0, 1 };
-    var wts = [_]f32{ 0.5, 0.5 };
-    var x = [_]u16{ 0, 0, 0, 0 };
-    var y = [_]u16{ 0, 0, 0, 0 };
-    try fake_sess.runChunkedMoe(&st, 0, 0, false, &ids, &wts, &x, &y, &dummy, Dummy.run);
-    try std.testing.expect(dummy.called);
-}
-
-test "parseLayerMask supports hex, ranges, and rejects out-of-range or malformed specs" {
-    try std.testing.expectEqual(@as(u128, 0), try parseLayerMask("", 48));
-    try std.testing.expectEqual(@as(u128, 0xf3ffc0), try parseLayerMask("0xf3ffc0", 24));
-    try std.testing.expectEqual(@as(u128, 0xf3ffc0), try parseLayerMask("6-17,20-23", 24));
-    const small_mask = try parseLayerMask("0-5,40-47", 48);
-    try std.testing.expect(isLocalLayer(0, small_mask));
-    try std.testing.expect(isLocalLayer(5, small_mask));
-    try std.testing.expect(!isLocalLayer(6, small_mask));
-    try std.testing.expect(!isLocalLayer(39, small_mask));
-    try std.testing.expect(isLocalLayer(40, small_mask));
-    try std.testing.expect(isLocalLayer(47, small_mask));
-    try std.testing.expectEqual(@as(u128, 0x0000_ff00_0000_003f), small_mask);
-    // High bit (>63) works cleanly in u128
-    const hi_mask = try parseLayerMask("0-1,64-65", 70);
-    try std.testing.expect(isLocalLayer(64, hi_mask));
-    try std.testing.expect(isLocalLayer(65, hi_mask));
-    try std.testing.expect(!isLocalLayer(66, hi_mask));
-    // Prefix merge
-    const merged = try combinePrefixAndMask(48, 4, try parseLayerMask("40-47", 48));
-    try std.testing.expectEqual(@as(u128, 0x0000_ff00_0000_000f), merged);
-    // Out-of-range / malformed fail closed
-    try std.testing.expectError(error.LayerMaskOutOfRange, parseLayerMask("0x1000000", 24));
-    try std.testing.expectError(error.LayerMaskOutOfRange, parseLayerMask("24", 24));
-    try std.testing.expectError(error.LayerMaskOutOfRange, parseLayerMask("10-5", 24));
-    try std.testing.expectError(error.InvalidLayerMask, parseLayerMask("0x", 24));
-    try std.testing.expectError(error.InvalidLayerMask, parseLayerMask("6,,7", 24));
-}

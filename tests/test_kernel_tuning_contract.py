@@ -420,9 +420,13 @@ def check_cuda_batch_invariance_contract(repo_root: Path) -> list[str]:
             if not isinstance(entry, dict):
                 continue
             batch = int(entry.get("batch") or 0)
-            if batch <= 0 or batch > 32:
+            # In TuningTable::lookup even a bucket above the maximum live
+            # width can win when no smaller bucket covers the request.
+            if batch <= 0:
+                batch = int(entry.get("M") or 0)
+            if batch <= 0:
                 continue
-            cfg = entry.get("cfg") if isinstance(entry.get("cfg"), dict) else {}
+            cfg = entry.get("cfg") if isinstance(entry.get("cfg"), dict) else entry
             key = (str(entry.get("op") or ""), int(entry.get("N") or 0), int(entry.get("K") or 0))
             by_shape.setdefault(key, []).append(
                 (batch, cfg.get("nw"), cfg.get("sk"))
@@ -432,7 +436,7 @@ def check_cuda_batch_invariance_contract(repo_root: Path) -> list[str]:
             if len(red_cfgs) > 1:
                 violations.append(
                     f"{rel}: decode op `{op}` (N={n_dim}, K={k_dim}) varies K-reduction cfg (nw, sk) "
-                    f"across decode batches {vals}; this breaks batch-invariance between M=1, M<=8, and M>8."
+                    f"across decode batches {vals}. A wider verification pass could change the reduction order."
                 )
     return violations
 
@@ -478,6 +482,22 @@ class TestKernelTuningContract(unittest.TestCase):
         self.assertGreaterEqual(len(ops), 10, f"Expected >= 10 CUDA ops in tuning_table.cuh, got {ops}")
         violations = check_cuda_ops_coverage_contract(REPO_ROOT)
         self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_wide_verification_preserves_reductions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tuning").mkdir()
+            table = root / "tuning" / "sm_120_mxfp4.json"
+            for op, key, before, after in (("bf16_decode_splitk_tc", "sk", 8, 4),
+                                           ("q4_gemv_bf16_rows", "nw", 4, 8)):
+                with self.subTest(op=op):
+                    narrow = {"op": op, "batch": 32, "cfg": {key: before}}
+                    wide = {"op": op, "M": 256, key: after}
+                    table.write_text(json.dumps({"entries": [narrow, wide]}), encoding="utf-8")
+                    self.assertTrue(any(op in msg for msg in check_cuda_batch_invariance_contract(root)))
+                    wide[key] = before
+                    table.write_text(json.dumps({"entries": [narrow, wide]}), encoding="utf-8")
+                    self.assertEqual([], check_cuda_batch_invariance_contract(root))
 
     def test_cuda_zero_dead_global_kernels(self) -> None:
         violations = check_cuda_zero_dead_globals_contract(REPO_ROOT)

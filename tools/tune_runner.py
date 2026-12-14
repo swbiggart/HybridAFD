@@ -23,7 +23,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
+from collections.abc import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -34,14 +35,14 @@ if _FABRICTUNE_SRC.is_dir() and str(_FABRICTUNE_SRC) not in sys.path:
 from cli.schemas import TUNING_SCHEMA, TUNING_SWEEP_LOG_SCHEMA  # noqa: E402
 from fabrictune.hw_probe import detect_apple_gpu_cores  # noqa: E402
 from fabrictune.tournament import (  # noqa: E402
-    DEFAULT_EPSILON_US,
+    DEFAULT_EPSILON_US as DEFAULT_EPSILON_US,
     DEFAULT_HYSTERESIS_PCT,
-    beats_significantly,
-    canonical_cfg_key,
+    beats_significantly as beats_significantly,
+    canonical_cfg_key as canonical_cfg_key,
     compare_stability_runs as _fabrictune_compare_stability_runs,
     compute_sample_stats as _fabrictune_compute_sample_stats,
-    count_paired_wins,
-    min_paired_wins_for_rounds,
+    count_paired_wins as count_paired_wins,
+    min_paired_wins_for_rounds as min_paired_wins_for_rounds,
     select_deterministic_winner,
 )
 

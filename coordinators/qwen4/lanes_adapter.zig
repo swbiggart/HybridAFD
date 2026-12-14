@@ -4,6 +4,21 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const adaptive_draft = @import("afd_common").adaptive_draft;
+// Voluntary next-turn work is allowed to extend a retained prefix. A flush
+// can finish while the server is still tokenizing the previous reply. Never
+// let that stale job replay the prompt from zero and repopulate an empty cache.
+fn yieldBackground(background: bool, filled: usize, waiting: bool) bool {
+    return background and (filled == 0 or waiting);
+}
+
+test "paged prefill yields orphaned next-turn work without blocking foreground requests" {
+    try std.testing.expect(yieldBackground(true, 0, false));
+    try std.testing.expect(yieldBackground(true, 64, true));
+    try std.testing.expect(!yieldBackground(true, 64, false));
+    try std.testing.expect(!yieldBackground(false, 0, false));
+    try std.testing.expect(!yieldBackground(false, 64, true));
+}
+
 pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
     const be = L.backend;
     const B = E.Storage;
@@ -70,9 +85,65 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             for (l.lanes, 0..) |lane, i| if (lane.stream == s) return @intCast(i);
             return null;
         }
+        fn batchMaxVerifyRows() u32 {
+            if (std.c.getenv("AFD_DFLASH_BATCH_MAX_ROWS")) |raw| {
+                if (std.fmt.parseInt(u32, std.mem.span(raw), 10)) |v| {
+                    return std.math.clamp(v, 8, 64);
+                } else |_| {}
+            }
+            return 16;
+        }
         fn trimChoose(p: *anyopaque, windows: []const L.trim.Window, _: bool, _: std.mem.Allocator, out: []L.trim.Choice) !void {
             const l = self(p);
             const qwen4_afd = @import("cuda_afd.zig");
+            const use_batch_consensus = (comptime E.Gpu.kind == .cuda) and windows.len >= 2 and l.e.gpu.allMoeLocal();
+            if (use_batch_consensus) {
+                var n_drafted: u32 = 0;
+                for (windows) |w| {
+                    if (w.drafted and w.rows > 1) n_drafted += 1;
+                }
+                if (n_drafted >= 2) {
+                    var min_avail: u32 = std.math.maxInt(u32);
+                    var sum_k: u32 = 0;
+                    for (windows) |w| {
+                        if (!w.drafted or w.rows <= 1) continue;
+                        const avail: u32 = w.rows - 1;
+                        const slot_idx: u32 = l.laneIndex(w.stream) orelse @intCast(adaptive_draft.MAX_SLOTS);
+                        const ctx_len: usize = if (slot_idx < l.lanes.len) (if (l.lanes[slot_idx].slot) |sl| sl.state.pos else 0) else 0;
+                        const k_i = l.df_ctrl.chooseAndRecordCtx(slot_idx, avail, ctx_len);
+                        min_avail = @min(min_avail, avail);
+                        sum_k += k_i;
+                    }
+                    const max_rows = batchMaxVerifyRows();
+                    const max_k_budget: u32 = @max(@as(u32, 1), (max_rows / n_drafted) -| 1);
+                    const cap_k: u32 = @min(min_avail, max_k_budget);
+                    const avg_k: u32 = (sum_k + n_drafted / 2) / n_drafted;
+                    const k_raw: u32 = @min(avg_k, cap_k);
+                    // Snap down into {1, 3, cap_k} so C=2/4/8 batches hit <= 3 CUDA Graph shapes
+                    // without ever exceeding k_raw.
+                    const k_batch: u32 = if (cap_k <= 1)
+                        1
+                    else if (k_raw >= cap_k)
+                        cap_k
+                    else if (k_raw >= 3)
+                        3
+                    else
+                        1;
+                    for (windows, out) |w, *choice| {
+                        if (!w.drafted or w.rows <= 1) {
+                            choice.* = .{ .count = if (w.rows > 1) w.rows - 1 else 0 };
+                            continue;
+                        }
+                        const slot_idx: u32 = l.laneIndex(w.stream) orelse @intCast(adaptive_draft.MAX_SLOTS);
+                        l.df_ctrl.recordWindow(slot_idx, k_batch);
+                        choice.* = .{ .count = k_batch };
+                        _ = qwen4_afd.global_stats.dflash_proposals.fetchAdd(1, .monotonic);
+                        _ = qwen4_afd.global_stats.dflash_sum_k.fetchAdd(k_batch, .monotonic);
+                        qwen4_afd.global_stats.dflash_last_k.store(k_batch, .release);
+                    }
+                    return;
+                }
+            }
             for (windows, out) |w, *choice| {
                 if (!w.drafted or w.rows <= 1) {
                     choice.* = .{ .count = if (w.rows > 1) w.rows - 1 else 0 };
@@ -273,6 +344,13 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 return error.Cancelled;
             }
             if (lane.filled == s.prompt_len) return true;
+            if (comptime E.Gpu.kind == .metal) {
+                // LaneHost installs a yield hook only on background warm passes.
+                if (yieldBackground(s.yield_check != null, lane.filled, s.yields())) {
+                    s.keepInterruptedPrefill(@intCast(lane.filled));
+                    return error.Yielded;
+                }
+            }
             const step_rows: usize = l.e.plan.prefill_rows;
             var end = @min(s.prompt_len, lane.filled + step_rows);
             for (s.chunks) |cut| if (cut > lane.filled) {

@@ -405,6 +405,24 @@ pub const LayerBytePlan = struct {
     owned_experts: u32,
     total_bytes: usize,
 
+    /// The decoder subtracts e_start before indexing this rank-local table.
+    pub fn populateDecodePtrs(plan: LayerBytePlan, dst_ptrs: anytype, arena_gpu: u64, no_gate: bool, need_scale: bool) !void {
+        if (dst_ptrs.len != plan.owned_experts) return error.InvalidExpertRange;
+        for (dst_ptrs, 0..) |*row, le| {
+            row.* = .{
+                .wg = if (no_gate) 0 else arena_gpu + plan.wg_off + le * plan.gu_w_stride,
+                .sg = if (!need_scale or no_gate) 0 else arena_gpu + plan.sg_off + le * plan.gu_s_stride,
+                .wu = arena_gpu + plan.wu_off + le * plan.gu_w_stride,
+                .su = if (!need_scale) 0 else arena_gpu + plan.su_off + le * plan.gu_s_stride,
+                .wd = arena_gpu + plan.wd_off + le * plan.dn_w_stride,
+                .sd = if (!need_scale) 0 else arena_gpu + plan.sd_off + le * plan.dn_s_stride,
+                .s2_g = 1.0,
+                .s2_u = 1.0,
+                .s2_d = 1.0,
+            };
+        }
+    }
+
     pub fn payloadBytes(self: LayerBytePlan) u64 {
         return @as(u64, self.wg_len + self.sg_len + self.wu_len + self.su_len + self.wd_len + self.sd_len);
     }
@@ -884,7 +902,7 @@ const PrefixProbe = struct {
     is_per_expert_fused: bool,
 };
 
-fn findExpertPrefix(pack: anytype, layer: u32, no_gate: bool) ?PrefixProbe {
+fn findExpertPrefix(pack: anytype, layer: u32, no_gate: bool, probe_expert: u32) ?PrefixProbe {
     var pbuf: [160]u8 = undefined;
     var kbuf: [256]u8 = undefined;
     for (0..EXPERT_PREFIX_FMTS.len) |fi| {
@@ -892,14 +910,14 @@ fn findExpertPrefix(pack: anytype, layer: u32, no_gate: bool) ?PrefixProbe {
         if (!no_gate and lookupFirstOf(pack, pre, &FUSED_GU_NAMES, &kbuf) != null) {
             return .{ .fmt_idx = fi, .is_stacked_fused = true, .is_per_expert_fused = false };
         }
-        if (!no_gate and lookupPerExpert(pack, pre, 0, &.{"gate_up_proj"}, &.{"weight"}, &kbuf) != null) {
+        if (!no_gate and lookupPerExpert(pack, pre, probe_expert, &.{"gate_up_proj"}, &.{"weight"}, &kbuf) != null) {
             return .{ .fmt_idx = fi, .is_stacked_fused = false, .is_per_expert_fused = true };
         }
         const probe_roles: []const []const u8 = if (no_gate)
             &.{ "up_proj", "w3" }
         else
             &.{ "gate_proj", "w1", "up_proj", "w3" };
-        if (lookupPerExpert(pack, pre, 0, probe_roles, &.{"weight"}, &kbuf) != null) {
+        if (lookupPerExpert(pack, pre, probe_expert, probe_roles, &.{"weight"}, &kbuf) != null) {
             return .{ .fmt_idx = fi, .is_stacked_fused = false, .is_per_expert_fused = false };
         }
     }
@@ -1038,7 +1056,7 @@ pub fn detectLayoutUncheckedDims(
     num_layers: u32,
     quant: QuantKind,
 ) !Layout {
-    return detectLayoutImpl(pack, layer, num_layers, quant, .{ .experts = 1, .hidden = 128, .inter = 128 }, false);
+    return detectLayoutImpl(pack, layer, num_layers, quant, .{ .experts = 1, .hidden = 128, .inter = 128 }, false, 0);
 }
 
 /// Explicit fail-closed layout probe across all Official HF Big 4 formats + pre-sliced Mac dirs.
@@ -1051,8 +1069,22 @@ pub fn detectLayout(
     quant: QuantKind,
     dims: Dims,
 ) !Layout {
+    return detectLayoutForRange(pack, layer, num_layers, quant, dims, .{});
+}
+
+/// A rank-local checkpoint may have no tensors at all for the other rank.
+/// Shape checks on stacked tensors still use the global expert count.
+pub fn detectLayoutForRange(
+    pack: anytype,
+    layer: u32,
+    num_layers: u32,
+    quant: QuantKind,
+    dims: Dims,
+    ep: ExpertRange,
+) !Layout {
     try validateDims(quant, dims);
-    return detectLayoutImpl(pack, layer, num_layers, quant, dims, true);
+    const er = try ep.resolve(dims.experts);
+    return detectLayoutImpl(pack, layer, num_layers, quant, dims, true, er.first);
 }
 
 fn detectLayoutImpl(
@@ -1062,6 +1094,7 @@ fn detectLayoutImpl(
     quant: QuantKind,
     dims: Dims,
     check_shapes: bool,
+    probe_expert: u32,
 ) !Layout {
     if (layer >= num_layers) return error.NoRemoteMoeLayers;
     var kbuf: [256]u8 = undefined;
@@ -1077,7 +1110,7 @@ fn detectLayoutImpl(
     }
 
     // 2. Official HF expert layouts across all known prefixes
-    if (findExpertPrefix(pack, layer, dims.no_gate)) |probe| {
+    if (findExpertPrefix(pack, layer, dims.no_gate, probe_expert)) |probe| {
         var pbuf: [160]u8 = undefined;
         const pre = try formatExpertPrefix(&pbuf, probe.fmt_idx, layer);
 
@@ -1115,9 +1148,9 @@ fn detectLayoutImpl(
 
         // Per-expert fused or split
         const sample_w = if (probe.is_per_expert_fused)
-            lookupPerExpert(pack, pre, 0, &.{"gate_up_proj"}, &.{"weight"}, &kbuf)
+            lookupPerExpert(pack, pre, probe_expert, &.{"gate_up_proj"}, &.{"weight"}, &kbuf)
         else
-            lookupPerExpert(pack, pre, 0, if (dims.no_gate) &.{ "up_proj", "w3" } else &.{ "gate_proj", "w1" }, &.{"weight"}, &kbuf);
+            lookupPerExpert(pack, pre, probe_expert, if (dims.no_gate) &.{ "up_proj", "w3" } else &.{ "gate_proj", "w1" }, &.{"weight"}, &kbuf);
         const wi = sample_w orelse return error.MissingExpertTensor;
         if (!dtypeMatchesWeight(wi.dtype, quant)) return error.QuantModeMismatch;
         if (check_shapes) {
@@ -1136,9 +1169,9 @@ fn detectLayoutImpl(
         };
         if (quant != .bf16) {
             const sample_s = if (probe.is_per_expert_fused)
-                lookupPerExpert(pack, pre, 0, &.{"gate_up_proj"}, scale_kinds, &kbuf)
+                lookupPerExpert(pack, pre, probe_expert, &.{"gate_up_proj"}, scale_kinds, &kbuf)
             else
-                lookupPerExpert(pack, pre, 0, if (dims.no_gate) &.{ "up_proj", "w3" } else &.{ "gate_proj", "w1" }, scale_kinds, &kbuf);
+                lookupPerExpert(pack, pre, probe_expert, if (dims.no_gate) &.{ "up_proj", "w3" } else &.{ "gate_proj", "w1" }, scale_kinds, &kbuf);
             const si = sample_s orelse return error.QuantModeMismatch;
             if (!dtypeMatchesScale(si.dtype, quant)) return error.QuantModeMismatch;
             if (check_shapes and (quant == .mxfp4 or quant == .nvfp4)) {
@@ -1569,7 +1602,7 @@ pub fn readLayer(
         return executeTasksParallel(a, pack.dir, pack.files.items, tasks.items, opts, plan.payloadBytes());
     }
 
-    const probe = findExpertPrefix(pack, layer, dims.no_gate) orelse {
+    const probe = findExpertPrefix(pack, layer, dims.no_gate, er.first) orelse {
         if (pack.missing > 0) return error.MissingCheckpointShards;
         return error.MissingExpertTensor;
     };
@@ -3485,5 +3518,55 @@ test "hf_direct_loader: Hy4-flash-FP8 stacked fused BF16-scale and GLM-5.3-Flash
         const sd_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, slices.sd));
         try std.testing.expectEqual(@as(f32, 0.75), sd_f32[0]);
         try std.testing.expectEqual(@as(f32, 1.25), sd_f32[1]);
+    }
+}
+
+test "EP=2 rank one probes, loads and indexes only its own split BF16 experts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const dims: Dims = .{ .experts = 4, .hidden = 256, .inter = 128 };
+    const ep: ExpertRange = .{ .first = 2, .last = 4 };
+    const one: usize = dims.hidden * dims.inter * 2;
+    const raw = try a.alloc(u8, one * 6);
+    defer a.free(raw);
+    var prng = std.Random.DefaultPrng.init(0xF16_2026);
+    prng.random().bytes(raw);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(dir_path);
+
+    try writeSyntheticSafetensors(a, tmp.dir, io, "model.safetensors", &.{
+        .{ .name = "model.language_model.layers.5.mlp.experts.2.gate_proj.weight", .dtype = "BF16", .shape = &.{ 128, 256 }, .data = raw[0..one] },
+        .{ .name = "model.language_model.layers.5.mlp.experts.3.gate_proj.weight", .dtype = "BF16", .shape = &.{ 128, 256 }, .data = raw[one .. 2 * one] },
+        .{ .name = "model.language_model.layers.5.mlp.experts.2.up_proj.weight", .dtype = "BF16", .shape = &.{ 128, 256 }, .data = raw[2 * one .. 3 * one] },
+        .{ .name = "model.language_model.layers.5.mlp.experts.3.up_proj.weight", .dtype = "BF16", .shape = &.{ 128, 256 }, .data = raw[3 * one .. 4 * one] },
+        .{ .name = "model.language_model.layers.5.mlp.experts.2.down_proj.weight", .dtype = "BF16", .shape = &.{ 256, 128 }, .data = raw[4 * one .. 5 * one] },
+        .{ .name = "model.language_model.layers.5.mlp.experts.3.down_proj.weight", .dtype = "BF16", .shape = &.{ 256, 128 }, .data = raw[5 * one ..] },
+    });
+    var pack = try HfPack.open(a, io, dir_path);
+    defer pack.deinit();
+    try std.testing.expectError(error.UnsupportedCheckpointLayout, detectLayout(&pack, 5, 45, .bf16, dims));
+    try std.testing.expectError(error.InvalidExpertRange, detectLayoutForRange(&pack, 5, 45, .bf16, dims, .{ .first = 4 }));
+    try std.testing.expectError(error.QuantModeMismatch, detectLayoutForRange(&pack, 5, 45, .fp8, dims, ep));
+    const layout = try detectLayoutForRange(&pack, 5, 45, .bf16, dims, ep);
+    try std.testing.expectEqual(Layout.official_bf16_split, layout);
+    const plan = try planLayerBytes(.bf16, dims, ep);
+    const arena = try a.alloc(u8, plan.total_bytes);
+    defer a.free(arena);
+    const dst = plan.bindSlices(arena, null, null, null);
+    try readLayer(a, &pack, layout, .bf16, 5, dims, dst, .{ .ep = ep, .num_threads = 2 });
+    try std.testing.expectEqualSlices(u8, raw[0 .. 2 * one], dst.wg);
+    try std.testing.expectEqualSlices(u8, raw[2 * one .. 4 * one], dst.wu);
+    try std.testing.expectEqualSlices(u8, raw[4 * one ..], dst.wd);
+    const base: u64 = 0x2_0000_0000;
+    var table: [4]@import("pso_spec.zig").Fp4ExpertPtrs = undefined;
+    try std.testing.expectError(error.InvalidExpertRange, plan.populateDecodePtrs(&table, base, false, false));
+    try plan.populateDecodePtrs(table[0..2], base, false, false);
+    for (table[0..2], 0..) |ptrs, i| {
+        try std.testing.expectEqual(base + plan.wg_off + i * one, ptrs.wg);
+        try std.testing.expectEqual(base + plan.wu_off + i * one, ptrs.wu);
+        try std.testing.expectEqual(base + plan.wd_off + i * one, ptrs.wd);
+        try std.testing.expectEqual(0, ptrs.sg | ptrs.su | ptrs.sd);
     }
 }

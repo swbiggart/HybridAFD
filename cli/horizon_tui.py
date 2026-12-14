@@ -30,8 +30,10 @@ import shutil
 import statistics
 import sys
 import time
+import unicodedata
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 from xml.sax.saxutils import escape as xml_escape
 
 try:
@@ -42,6 +44,8 @@ except ImportError:  # Windows non-POSIX fallback
     _tty = None  # type: ignore[assignment]
 
 from cli.errors import HybridAFDError
+from cli.eval_monitor import EvalHorizonSession as EvalHorizonSession, EvalHorizonState, paired_count, progress
+from cli.monitor_gate5 import DagOccupancyData
 from cli.palette import (
     C_LINE2,
     C_PLANE,
@@ -3754,7 +3758,7 @@ def build_l3_verify_frame(
 # Unified Headless Render Entrypoint
 # =============================================================================
 def render_frame(
-    frame: HorizonMonitorState | PhaseFrame,
+    frame: HorizonMonitorState | PhaseFrame | EvalHorizonState | DagOccupancyData,
     *,
     view: str = "quiet",
     width: int = HORIZON_WIDTH,
@@ -3774,7 +3778,13 @@ def render_frame(
     cmode = "none" if output_format == "plain" else color_mode
     mono = cmode == "none"
     pmode = ply_mode if ply_mode in PLY_MODES else "solid"
-    if isinstance(frame, PhaseFrame):
+    if isinstance(frame, DagOccupancyData):
+        cv = layout_gate5_canvas(frame, width=width, height=height, mono=mono, show_help=show_help)
+        aria = "HybridAFD Gate 5 · informational"
+    elif isinstance(frame, EvalHorizonState):
+        cv = layout_eval_canvas(frame, view=v, width=width, height=height, mono=mono, show_help=show_help)
+        aria = "HybridAFD evaluation"
+    elif isinstance(frame, PhaseFrame):
         cv = layout_phase_canvas(
             frame,
             view=v,
@@ -4339,3 +4349,538 @@ def open_tune_horizon(*, on_event: Any = None, **kwargs: Any):
 
     with sess:
         yield _dispatch
+
+
+# Evaluation and Gate 5 share the fixed Horizon grid, axis, right hero and source strip.
+def _label(value, limit=96):
+    """External labels occupy single cells only, including for plain and SVG output."""
+    if limit < 1:
+        return ""
+    text = value if isinstance(value, str) else "—"
+    text = text if len(text) <= limit else text[:limit - 1] + "…"
+    return "".join(ch if ch.isprintable() and not unicodedata.combining(ch)
+                   and unicodedata.category(ch)[0] != "M" and unicodedata.east_asian_width(ch) not in "WF"
+                   and not 0x2800 <= ord(ch) <= 0x28ff else "?" for ch in text)
+
+
+def _fmt(value, places=1, *, sign=False):
+    if type(value) not in (float, int) or not math.isfinite(value):
+        return "—"
+    return format(value, ("+" if sign else "") + f".{places}f").replace("-", "−")
+
+
+def _ci(interval, factor=1, places=3):
+    if not interval:
+        return "—"
+    return "[" + ",".join(re.sub(r"^0\.", ".", _fmt(v * factor, places)) for v in interval) + "]"
+
+
+def _window(items, focus, n):
+    start = min(max(0, len(items) - n), max(0, items.index(focus) - n // 2)) if focus in items else 0
+    return items[start:start + n]
+
+
+class _EvidenceGrid:
+    def __init__(self, width, height):
+        self.w = max(1, min(_MAX_CONTENT_WIDTH, width))
+        self.h = max(1, min(22, height if height is not None else 22))
+        self.cv = _Canvas(self.w)
+        self.small = self.w < MIN_WIDTH or self.h < MIN_HEIGHT
+        if self.small:
+            for line in render_too_small(self.w, self.h).splitlines():
+                self.cv.put(self.cv.row(), 0, line)
+            return
+        self.cv.ensure_rows(22)
+        self.x, self.n = _tape_geometry(self.w)
+
+    def header(self, name, rig, badge, origin):
+        model = (origin + " · " if origin else "") + _label(name)
+        _draw_header(self.cv, 0, model=model, rig=_label(rig), right_parts=[
+            ("● ", "WARN" if origin else "INK2"), (_label(badge, self.w - 38), "INK1", True)])
+        if rig and len(model) + len(rig) + len(badge) + 20 > self.w:
+            self.row(1, "rig", rig, "INK3")
+
+    def hero(self, txt, caption):
+        if txt == "—" or len(txt) > 6:
+            self.cv.right(2, [(_label(txt, 21), "INK1", True)])
+            self.cv.right(5, [(_label(caption, 23), "INK3")])
+        else:
+            _draw_right_hero(self.cv, row_top=2, txt=txt, token="INK1",
+                             caps_opts=[[(_label(caption, 23), "INK3")]])
+
+    def row(self, r, label, text, tok="INK2", *, right="", rt="INK3"):
+        self.cv.put(r, 2, _label(label, 7), "INK3")
+        end = self.x + self.n if 2 <= r <= 5 else self.w - 1
+        if right:
+            suffix = _label(right, end - self.x - 2)
+            end = self.cv.right(r, [(suffix, rt)], end=end) - 2
+        self.cv.put(r, self.x, _label(text, end - self.x), tok)
+
+    def axis(self, r, label, total, suffix=""):
+        ticks = [str((total * i + 2) // 4) + suffix for i in range(5)]
+        self.cv.axis = dict(row=r, x0=self.x, n=self.n, ticks=ticks)
+        self.cv.put(r, 2, label, "INK3")
+        if not total:
+            return
+        for i in (0, 4, 2, 1, 3):
+            tick = ticks[i]
+            x = self.x + (i * self.n // 4 if i < 4 else self.n - len(tick))
+            if (i in (0, 4) or total >= 4) and self.cv.free(r, x, len(tick)) and x + len(tick) <= self.x + self.n:
+                self.cv.put(r, x, tick, "INK3")
+
+    def finish(self, keys, source, drop, warn=False):
+        src = _label(source, self.w - 3)
+        left = self.cv.right(21, [(src, "WARN" if warn else "INK3")])
+        self.cv.put(21, 1, _label(keys, left - 3), "INK3")
+        cv = self.cv
+        chosen = [i for i in range(22) if i not in drop[:22 - self.h]]
+        cv.tags = [cv.tags[i] for i in chosen]
+        cv.rows = [cv.rows[i] for i in chosen]
+        cv.lane_tags = [cv.lane_tags[i] for i in chosen]
+        for lane in cv.lanes:
+            lane["rows"] = [chosen.index(i) for i in lane["rows"] if i in chosen]
+        cv.axis["row"] = chosen.index(cv.axis["row"])
+        return cv
+
+
+def _fraction_bar(done, total, cols):
+    filled = min(cols, max(1, round(cols * done / total))) if total and done else 0
+    return ("▏" if filled == 1 else "▄" * filled) + "▁" * (cols - filled)
+
+
+def _eval_tape(g, st):
+    row = st.current
+    done, total = progress(row)
+    s1 = st.stage == 1
+    scored = row.get("passes") is not None
+    lane = g.cv.register_lane([2, 3, 4], kind="top", n=g.n)
+    requests = row.get("event") == "s2_progress" and row.get("done_source") == "request_counter"
+    label = "KL LB" if s1 else "pass %" if scored else "reqs" if requests else "items"
+    if st.origin:
+        g.cv.put(2, 2, st.origin, "WARN")
+    g.row(3 if st.origin else 2, label, "")
+    if not s1 and not scored:
+        label = "request counter" if row.get("done_source") == "request_counter" else "awaiting scored samples"
+        g.cv.put(2, g.x, label, "INK3", lane=lane)
+        g.cv.put(3, g.x, _fraction_bar(done, total, g.n), "CYAN_FILL", lane=lane)
+    else:
+        g.row(4, "floor ▔" if s1 else "±CI ▔", "")
+        # Place each observation once at its prompt/item boundary. Dots are unsampled.
+        points = {(n * g.n - 1) // total: (n, vals) for n, vals in st.traces.get(st.key, {}).values()}
+        for col in range(g.n):
+            x = g.x + col
+            n, sample = points.get(col, (None, None))
+            if not sample:
+                g.cv.put(3, x, "·", "TRACK", lane=lane)
+                continue
+            if s1:
+                mean, floor, eff, verdict = sample
+                upper, lower = mean, floor
+                ink = "INK1" if verdict == "above_floor" else "INK3"
+                if eff is not None:
+                    g.cv.put(7, x, str(min(9, round(eff))), "WARN" if eff < 3 else "INK3")
+            else:
+                hits, ci, _ = sample
+                upper = hits / n if hits is not None else None
+                lower = (ci[1] - ci[0]) / 2 if ci else None
+                ink = "CUDA_0"
+            if upper is not None:
+                units = int(min(17, upper / .004 if s1 else upper * 16))
+                up = "▲" if units > 16 else SPARK_BLOCKS[max(0, units - 9)] if units > 8 else ""
+                g.cv.put(2, x, up, ink, lane=lane)
+                g.cv.put(3, x, SPARK_BLOCKS[min(7, max(0, units - 1))] if upper else "·", ink, lane=lane)
+            else:
+                g.cv.put(3, x, "·", "TRACK", lane=lane)
+            if lower is not None:
+                level = int(min(9, lower / (.004 if s1 else .02)))
+                glyph = "▼" if level > 8 else SPARK_BLOCKS[8 - level] if level else "·"
+                g.cv.put(4, x, glyph, "METAL_0", reverse=level > 0 and level <= 8, lane=lane)
+    g.axis(5, "prompts" if s1 else "reqs" if requests else "items", total)
+    if s1:
+        g.hero(_fmt(row.get("kl_lb_mean"), 4), "KL LB nats · tok-wtd")
+        eff = row.get("n_eff")
+        g.cv.put(7, 2, "N_eff", "INK3")
+        g.cv.right(7, [(_label(f"N_eff {_fmt(eff, 2)} / {done}", 23), "WARN" if eff is not None and eff < 3 else "INK3")])
+    elif scored:
+        g.hero(_fmt(100 * row["passes"] / done), "% pass · Wilson 95%")
+    else:
+        g.hero("—", "unscored")
+
+
+def _verdict(pair, m):
+    label = {"clears_holm": "clears Holm", "identical_by_construction": "identical by construction",
+             "no_call": "no call", "tautological": "tautological"}[pair["verdict"]]
+    return f"Holm(m={m}) {pair['p_holm']:.3g} · {label}"
+
+
+def _eval_stage1(g, st, mark):
+    row, cfg = st.current, st.config
+    floor = row.get("floor") or {}
+    ref = st.run.get("base")
+    unmeasured = st.unmeasured(cfg)
+    verdict = {"inside_floor": "inside floor", "above_floor": "above floor"}.get(row.get("floor_verdict"), "no CI")
+    if unmeasured:
+        verdict = "? unmeasured"
+    if row.get("interim"):
+        verdict += " · interim"
+
+    def estimate(d):
+        return f"{_fmt(d.get('kl_lb_mean'), 4)} {_ci(d.get('kl_lb_ci95'))}"
+
+    detail = f"LB {estimate(row)} · floor {estimate(floor)}"
+    room = g.w - g.x - len(verdict) - 3
+    if len(detail) > room:
+        detail = f"LB {estimate(row)} · floor {_fmt(floor.get('kl_lb_mean'), 4)}"
+    if len(detail) + len(cfg) + 3 <= room:
+        detail = f"{cfg} · {detail}"
+    g.row(10, "now", detail, right=verdict, rt="INK1")
+    a = row.get("alignment")
+    if a:
+        text = (f"{a['aligned']}/{row['positions_done']} aligned · {a['dropped']} dropped · "
+                f"{a['misaligned']} misaligned · {a['length_mismatch']} len-mismatch · NLL {a['nll_aligned']}")
+        if len(text) > g.w - g.x - 1:
+            text = (f"{a['aligned']}/{row['positions_done']} · drop {a['dropped']} · "
+                    f"misalign {a['misaligned']} · length {a['length_mismatch']} · NLL {a['nll_aligned']}")
+        g.row(18, "align", text, "WARN" if any(a[k] for k in ("dropped", "misaligned", "length_mismatch")) else "INK3")
+    pairs = {key: p for key, p in st.pairs.get(1, {}).items() if cfg in key and not any(st.unmeasured(k) for k in key)}
+    pair = next((p for key, p in pairs.items() if st.run.get("floor") in key), None)
+    if not pair:
+        pair = next(iter(pairs.values()), None)
+    paired = ""
+    if pair and st.closed(1) and not unmeasured:
+        ties = pair["ties"]
+        wins = f"{pair['a_wins']}–{pair['b_wins']} · {ties} {'tie' if ties == 1 else 'ties'} · raw {pair['p_raw']:.3g}"
+        g.row(11, "sign", f"{_label(pair['a'], 9)}/{_label(pair['b'], 9)} {wins}",
+              right=_verdict(pair, st.family(1)["m"]))
+        interval = _ci(pair.get("delta_prompt_eq_ci95"), places=4)
+        ci = f" {interval}" if interval != "—" else ""
+        paired = (f"Δ prompt-eq {_fmt(pair['delta_prompt_eq'], 4, sign=True)}{ci} nats · "
+                  f"{pair['a_wins'] + pair['b_wins'] + pair['ties']} matched")
+    elif row.get("max_kl"):
+        outlier = row["max_kl"]
+        share = outlier.get("share_of_lb")
+        detail = f" · {_fmt(100 * share)}% of LB" if share is not None else ""
+        g.row(11, "max KL", f"{_fmt(outlier['value'], 3)} nats · {outlier['prompt']} @{outlier['position']}{detail}", "INK3")
+    ids = _window(st.run.get("roster", []), cfg, 5)
+    snapshots = [st.snapshots.get((1, name, None), {}) for name in ids]
+    end = g.w - 35
+    scale = max([.12] + [max(d.get("kl_lb_mean") or 0, (d.get("kl_lb_ci95") or [0, 0])[1]) for d in snapshots])
+    title = f"{mark}KL LB vs {_label(ref, 16)}" + (f" · 0–{scale:.2g}" if g.w >= 90 else "")
+    g.row(12, "forest", title, right="LB     95% CI       p-eq    top-1")
+    for i, (name, snap) in enumerate(zip(ids, snapshots), 13):
+        if name == cfg:
+            g.cv.put(i, 1, "▸", "INK1")
+        g.cv.put(i, 2, _label(name, 13), "INK2")
+        if not snap:
+            g.cv.put(i, 17, "· · ·  queued", "INK4")
+            continue
+        other = st.unmeasured(name)
+        if other:
+            g.cv.put(i, 17, _label(f"? unmeasured · twin of {other} · INT8 prefill unverified", g.w - 18), "INK3")
+            continue
+        mean, ci = snap["kl_lb_mean"], snap["kl_lb_ci95"]
+        if mean is not None:
+            def coord(v):
+                return round((end - 20) * (v / scale))
+            whisker = [" "] * (end - 19)
+            if ci:
+                lo, hi = map(coord, ci)
+                whisker[lo:hi + 1] = ["─"] * (hi - lo + 1)
+                whisker[lo], whisker[hi] = "├", "┤"
+            whisker[coord(mean)] = "●"
+            g.cv.put(i, 17, "".join(whisker), "INK1" if name == cfg else "INK3")
+            if name == ref:
+                g.cv.place(i, 19, [("reference", "INK3")])
+        top = snap["top1_agree_pct"]
+        for x, limit, val in [(end, 6, _fmt(mean, 4)), (end+7, 12, _ci(ci)), (end+20, 6, _fmt(snap["kl_lb_prompt_eq"], 4)),
+                              (end+27, 6, _fmt(top) + "%" if top is not None else "—")]:
+            g.cv.put(i, x, _label(val, limit), "INK2")
+    return paired
+
+
+def _eval_stage2(g, st, mark):
+    row = st.current
+    done, total = progress(row)
+    scored = row.get("passes") is not None
+    paired = paired_count(row)
+    twin = st.unmeasured(st.config)
+    vs = None if twin else row.get("vs_base")
+    pair = st.pairs.get(2, {}).get((st.config, st.suite)) if st.closed(2) else None
+    if twin:
+        g.row(7, "vs base", f"? unmeasured · twin of {twin} · INT8 prefill unverified", "INK3")
+    elif vs:
+        b, c = vs["base_only"], vs["cand_only"]
+        counts = f"base only {b} · candidate only {c}" if g.w >= 94 else f"b {b} · c {c}"
+        g.row(7, "vs base", f"{paired} matched · {counts} · {paired-b-c} ties",
+              right=f"raw p {vs['mcnemar_p_raw']:.3g}")
+    else:
+        g.row(7, "vs base", "— awaiting matched samples", "INK3")
+    focus = f"{_label(st.config, 14)} · {_label(st.suite, 14)}"
+    if twin:
+        status = "? unmeasured"
+    elif st.config == st.repeat():
+        status = "repeat QC"
+    else:
+        status = _verdict(pair, st.family(2)["m"]) if pair else "raw, Holm pending" if vs else "no call"
+    if scored:
+        details = f"{100*row['passes']/done:.1f}% {_ci(row['wilson95'], 100, 1)}"
+    else:
+        noun = "requests" if row.get("done_source") == "request_counter" else "items"
+        details = f"{done} {noun} · score — · Wilson — · Δ —"
+    if len(focus) + len(details) + len(status) + 6 > g.w - g.x:
+        focus = _label(st.config, g.w - g.x - len(details) - len(status) - 6)
+    g.row(10, "now", (focus + " · " if focus else "") + details, right=status, rt="INK1")
+    if vs:
+        delta = pair["delta_pp"] if pair else row.get("delta_pp")
+        inconclusive = row.get("conclusion") == "inconclusive" or pair and (
+            pair["verdict"] == "no_call" or pair.get("conclusion") == "inconclusive")
+        note = "inconclusive" if inconclusive else "test only · no recommendation"
+        g.row(11, "paired", f"Δ {_fmt(delta, 2, sign=True)} pp · 95% CI {_ci(row.get('delta_ci95_pp'), 1, 2)}",
+              right=note if g.w >= 84 or len(note) < 20 else "test only")
+    suites = st.configs.get(st.key[:2], {}).get("suites", st.run.get("suites", []))
+    labels = [s["id"] for s in suites]
+    bar = g.w - 76
+    x = 17 + max(0, bar)
+    columns = [(0, 11, "progress"), (12, 6, "score"), (19, 13, "Wilson 95%"), (33, 7, "Δ pp"), (41, 16, "paired CI")]
+    g.cv.put(12, 2, _label("suite " + mark, 14), "INK3")
+    for i, name in enumerate([None] + _window(labels, st.suite, 4), 12):
+        fields = [c[2] for c in columns]
+        if name is not None:
+            snap = st.snapshots.get((2, st.config, name), {})
+            n, count = progress(snap)
+            if name == st.suite:
+                g.cv.put(i, 1, "▸", "INK1")
+            g.cv.put(i, 2, _label(name, 14), "INK2")
+            if bar > 1:
+                g.cv.put(i, 16, _fraction_bar(n, count, bar), "CYAN_FILL" if n else "TRACK")
+            req = " req" if snap.get("event") == "s2_progress" and snap.get("done_source") == "request_counter" else ""
+            score = f"{100*snap['passes']/n:.1f}%" if snap.get("passes") is not None else "—"
+            missing = st.unmeasured(st.config, name)
+            fields = [f"{n}/{count}{req}" if snap else "queued", score, _ci(snap.get("wilson95"), 100, 1),
+                      "—" if missing else _fmt(snap.get("delta_pp"), sign=True),
+                      "—" if missing else _ci(snap.get("delta_ci95_pp"), 1, 1)]
+        for (offset, size, _), text in zip(columns, fields):
+            g.cv.put(i, x + offset, _label(text, min(size, g.w - 1 - x - offset)), "INK2" if i > 12 else "INK3")
+    mde = row.get("mde_pp") if row.get("event") == "s2_suite_done" else None
+    if mde:
+        k = mde.get("comparisons")
+        g.row(17, "power", f"MDE ψ=.10/.15  {_fmt(mde['psi_10'])}/{_fmt(mde['psi_15'])} pp · n={total} · "
+              f"α={mde['alpha']:g} · {mde['power']:.0%} power · m={k if type(k) is int else '—'}")
+    elif not scored:
+        g.row(17, "power", "[PENDING STAGE 2] · McNemar and paired CI require matched, scored items", "INK3")
+    else:
+        g.row(17, "power", "— awaiting final suite result", "INK3")
+    control = st.snapshots.get((2, st.repeat(), st.suite), {})
+    repeat = _label(st.repeat(), 19)
+    g.row(18, "control", f"base {_label(st.run.get('base'), 16)} · repeat {repeat} · Δ {_fmt(control.get('delta_pp'), sign=True)} pp",
+          right="no call ≠ equivalence")
+
+
+def layout_eval_canvas(state: EvalHorizonState, *, view="quiet", width=96, height=22, mono=False, show_help=False):
+    """Render only supplied scores and test outcomes. Unscored counters are activity."""
+    st = state
+    g = _EvidenceGrid(width, height)
+    if g.small:
+        return g.cv
+    row, stage = st.current, st.stage
+    meta = st.configs.get(st.key[:2], {})
+    done, total = progress(row)
+    hw = st.run.get("hardware", {})
+    rig = " + ".join(x for x in (hw.get("gpu"), hw.get("mac")) if x)
+    mark = st.origin + " · " if st.origin else ""
+    phase = "DONE" if row.get("event", "").endswith("_done") else "PENDING" if not row else "EVAL"
+    if row.get("event") == "s2_progress" and row.get("scored") is False:
+        phase = "PENDING"
+    label = "prompts" if stage == 1 else _label(st.suite, 12)
+    g.header(st.run.get("model", "waiting for run_start"), rig, f"S{stage} {phase}  {done}/{total} {label}", st.origin)
+    _eval_tape(g, st)
+    eta = st.eta()
+    title = "KL LB · prompt snapshots" if stage == 1 else "pass rate · scored samples" if row.get("passes") is not None else "unscored · no pass rate"
+    g.row(6, "series", f"{mark}{title}", "WARN" if mark else "INK3",
+          right="ETA —" if eta is None else f"ETA ~{eta//60}:{eta%60:02d}")
+    flag = st.flag
+    if flag:
+        g.row(8, "events", f"▾ {flag['kind']} · {flag['text']}", {"info": "INK3", "warn": "WARN", "fault": "FAULT"}[flag["severity"]])
+    elif stage == 1 and row.get("n_eff") is not None and row["n_eff"] < 3:
+        g.row(8, "events", "▾ low effective prompt count", "WARN")
+    elif stage == 2 and row.get("passes") is None:
+        g.row(8, "events", "waiting for scored samples", "INK3")
+    paired = ""
+    if stage == 1:
+        paired = _eval_stage1(g, st, mark)
+    else:
+        _eval_stage2(g, st, mark)
+    if meta or paired:
+        config = st.config
+        if meta:
+            config += f" · {meta['quant_cuda']} / {meta['quant_mac']} · K={meta['local_layers']}"
+            if meta["local_mask"]:
+                config += f" · mask {meta['local_mask']}"
+        g.row(9, "config", config, "INK3", right=paired)
+    if show_help:
+        g.row(19, "keys", "s stage · c config · n suite · f follow · p pause · t theme · q quit")
+    elif st.final:
+        result = st.final["status"]
+        n = sum(r["event"].endswith("_done") for (s, _, _), r in st.snapshots.items() if s == stage)
+        unit = ("config" if stage == 1 else "suite") + ("s" if n != 1 else "")
+        g.row(19, "session", f"{result} · {st.final['reason'] or 'run finished'} · {n} {unit} done",
+              "INK2" if result == "ok" else "FAULT", right="execution status only")
+    h = st.hw
+    swap = h.get("swap_used_mb")
+    guard = "? unverified" if swap is None else f"{swap:g}M {'✓' if swap == 0 else 'FAIL'}"
+    family = st.family(stage)
+    m = family.get("m")
+    status = "closed" if st.closed(stage) else "pending"
+    if st.eliminated.get(stage):
+        status += f" · {st.eliminated[stage]} skipped"
+    mem = f"VRAM {_fmt(h.get('vram_used_gib'))}/{_fmt(h.get('vram_total_gib'))} · Mac {_fmt(h.get('mac_wired_gib'))}/{_fmt(h.get('mac_wired_cap_gib'))} G"
+    holm = f"Holm {status} (m={m})" if m else "Holm —"
+    guards = f"{mark}swap {guard}"
+    for value in (mem, f"{_fmt(h.get('tok_s'))} tok/s"):
+        if len(guards) + len(value) + len(holm) + 6 <= g.w - g.x:
+            guards += " · " + value
+    g.row(20, "guards", guards,
+          "FAULT" if swap else "WARN" if mark or swap is None else "INK2",
+          right=holm)
+    src = "paused" if st.paused else "EOF" if st.eof else f"✗ stale {st.stale_s:.0f}s" if st.stale_s else st.source
+    info = f"jsonl {src} · seq {st.seq}" if st.run else f"jsonl {src} · waiting"
+    for value, name in ((st.bad, "bad"), (st.gaps, "gap"), (st.resets, "reset"), (st.unknown, "unknown")):
+        if value:
+            info += f" · {value} {name}"
+    if st.partial:
+        info += " · partial"
+    keys = "q quit · p pause · s stage · c config · n suite · ? " if st.following else "f follow · s stage · c config · n suite · ?"
+    if st.source == "stdin":
+        keys = "Ctrl-C quit · reading evaluation records"
+    elif g.w < 84:
+        keys = "q quit · s stage · c config · n suite · ?"
+    # Compact panes discard blank space and unfocused peers before evidence.
+    peers = [i for i in range(16 if stage == 2 else 17, 12, -1) if not g.cv.rows[i][1]]
+    drop = [1, 9, *peers, 18, 8, 11, 7]
+    if stage == 2:
+        drop.insert(2, 17)
+    if not show_help and not st.final:
+        drop.insert(1, 19)
+    drop.sort(key=lambda i: any(g.cv.rows[i]))
+    return g.finish(keys, info, drop, bool(st.bad or st.gaps or st.stale_s))
+
+
+def layout_gate5_canvas(data: DagOccupancyData, *, width=96, height=22, mono=False, show_help=False):
+    """Show independent occupancy lanes, never turn sums into a fabricated timeline."""
+    g = _EvidenceGrid(width, height)
+    if g.small:
+        return g.cv
+    d = data
+    c = "C=" + (str(d.concurrency) if d.concurrency is not None else "—")
+    mark = d.origin + " · " if d.origin else ""
+    g.header(d.model, d.rig, f"gate5 v3 · {c}", d.origin)
+    t, shares, bound = d.timers, d.occupancy, d.bound
+    step = t.get("step_ms")
+    g.hero(_fmt(step), "ms step · " + (d.origin or c))
+    family = _label(d.schedule_family, 28)
+    rows = _fmt(d.window_rows, 1).removesuffix(".0")
+    g.row(2, "family", f"{mark}{family} · {rows} rows", "WARN" if mark else "INK2")
+    lane = g.cv.register_lane([3, 4, 5], kind="top", n=g.n)
+    busy = []
+    for i, (name, key, token, glyph) in enumerate((
+            ("CUDA", "cuda_busy_pct", "CUDA_0", "▄"), ("wire", "wire_share_pct", "CYAN_FILL", "─"),
+            ("Metal", "mac_busy_pct", "METAL_0", "▘")), 3):
+        g.cv.put(i, 2, name, token)
+        pct = shares.get(key)
+        ink = "RPC−GPU" if name == "wire" else name
+        if pct is not None:
+            length = round(min(100, pct) * g.n / 100)
+            g.cv.put(i, g.x, glyph * length, token, lane=lane)
+            g.cv.put(i, g.x + length, "▁" * (g.n - length), "TRACK", lane=lane)
+            busy.append(f"{ink} {pct:.1f}%")
+        else:
+            g.cv.put(i, g.x, "—", "INK4", lane=lane)
+            busy.append(f"{ink} —")
+    g.axis(6, "share", 100, "%")
+    span = d.step_range_ms
+    evidence = f"{d.windows} windows" if d.windows else "window count —"
+    if span:
+        evidence += f" · tick range {span[0]:.2f}–{span[1]:.2f} ms"
+    else:
+        evidence += " · spread —"
+    g.row(7, "sample", f"{d.step_source or '—'} · {evidence}", "INK3")
+    g.row(8, "busy", " · ".join(busy), right="shares may overlap")
+    constraint = bound.get("dominant_constraint")
+    if d.issue:
+        g.row(9, "now", "◆ " + d.issue, "WARN")
+    elif constraint:
+        g.row(9, "now", f"◆ shadow constraint · {constraint.replace('_', ' ')}",
+              right=f"largest share · {d.primary}" if d.primary else "")
+    elif d.primary:
+        g.row(9, "now", f"◆ largest share · {d.primary} · bottleneck unverified", "INK1")
+    else:
+        g.row(9, "now", "◆ primary bottleneck unknown · tied or incomplete counters", "INK2")
+    g.row(10, "wait", f"exposed {_fmt(t.get('exposed_ms'))} ms · hidden {_fmt(t.get('overlap_saved_ms'))} ms"
+          f" · serial bubble {_fmt(shares.get('serial_bubble_ms'))} ms")
+    lb = bound.get("dual_ms")
+    if lb is None:
+        g.row(11, "dual", "— model-free occupancy only · " + bound.get("reason", "no matching evidence"), "INK3")
+        g.row(12, "terms", "— individual floors need a sound matching phase", "INK4")
+        g.row(14, "gap", "— no attribution without a trusted replay", "INK3")
+    else:
+        end = min(60, g.w - 33)
+        size = round(end * (lb / step))
+        label = f"dual LB {lb:.1f} ms"
+        bar = "├" + label.center(size - 2, "─") + "┤" if len(label) + 2 <= size else "─" * size
+        bar += "▂" * (end - size)
+        g.row(11, "dual", bar, "INK2", right=f"gap {step-lb:.1f} ms" if label in bar else label)
+        terms = bound["terms"]
+        wire = [("TX", "wire_tx_cap"), ("RX", "wire_rx_cap")]
+        if terms["wire_tx_cap"] is None and terms["wire_rx_cap"] is None:
+            wire = [("wire", "wire_cap")]
+        labels = [("critical", "cp"), ("CUDA", "cuda_cap"), *wire, ("Metal", "mac_cap")]
+        g.row(12, "terms", " · ".join(f"{name} {_fmt(terms[k])}" for name, k in labels) + " ms")
+        if bound["status"] == "shadow_only":
+            g.row(14, "gap", f"schedule {_fmt(bound['schedule_gap_ms'], sign=True)} ms · "
+                  f"replay residual {_fmt(bound['replay_residual_ms'], sign=True)} ms · "
+                  f"total {_fmt(bound['total_gap_ms'], sign=True)} ms")
+        else:
+            g.row(14, "gap", "— no attribution · " + bound["reason"], "INK3")
+    ranks = d.imbalance
+    balance = (f"{ranks['ranks']} ranks · GPU {ranks['min_gpu_us']:.0f}–{ranks['max_gpu_us']:.0f} µs/RPC "
+               f"· spread {ranks['spread_pct']:.1f}%") if ranks else "rank imbalance —"
+    g.row(13, "Metal", balance, "METAL_0", right="wire includes host time")
+    cache = f"{d.cache['cached']}/{d.cache['total']} {d.cache['unit']} restored" if d.cache else "reuse —"
+    slack = bound.get("mac_slack_ms")
+    g.row(15, "cache", "prompt " + cache, "INK3",
+          right=f"Metal slack {_fmt(slack)} ms · non-additive" if slack is not None else "")
+    draft = d.draft
+    if "accepted" in draft:
+        accept = f"{draft['accepted']}/{draft['proposed']} accepted ({draft['acceptance_pct']:.1f}%)"
+    elif "lifetime_acceptance_pct" in draft:
+        accept = f"{draft['lifetime_acceptance_pct']:.1f}% accepted · lifetime"
+    else:
+        accept = "acceptance —"
+    speed = (f"{draft['speedup_x']:.2f}× net · {c} {draft['method']} · {draft['matched']} matched"
+             if "speedup_x" in draft else "net — · no matched control")
+    g.row(16, "draft", f"{_label(draft.get('mode'), 12)} · {accept}", right=speed, rt="INK1")
+    if lb is not None:
+        identity = "n/a" if bound["identity_err_pct"] is None else _fmt(bound["identity_err_pct"], 2) + "%"
+        step_err = _fmt(bound["step_err_pct"]) + "%" if bound["step_err_pct"] is not None else "—"
+        upper_err = _fmt(bound["upper_err_pct"]) + "%" if bound["upper_err_pct"] is not None else "—"
+        if g.w < 84:
+            g.row(17, "replay", f"{_fmt(bound['primal_ms'])} ms · errors {step_err}/{upper_err} · C=1 {identity}")
+        else:
+            g.row(17, "replay", f"primal {_fmt(bound['primal_ms'])} ms · step err {step_err}"
+                  f" · upper err {upper_err} · C=1 identity {identity}")
+    else:
+        g.row(17, "replay", "— unavailable", "INK3")
+    what_if = " · ".join(f"{k} {_fmt(v)} ms" for k, v in bound.get("counterfactuals", {}).items())
+    g.row(18, "what-if", "projected · " + what_if if what_if else "— unavailable", "INK3")
+    if show_help:
+        g.row(19, "keys", "g tape · p pause · v change tape view · t theme · q quit")
+    guard = "swap ? unverified" if d.swap_mb is None else f"swap {d.swap_mb:g}M " + ("FAIL" if d.swap_mb else "✓")
+    version = str(d.telemetry_version) if d.telemetry_version is not None else "—"
+    version_label = "telemetry " if g.w >= 84 else ""
+    g.row(20, "guards", f"{mark}{'shadow' if lb is not None else 'model-free'} · informational · {version_label}v{version}",
+          "WARN" if mark else "INK3", right=guard, rt="FAULT" if d.swap_mb else "INK3")
+    source = "replay · no live sources" if d.mode == "replay" else "live · decode deltas"
+    if d.paused:
+        source = "paused · " + source
+    drop = [1, 18, 12, 13, 7, 11] if show_help else [1, 19, 18, 12, 13, 7]
+    return g.finish("q quit · g tape · p pause · v view · ?", source, drop, bool(d.issue))

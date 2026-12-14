@@ -6,6 +6,7 @@ pub fn Backend(comptime cuda: type) type {
     return struct {
         const Self = @This();
         pub const Buffer = cuda.DeviceBuffer;
+        const page_blocks: usize = 128;
         const stage_slots: usize = 4;
         const stage_slot_bytes: usize = 16 * 1024 * 1024;
         const stage_total_bytes: usize = stage_slot_bytes * stage_slots;
@@ -16,6 +17,8 @@ pub fn Backend(comptime cuda: type) type {
         stage_events: [stage_slots]?cuda.Event = @splat(null),
         stage_pending: [stage_slots]bool = @splat(false),
         stage_cursor: usize = 0,
+        page_compare: ?cuda.Function = null,
+        page_flags: ?Buffer = null,
         stage_last_slot: usize = 0,
         /// Every entry can run on a different lane worker; copy-source custody uses this same current context.
         pub fn enter(self: *Self) !void {
@@ -44,7 +47,39 @@ pub fn Backend(comptime cuda: type) type {
             }
             return free_u64;
         }
+        /// Called at open, never during prefill.
+        pub fn preparePageCheck(self: *Self, compare: cuda.Function) !void {
+            if (self.page_flags != null) return error.Qwen4DeviceContext;
+            self.page_flags = try self.allocate(page_blocks);
+            self.page_compare = compare;
+        }
+        /// Only a token-hash hit on a different physical page reaches this
+        /// branch. Order the comparison after KV writers on the same stream.
+        pub fn equalKvPages(self: *Self, arena: Buffer, first: usize, second: usize, bytes: usize) !bool {
+            const compare = self.page_compare orelse return false;
+            const flags = self.page_flags orelse return false;
+            if (bytes == 0 or (first | second | bytes) % 16 != 0 or
+                first > arena.len or bytes > arena.len - first or
+                second > arena.len or bytes > arena.len - second) return error.Qwen4StateRange;
+            try self.enter();
+            if (arena.d != self.driver or flags.d != self.driver) return error.Qwen4DeviceContext;
+            var args: cuda.Args = .{};
+            args.add(try arena.at(first));
+            args.add(try arena.at(second));
+            args.add(@as(u64, @intCast(bytes / 16)));
+            args.add(try flags.at(0));
+            try cuda.launch.launch(compare, .{ .grid = .{ .x = page_blocks }, .block = .{ .x = 256 } }, self.stream, &args);
+            try self.drain();
+            var changed: [page_blocks]u8 = undefined;
+            try flags.download(0, &changed);
+            return std.mem.allEqual(u8, &changed, 0);
+        }
         pub fn freeStage(self: *Self) void {
+            self.page_compare = null;
+            if (self.page_flags) |*flags| {
+                flags.free();
+                self.page_flags = null;
+            }
             for (&self.stage_events) |*ev| {
                 if (ev.*) |*e| {
                     e.deinit();

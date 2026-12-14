@@ -7,8 +7,34 @@ pub const pipeline = common.afd_pipeline;
 const stats_http = common.stats_http;
 
 pub const AFD_WIRE_MAGIC: u32 = wire.AFD3_WIRE_MAGIC;
+pub const AFD_QUANT_MXFP4: u32 = wire.AFD_QUANT_MXFP4;
+pub const AFD_QUANT_NVFP4: u32 = wire.AFD_QUANT_NVFP4;
 pub const AFD_QUANT_FP8B128: u32 = wire.AFD_QUANT_FP8B128;
 pub const AFD_QUANT_BF16: u32 = wire.AFD_QUANT_BF16;
+
+pub fn qwen4Spec() common.expert_contract.ContractSpec {
+    return .{
+        .architecture = common.expert_contract.arch_standard_moe,
+        .routing_revision = common.expert_contract.arch_standard_moe,
+        .vocabulary = 248320,
+        .routed_scale_bits = @bitCast(@as(f32, 1.0)),
+        .allowed_layers = (@as(u128, 1) << 40) - 1,
+        .num_experts = 256,
+        .router_prefix_fmt = "model.language_model.layers.{d}.mlp.gate.",
+        .has_bias = false,
+    };
+}
+
+pub fn qwen4SupportedPair(local: u32, peer: u32) bool {
+    return (local == AFD_QUANT_FP8B128 and peer == AFD_QUANT_BF16) or
+        (local == AFD_QUANT_BF16 and peer == AFD_QUANT_FP8B128);
+}
+
+pub const RemoteQuantPolicy = wire.RemoteQuantPolicy;
+pub const quantModeName = wire.quantModeName;
+pub const parseQuantModeStrict = wire.parseQuantModeStrict;
+pub const resolveRemoteQuantPolicy = wire.resolveRemoteQuantPolicy;
+pub const resolveRemoteQuantFromEnv = wire.resolveRemoteQuantFromEnv;
 
 pub const WireHdr = wire.WireHdr;
 pub const HelloResp = wire.HelloResp;
@@ -131,6 +157,14 @@ pub fn envWorkerSpec() ?[]const u8 {
     return null;
 }
 
+pub fn envLocalFp8WeightsDir() ?[]const u8 {
+    if (std.c.getenv("AFD_LOCAL_FP8_WEIGHTS_DIR")) |p| {
+        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+        if (s.len > 0) return s;
+    }
+    return null;
+}
+
 pub fn parseLocalMaskStrict(total_layers: usize, has_worker: bool) !u64 {
     const full: u64 = if (total_layers >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(total_layers)) - 1;
     if (!has_worker) return full;
@@ -175,10 +209,22 @@ pub const Client = struct {
         };
     }
 
-    pub fn open(spec: []const u8, hidden: usize, inter: usize, experts: usize, topk: usize, layers: usize, quant_mode: u32, remote_mask: u64) !Client {
+    pub fn open(
+        spec: []const u8,
+        hidden: usize,
+        inter: usize,
+        experts: usize,
+        topk: usize,
+        layers: usize,
+        local_quant: u32,
+        expected_remote_quant: u32,
+        remote_mask: u64,
+        proof: ?@import("afd_common").expert_contract.Evidence,
+    ) !Client {
+        const ec = @import("afd_common").expert_contract;
         const hp = try wire.parseHostPort(spec, wire.AFD_DEFAULT_PORT);
         const pingpong = pipeline.envPingPongEnabled();
-        const pingpong_min_rows = pipeline.envMinRows();
+        const pingpong_min_rows = pipeline.envMinRowsWithDefault(pipeline.DEFAULT_PINGPONG_MIN_ROWS);
         const inner = try wire.Client.open(std.heap.c_allocator, .{
             .host = hp.host,
             .port = hp.port,
@@ -204,26 +250,46 @@ pub const Client = struct {
         errdefer inner.deinit();
 
         const info = try inner.queryModelInfo();
-        if (info.hidden_dim != hidden or info.inter_dim != inter or info.num_experts != experts or info.topk != topk or info.total_layers != layers or info.fp4_mode != quant_mode) {
-            std.log.err("qwen4_afd: worker mismatch H={d}/{d} I={d}/{d} E={d}/{d} K={d}/{d} L={d}/{d} mode={d}/{d}", .{
-                info.hidden_dim, hidden, info.inter_dim, inter, info.num_experts, experts, info.topk, topk, info.total_layers, layers, info.fp4_mode, quant_mode,
-            });
-            return error.AfdWorkerModelMismatch;
+        try wire.requireModel(info, hidden, inter, experts, topk, layers, expected_remote_quant);
+        if ((local_quant != expected_remote_quant) != (proof != null)) return error.ExpertContractRequired;
+        var bound_verifier: ?ec.BoundVerifier = null;
+        if (proof) |local| {
+            if (local.quant != local_quant or local.mask_lo != remote_mask or local.mask_hi != 0)
+                return error.InvalidExpertContract;
+            bound_verifier = .{
+                .local = local,
+                .spec = qwen4Spec(),
+                .pair_fn = qwen4SupportedPair,
+            };
         }
+        const verifier_opt: ?wire.ContractVerifier = if (bound_verifier != null)
+            .{ .ctx = &bound_verifier.?, .verify_fn = ec.BoundVerifier.verifyPeerBytes }
+        else
+            null;
+        try inner.checkInferenceLanes(info, verifier_opt);
         inner.has_worker_info = (info.cap_flags & wire.AFD_CAP_WORKER_INFO) != 0;
         const worker_caps: u32 = if (info.cap_flags != 0) info.cap_flags else wire.AFD_CAP_PINGPONG;
         global_stats.pingpong_enabled.store(pingpong and ((worker_caps & wire.AFD_CAP_PINGPONG) != 0), .release);
 
         const health = try inner.queryHealthAfd3();
-        if ((health.remote_mask & remote_mask) != remote_mask) {
+        if (health.status != 0 or (health.remote_mask & remote_mask) != remote_mask) {
             std.log.err("qwen4_afd: worker missing remote layers want=0x{x} have=0x{x}", .{ remote_mask, health.remote_mask });
             return error.AfdWorkerLayerMismatch;
         }
         if (inner.has_worker_info) inner.refreshWorkerInfo(&global_stats);
 
-        std.log.info("qwen4_afd: connected to Mac worker {s} (mode={d}, remote_mask=0x{x}, pingpong={}@{d}, mac_metal={d:.2} GiB)", .{
+        const dual_quant = (local_quant != expected_remote_quant);
+        if (dual_quant) {
+            std.log.info(
+                "qwen4_afd: EXPLICIT DUAL-QUANT ACTIVE (cuda_local={s}, mac_remote={s}, wire=bf16_lossless)",
+                .{ quantModeName(local_quant), quantModeName(expected_remote_quant) },
+            );
+        }
+        std.log.info("qwen4_afd: connected to Mac worker {s} (local={s}, remote={s}, dual_quant={}, remote_mask=0x{x}, pingpong={}@{d}, mac_metal={d:.2} GiB)", .{
             spec,
-            quant_mode,
+            quantModeName(local_quant),
+            quantModeName(expected_remote_quant),
+            dual_quant,
             remote_mask,
             pingpong,
             pingpong_min_rows,

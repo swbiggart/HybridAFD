@@ -261,7 +261,6 @@ pub fn Mtp(comptime C: type) type {
             self.mixer = try self.loadHc(reader, "mtp.hyper_connection_mixer", false);
             self.mlp_experts = try moe.loadMtpLayer(reader);
             @import("cuda_afd.zig").setDrafterEnabled(true);
-            _ = @import("cuda_afd.zig").sampleGpuVramPeak();
             std.log.info("qwen4_mtp: loaded official MTP-1 drafter (QSA + {d} {s} experts on GPU)", .{
                 c.num_experts,
                 if (c.moe_fp8) "FP8" else "BF16",

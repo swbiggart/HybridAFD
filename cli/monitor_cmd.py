@@ -29,7 +29,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
+from collections.abc import Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -44,6 +45,11 @@ except ImportError:  # Windows non-POSIX fallback
 
 from cli.catalog import Catalog
 from cli.errors import HybridAFDError
+from cli.eval_monitor import EvalTail
+from cli.monitor_gate5 import (
+    DagOccupancyData, gate5_from_bundle, gate5_from_receipt, live_gate5,
+    occupancy_from_stats as occupancy_from_stats,
+)
 from cli.palette import (
     C_LINE2,
     C_PLANE,
@@ -52,16 +58,17 @@ from cli.palette import (
     TUI_DARK_TOKENS,
     detect_color_mode,
     detect_ply_mode,
-    detect_theme,
+    detect_theme as detect_theme,
     detect_theme_with_confidence,
     style_text,
 )
 from cli.ports import (
     DEFAULT_API_PORT,
-    DEFAULT_STATS_PORT,
+    DEFAULT_STATS_PORT as DEFAULT_STATS_PORT,
     DEFAULT_WORKER_PORT,
     default_stats_port,
 )
+from cli.receipt_evidence import unpack as unpack_receipt
 from cli.schemas import BENCHMARK_SCHEMA
 
 try:
@@ -96,6 +103,7 @@ try:
         layout_monitor_tape_canvas,
         load_monitor_lock_baseline,
         next_view,
+        render_frame,
         render_too_small,
         validate_view,
     )
@@ -504,6 +512,7 @@ class MonitorFrame:
     avg_rpcs: float | None = None
     l0_to_k_ms: float = 0.0
     rtx_upper_ms: float = 0.0
+    coord_shared_expert_ms: float | None = None
     exposed_wait_ms: float = 0.0
     lm_dspark_ms: float = 0.0
     serial_ms: float = 0.0
@@ -512,11 +521,17 @@ class MonitorFrame:
 
     has_rpc: bool = False
     rpc_rtt_ms: float = 0.0
+    rpc_recv_blocked_ms: float | None = None
     rpc_gpu_ms: float = 0.0
     rpc_worker_ms: float = 0.0
     rpc_wire_ms: float = 0.0
     wire_tx_gbps: float | None = None
     wire_rx_gbps: float | None = None
+    schedule_family: str | None = None
+    telemetry_version: int | None = None
+    mac_avg_queue_wait_us: float | None = None
+    mac_avg_inflight_rpcs: float | None = None
+    mac_rdma_rtt_us: float | None = None
 
     residency: list[ResidencyRow] = dataclasses.field(default_factory=list)
     guards: list[GuardItem] = dataclasses.field(default_factory=list)
@@ -526,9 +541,22 @@ class MonitorFrame:
     stats_url: str = ""
     tuning_loaded: bool | None = None
     execution_topology: str = "split"
+    gate5: DagOccupancyData | None = dataclasses.field(default=None, repr=False, compare=False)
 
-    def to_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+    def to_dict(self, tab="tape") -> dict[str, Any]:
+        if tab == "gate5":
+            data = self.gate5_data()
+            return dict(tab=tab, model=data.model, mode=self.mode, state=self.state, gate5=dataclasses.asdict(data))
+        result = dataclasses.asdict(self)
+        result.pop("gate5")
+        return result
+
+    def gate5_data(self):
+        data = self.gate5 or DagOccupancyData(mode=self.mode, model=self.model, issue="no decode evidence")
+        if self.step_stale or self.activity_badge in ("PREFILL", "MIXED") or self.state in ("IDLE", "OFFLINE"):
+            return DagOccupancyData(mode=self.mode, model=data.model, rig=data.rig, origin=data.origin, swap_mb=data.swap_mb,
+                                    issue=data.issue or "no current decode window").explain()
+        return dataclasses.replace(data, paused=True) if self.state == "PAUSED" else data
 
 
 # =============================================================================
@@ -568,6 +596,33 @@ def _http_headers(accept: str, api_key: str) -> dict[str, str]:
     return hdrs
 
 
+def _monitor_json(text: str) -> Any:
+    """Refuse ambiguous counter names and numbers that cannot safely enter a frame."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return result
+
+    def number(s):
+        value = float(s)
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
+        return value
+
+    def integer(s):
+        if len(s) > 309:
+            raise ValueError("oversized integer")
+        number(s)
+        return int(s)
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=number, parse_float=number, parse_int=integer)
+
+
+def _read_replay(p: Path):
+    return unpack_receipt(_monitor_json(p.read_text(encoding="utf-8")))
+
+
 def http_get_json(url: str, *, api_key: str = "", timeout: float = 1.0) -> tuple[dict[str, Any] | None, str | None]:
     try:
         req = Request(url, headers=_http_headers("application/json", api_key))
@@ -576,7 +631,10 @@ def http_get_json(url: str, *, api_key: str = "", timeout: float = 1.0) -> tuple
                 raw = resp.read(_MAX_HTTP_BODY_BYTES + 1)
                 if len(raw) > _MAX_HTTP_BODY_BYTES:
                     return None, "response too large"
-                data = json.loads(raw.decode("utf-8", errors="replace"))
+                try:
+                    data = _monitor_json(raw.decode("utf-8"))
+                except (ValueError, RecursionError, OverflowError):
+                    return None, "invalid json"
                 return (data, None) if isinstance(data, dict) else (None, "invalid json")
             return None, f"HTTP {resp.status}"
     except HTTPError as exc:
@@ -616,6 +674,15 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
         "vllm:num_requests_running": "requests_running",
         "vllm:num_requests_waiting": "requests_waiting",
     }
+    # Native counters count finished requests, and prefix_cache_* repeats the
+    # same tokens. Use each unlabelled source once. A duplicate is ambiguous.
+    activity_map = {
+        "tensorfold:prompt_tokens_total": "prompt_tokens_total",
+        "tensorfold:prompt_tokens_cached_total": "cached_tokens_total",
+        "tensorfold:mtp_drafted_total": "draft_tokens_proposed",
+        "tensorfold:mtp_accepted_total": "draft_tokens_accepted",
+    }
+    activity = {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -634,6 +701,13 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
             if len(parts) < 2:
                 continue
             key, val_tok = parts[0], parts[1]
+        if key in activity_map:
+            alias = activity_map[key]
+            if alias in activity or "{" in line or not re.fullmatch(r"[0-9]{1,20}", val_tok):
+                activity[alias] = None
+            else:
+                activity[alias] = int(val_tok)
+            continue
         if key in tf_map:
             bucket, alias = tf_out, tf_map[key]
         elif key in vllm_map:
@@ -646,7 +720,9 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
             continue
         if math.isfinite(val):
             bucket[alias] = bucket.get(alias, 0.0) + val
-    return tf_out if tf_out else vllm_out
+    result = tf_out if tf_out else vllm_out
+    result.update({k: v for k, v in activity.items() if v is not None})
+    return result
 
 
 def resolve_monitor_endpoints(
@@ -1015,13 +1091,14 @@ def has_local_mac_worker() -> bool:
 # =============================================================================
 # Delta Engine & Live Frame Assembly
 # =============================================================================
-# Raw monotonic counters only (excludes prefill-restored us_mac_wall/us_mac_gpu/us_wire_rtt and derived us_overlap_saved)
+# Raw monotonic counters only (excludes prefill-restored us_mac_wall/us_mac_gpu/us_wire_rtt/us_recv_blocked and derived us_overlap_saved)
 _MONO_STAT_KEYS = (
     "window_calls",
     "window_rows",
     "pingpong_calls",
     "us_l0_to_k",
     "us_rtx_upper_only",
+    "us_coord_shared_expert",
     "us_upper_total",
     "us_lm_head",
     "us_dspark",
@@ -1224,7 +1301,12 @@ class MonitorEngine:
                     cur_prefill_bumped = True
                 cur_mw = _num(stats, "us_mac_wall")
                 cur_wr = _num(stats, "us_wire_rtt")
-                if cur_mw < _num(prev_st, "us_mac_wall") or cur_wr < _num(prev_st, "us_wire_rtt"):
+                cur_rb = _num(stats, "us_recv_blocked")
+                if (
+                    cur_mw < _num(prev_st, "us_mac_wall")
+                    or cur_wr < _num(prev_st, "us_wire_rtt")
+                    or cur_rb < _num(prev_st, "us_recv_blocked")
+                ):
                     cur_mac_unwound = True
                 # Retroactively poison any prior non-reset sample whose Mac/wire counters exceed
                 # the current sample (handles both single-tick and multi-tick mid-prefill spikes).
@@ -1234,7 +1316,11 @@ class MonitorEngine:
                         continue
                     if _stats_reset_detected(st_old, stats):
                         break
-                    if _num(st_old, "us_mac_wall") > cur_mw or _num(st_old, "us_wire_rtt") > cur_wr:
+                    if (
+                        _num(st_old, "us_mac_wall") > cur_mw
+                        or _num(st_old, "us_wire_rtt") > cur_wr
+                        or _num(st_old, "us_recv_blocked") > cur_rb
+                    ):
                         s["unwound_spike"] = True
 
         # Maintain a credit-aware monotone generation token counter from (gen_total + gen_running).
@@ -1285,6 +1371,7 @@ class MonitorEngine:
         self._samples.append({
             "t": now_mono,
             "stats": stats,
+            "stats_ok": stats_ok,
             "health": health,
             "metrics": metrics,
             "mono_gen": cur_mono_gen,
@@ -1428,9 +1515,21 @@ class MonitorEngine:
         avg_rows: float | None = None
         avg_rpcs: float | None = None
         l0_ms = rtx_up_ms = wait_ms = lm_dsp_ms = serial_ms = actual_ms = mac_wall_ms = 0.0
+        coord_shared_expert_ms: float | None = None
         rpc_rtt_ms = rpc_gpu_ms = rpc_worker_ms = rpc_wire_ms = 0.0
+        rpc_recv_blocked_ms: float | None = None
         wire_tx_gbps: float | None = None
         wire_rx_gbps: float | None = None
+        schedule_family: str | None = (
+            str(stats.get("schedule_family")).strip() or None
+            if isinstance(stats, dict) and isinstance(stats.get("schedule_family"), str)
+            else None
+        )
+        telemetry_version: int | None = _int_opt(stats, "telemetry_version") if isinstance(stats, dict) else None
+        wi_stats = stats.get("worker_info") if isinstance(stats, dict) and isinstance(stats.get("worker_info"), dict) else None
+        mac_avg_queue_wait_us = _as_float_opt(wi_stats.get("avg_queue_wait_us")) if wi_stats else None
+        mac_avg_inflight_rpcs = _as_float_opt(wi_stats.get("avg_inflight_rpcs")) if wi_stats else None
+        mac_rdma_rtt_us = _as_float_opt(wi_stats.get("rdma_rtt_us")) if wi_stats else None
 
         # Never silently invent remote layer count when total_layers is unknown.
         remote_layers: int | None = None
@@ -1461,6 +1560,7 @@ class MonitorEngine:
             base_mac_unwound = b_st is not None and (
                 _num(stats, "us_mac_wall") < _num(b_st, "us_mac_wall")
                 or _num(stats, "us_wire_rtt") < _num(b_st, "us_wire_rtt")
+                or _num(stats, "us_recv_blocked") < _num(b_st, "us_recv_blocked")
             )
             endpoint_suspect = (b_st is not None) and (cur_prefill_bumped or base_mac_unwound)
             if endpoint_suspect:
@@ -1476,6 +1576,8 @@ class MonitorEngine:
                 div = d_windows * 1000.0  # us -> ms per window
                 l0_ms = _delta("us_l0_to_k") / div
                 rtx_up_ms = _delta("us_rtx_upper_only") / div
+                if "us_coord_shared_expert" in stats:
+                    coord_shared_expert_ms = _delta("us_coord_shared_expert") / div
                 upper_tot_ms = _delta("us_upper_total") / div
                 wait_ms = max(0.0, upper_tot_ms - rtx_up_ms)
                 lm_dsp_ms = (_delta("us_lm_head") + _delta("us_dspark")) / div
@@ -1493,6 +1595,7 @@ class MonitorEngine:
                     avg_rpcs = cm["avg_rpcs"]
                     has_rpc = cm["has_rpc"]
                     rpc_rtt_ms = cm["rpc_rtt_ms"]
+                    rpc_recv_blocked_ms = cm.get("rpc_recv_blocked_ms")
                     rpc_gpu_ms = cm["rpc_gpu_ms"]
                     rpc_worker_ms = cm["rpc_worker_ms"]
                     rpc_wire_ms = cm["rpc_wire_ms"]
@@ -1505,6 +1608,7 @@ class MonitorEngine:
                     speedup_x = None
                     avg_rpcs = None
                     has_rpc = False
+                    rpc_recv_blocked_ms = None
                 else:
                     hidden_ms = _delta("us_overlap_saved") / div
                     mac_wall_ms = _delta("us_mac_wall") / div
@@ -1524,6 +1628,8 @@ class MonitorEngine:
                         if avg_rpcs > 0 and wire_rtt_sum > 0:
                             has_rpc = True
                             rpc_rtt_ms = wire_rtt_sum / avg_rpcs
+                            if "us_recv_blocked" in stats:
+                                rpc_recv_blocked_ms = (_delta("us_recv_blocked") / div) / avg_rpcs
                             rpc_gpu_ms = min(rpc_rtt_ms, mac_gpu_sum / avg_rpcs)
                             rpc_worker_ms = max(0.0, min(rpc_rtt_ms - rpc_gpu_ms, (mac_wall_ms - mac_gpu_sum) / avg_rpcs))
                             rpc_wire_ms = max(0.0, rpc_rtt_ms - rpc_gpu_ms - rpc_worker_ms)
@@ -1536,6 +1642,7 @@ class MonitorEngine:
                             "avg_rpcs": avg_rpcs,
                             "has_rpc": has_rpc,
                             "rpc_rtt_ms": rpc_rtt_ms,
+                            "rpc_recv_blocked_ms": rpc_recv_blocked_ms,
                             "rpc_gpu_ms": rpc_gpu_ms,
                             "rpc_worker_ms": rpc_worker_ms,
                             "rpc_wire_ms": rpc_wire_ms,
@@ -1547,6 +1654,8 @@ class MonitorEngine:
             if avg_rtt_us > 0:
                 has_rpc = True
                 rpc_rtt_ms = avg_rtt_us / 1000.0
+                if "avg_decode_recv_blocked_us" in stats:
+                    rpc_recv_blocked_ms = _num(stats, "avg_decode_recv_blocked_us", 0.0) / 1000.0
                 rpc_gpu_ms = min(rpc_rtt_ms, avg_gpu_us / 1000.0)
                 rpc_worker_ms = 0.0
                 rpc_wire_ms = max(0.0, rpc_rtt_ms - rpc_gpu_ms)
@@ -1906,6 +2015,9 @@ class MonitorEngine:
         idle_secs = (now_mono - self._last_active_mono) if (state == "IDLE" and self._last_active_mono is not None) else None
         frame = MonitorFrame(
             mode="live",
+            gate5=live_gate5(self._samples, base, interval=self.poll_interval_s, concurrency=active_slots,
+                             expected=(self.model_slug, self.model_meta.get("upstream_repo")) if self.model_slug else (),
+                             swap=local_swap if is_rig_mac else None),
             execution_topology=exec_topo,
             model=model_name,
             local_layers=local_layers,
@@ -1951,6 +2063,7 @@ class MonitorEngine:
             avg_rpcs=avg_rpcs,
             l0_to_k_ms=l0_ms,
             rtx_upper_ms=rtx_up_ms,
+            coord_shared_expert_ms=coord_shared_expert_ms,
             exposed_wait_ms=wait_ms,
             lm_dspark_ms=lm_dsp_ms,
             serial_ms=serial_ms,
@@ -1958,11 +2071,17 @@ class MonitorEngine:
             mac_wall_ms=mac_wall_ms,
             has_rpc=has_rpc,
             rpc_rtt_ms=rpc_rtt_ms,
+            rpc_recv_blocked_ms=rpc_recv_blocked_ms,
             rpc_gpu_ms=rpc_gpu_ms,
             rpc_worker_ms=rpc_worker_ms,
             rpc_wire_ms=rpc_wire_ms,
             wire_tx_gbps=wire_tx_gbps,
             wire_rx_gbps=wire_rx_gbps,
+            schedule_family=schedule_family,
+            telemetry_version=telemetry_version,
+            mac_avg_queue_wait_us=mac_avg_queue_wait_us,
+            mac_avg_inflight_rpcs=mac_avg_inflight_rpcs,
+            mac_rdma_rtt_us=mac_rdma_rtt_us,
             residency=residency,
             guards=guards,
             sources=sources,
@@ -1987,6 +2106,7 @@ class MonitorEngine:
             frame.avg_rpcs = prev.avg_rpcs
             frame.l0_to_k_ms = prev.l0_to_k_ms
             frame.rtx_upper_ms = prev.rtx_upper_ms
+            frame.coord_shared_expert_ms = prev.coord_shared_expert_ms
             frame.exposed_wait_ms = prev.exposed_wait_ms
             frame.lm_dspark_ms = prev.lm_dspark_ms
             frame.serial_ms = prev.serial_ms
@@ -1994,6 +2114,7 @@ class MonitorEngine:
             frame.mac_wall_ms = prev.mac_wall_ms
             frame.has_rpc = prev.has_rpc
             frame.rpc_rtt_ms = prev.rpc_rtt_ms
+            frame.rpc_recv_blocked_ms = prev.rpc_recv_blocked_ms
             frame.rpc_gpu_ms = prev.rpc_gpu_ms
             frame.rpc_worker_ms = prev.rpc_worker_ms
             frame.rpc_wire_ms = prev.rpc_wire_ms
@@ -2038,17 +2159,45 @@ def _build_replay_staircase(receipt: dict[str, Any], slots: int = 30) -> tuple[l
     return vals[:slots], phases
 
 
+def _receipt_phases(metrics: dict, telemetry: dict) -> dict:
+    """Prefer the current per-window deltas while accepting legacy receipt telemetry."""
+    phases = metrics.get("concurrency_stats")
+    if phases is None:
+        phases = telemetry.get("concurrency_stats")
+    if phases is None:
+        return {}
+    if not isinstance(phases, dict) or not all(
+        isinstance(key, str) and re.fullmatch(r"c[1-9][0-9]{0,4}", key) and isinstance(value, dict)
+        for key, value in phases.items()
+    ):
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", "Invalid receipt concurrency statistics")
+    return phases
+
+
 def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) -> MonitorFrame:
     """Build a canonical `MonitorFrame` from a committed `hybridafd.benchmark.v1` receipt."""
     p = Path(receipt_path)
     if not p.is_file():
         raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Receipt file not found: {p}")
     try:
-        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec = _read_replay(p)
     except Exception as exc:
         raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Invalid receipt JSON ({p}): {exc}") from exc
+    if isinstance(rec, dict) and isinstance(rec.get("timers"), dict) and "receipt_id" in rec and "phase" in rec:
+        data = gate5_from_bundle(rec)
+        if phase is not None and phase.lower() != rec["phase"]:
+            data = DagOccupancyData(model=data.model, origin=data.origin, issue="missing concurrency point").explain()
+        return MonitorFrame(mode="replay", model=_sanitize_text(data.model) or "—", state="ACTIVE",
+                            activity_badge="DECODE", active_slots=data.concurrency, gate5=data)
     if not isinstance(rec, dict) or not isinstance(rec.get("metrics"), dict):
         raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Receipt missing 'metrics' object: {p}")
+    try:
+        return _receipt_frame(rec, phase)
+    except (AttributeError, ValueError, TypeError, OverflowError, IndexError, KeyError) as exc:
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", "Invalid monitor receipt fields.") from exc
+
+
+def _receipt_frame(rec, phase):
 
     topo = rec.get("topology") or {}
     model_obj = topo.get("model") or {}
@@ -2056,7 +2205,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     nodes = topo.get("nodes") or []
     metrics = rec.get("metrics") or {}
     mem = metrics.get("memory") or {}
-    telem = metrics.get("telemetry") or {}
+    telem = metrics.get("telemetry") if isinstance(metrics.get("telemetry"), dict) else {}
     parity = metrics.get("parity") or {}
 
     model_name = str(model_obj.get("name") or model_obj.get("id") or "deepseek-v41-flash")
@@ -2075,7 +2224,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     drafter_name = _sanitize_text(str(drafter_obj.get("name") or "").replace("Adaptive ", "").strip(), max_len=32) or None
 
     # Pick requested or peak concurrency telemetry phase
-    conc_stats = telem.get("concurrency_stats") or {}
+    conc_stats = _receipt_phases(metrics, telem)
     conc_rows = [r for r in (metrics.get("concurrency") or []) if isinstance(r, dict)]
     selected_c = 1
     selected_tps = _num(metrics.get("c1") or {}, "pooled_tok_s", 0.0)
@@ -2083,7 +2232,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
     st: dict[str, Any] = {}
     st_is_run_avg = False
     if phase and phase.lower() == "c1":
-        st = telem["c1_stats"] if isinstance(telem.get("c1_stats"), dict) else {}
+        st = conc_stats.get("c1") or (telem["c1_stats"] if isinstance(telem.get("c1_stats"), dict) else {})
         selected_c = 1
         prompts = (metrics.get("c1") or {}).get("prompts") or {}
         selected_wall = sum(_num(pr, "wall_s", 0.0) for pr in prompts.values() if isinstance(pr, dict))
@@ -2142,6 +2291,28 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
 
     max_slots = max([selected_c] + [int(r.get("concurrency") or 0) for r in conc_rows]) or 1
     spark_vals, spark_phases = _build_replay_staircase(rec, slots=30)
+
+    if isinstance(st, dict) and "l0_to_k_ms" not in st and "us_l0_to_k" in st and "us_upper_total" in st and _num(st, "window_calls", 0.0) > 0:
+        wc = _num(st, "window_calls", 1.0)
+        ast_fb = metrics.get("afd_stats") if isinstance(metrics.get("afd_stats"), dict) else {}
+        st = {
+            **st,
+            "l0_to_k_ms": _num(st, "us_l0_to_k", 0.0) / (wc * 1000.0),
+            "rtx_upper_only_ms": _num(st, "us_rtx_upper_only", 0.0) / (wc * 1000.0),
+            "upper_total_ms": _num(st, "us_upper_total", 0.0) / (wc * 1000.0),
+            "lm_head_ms": _num(st, "us_lm_head", 0.0) / (wc * 1000.0),
+            "dspark_ms": _num(st, "us_dspark", 0.0) / (wc * 1000.0),
+            "overlap_saved_ms": _num(st, "us_overlap_saved", 0.0) / (wc * 1000.0),
+            "mac_wall_sum_ms": _num(st, "us_mac_wall", 0.0) / (wc * 1000.0),
+            "mac_gpu_sum_ms": _num(st, "us_mac_gpu", 0.0) / (wc * 1000.0),
+            "wire_rtt_sum_ms": _num(st, "us_wire_rtt", 0.0) / (wc * 1000.0),
+            "windows": wc,
+            "avg_rows_per_window": _num(st, "window_rows", wc) / wc,
+            "wire_tx_kib_per_window": _num(st, "wire_bytes_tx", 0.0) / (wc * 1024.0),
+            "wire_rx_kib_per_window": _num(st, "wire_bytes_rx", 0.0) / (wc * 1024.0),
+            "dspark_avg_accepted": st.get("dspark_avg_accepted") if st.get("dspark_avg_accepted") is not None else ast_fb.get("dspark_avg_accepted"),
+            "dspark_block": st.get("dspark_block") if st.get("dspark_block") is not None else ast_fb.get("dspark_block"),
+        }
 
     has_step_timers = isinstance(st, dict) and ("l0_to_k_ms" in st and "upper_total_ms" in st)
     l0_ms = _num(st, "l0_to_k_ms")
@@ -2386,6 +2557,7 @@ def frame_from_receipt(receipt_path: str | Path, *, phase: str | None = None) ->
 
     return MonitorFrame(
         mode="replay",
+        gate5=gate5_from_receipt(rec, phase.lower() if phase else f"c{selected_c}"),
         model=slug_guess,
         local_layers=local_layers,
         total_layers=total_layers,
@@ -2453,7 +2625,7 @@ def replay_frames_from_receipt(receipt_path: str | Path) -> list[tuple[MonitorFr
     p = Path(receipt_path)
     peak = frame_from_receipt(p)
     try:
-        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec = _read_replay(p)
     except Exception:
         return [(peak, 3.0)]
     metrics = rec.get("metrics") if isinstance(rec, dict) else None
@@ -2462,7 +2634,7 @@ def replay_frames_from_receipt(receipt_path: str | Path) -> list[tuple[MonitorFr
 
     seq: list[tuple[MonitorFrame, float]] = [(peak, 3.0)]
     telem = metrics.get("telemetry") if isinstance(metrics.get("telemetry"), dict) else {}
-    conc_stats = telem.get("concurrency_stats") if isinstance(telem.get("concurrency_stats"), dict) else {}
+    conc_stats = _receipt_phases(metrics, telem)
     conc_rows = [r for r in (metrics.get("concurrency") or []) if isinstance(r, dict)]
 
     # Build real measured phase list in ascending concurrency order
@@ -3346,6 +3518,7 @@ def render_monitor_text(
     show_help: bool = False,
     ply_mode: str = "solid",
     view: str = "layers",
+    tab: str = "tape",
     lock: MonitorLockBaseline | None = None,
 ) -> str:
     """Render the Horizon monitor (`quiet`, `spectrum`, `delta`, or `layers`; `92+` cols full, `72–91` tight).
@@ -3354,6 +3527,9 @@ def render_monitor_text(
     `ply_mode="rows"` keeps every rank on its own ¾-height bar for terminals that add line spacing.
     With `color_mode="none"` Metal plies switch to stripes so CUDA and Metal never merge.
     """
+    if tab == "gate5":
+        return render_frame(frame.gate5_data(), width=width, height=height, color_mode=color_mode,
+                            theme=theme, show_help=show_help, view=view)
     w = max(72, int(width))
     v = validate_view(view, default="layers")
     pmode = ply_mode if ply_mode in PLY_MODES else "solid"
@@ -3425,7 +3601,7 @@ def select_peak_hero_receipt(receipts_dir: Path | str) -> tuple[Path | None, flo
         if p.name.startswith("standalone_"):
             continue
         try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec = _read_replay(p)
         except Exception:
             continue
         if not isinstance(rec, dict) or rec.get("schema") != BENCHMARK_SCHEMA:
@@ -3446,10 +3622,13 @@ def render_monitor_svg(
     frame: MonitorFrame,
     *,
     view: str = "layers",
+    tab: str = "tape",
     theme: str = "dark",
     lock: MonitorLockBaseline | None = None,
 ) -> str:
     """Render the Horizon monitor as a crisp pure-vector SVG (block glyphs become paths; text stays text)."""
+    if tab == "gate5":
+        return render_frame(frame.gate5_data(), output_format="svg", theme=theme, view=view)
     v = validate_view(view, default="layers")
     if v in TAPE_VIEWS and _HORIZON_TUI_AVAILABLE:
         cv = layout_monitor_tape_canvas(
@@ -3478,7 +3657,8 @@ def render_monitor_svg(
 class _TerminalSession:
     """Guaranteed terminal state restoration across signals, suspend/resume, and exceptions."""
 
-    def __init__(self, stdin: Any = None, stdout: Any = None) -> None:
+    def __init__(self, stdin: Any = None, stdout: Any = None, *, keys: bool = True) -> None:
+        self.keys = keys
         self.stdin = sys.stdin if stdin is None else stdin
         self.stdout = sys.stdout if stdout is None else stdout
         self._fd: int | None = None
@@ -3559,9 +3739,9 @@ class _TerminalSession:
             self._enter_screen()
             self.resize_pending = True
 
-    def __enter__(self) -> "_TerminalSession":
+    def __enter__(self) -> _TerminalSession:
         try:
-            if termios is not None:
+            if termios is not None and self.keys:
                 self._fd = self.stdin.fileno()
                 self._orig_attrs = termios.tcgetattr(self._fd)
         except Exception:
@@ -3778,6 +3958,109 @@ def _poll_stats_with_fallback(
     return stats, stats_ok, st_err
 
 
+def _run_eval(args, interval, view):
+    """Dispatch before endpoint, lock, worker or live theme detection."""
+    path = args.eval
+    if not path or getattr(args, "replay", None) is not None or getattr(args, "tab", None) == "gate5":
+        raise HybridAFDError("ERR_INVALID_ARGS", "--eval needs a file or - and cannot use --replay or --tab gate5.")
+    if not _HORIZON_TUI_AVAILABLE and (not getattr(args, "json", False) or getattr(args, "render_svg", None)):
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", "The Horizon renderer is unavailable.")
+    tail = EvalTail(path, interval=interval)
+    pipe = path == "-"
+    svg = getattr(args, "render_svg", None)
+    want_json = getattr(args, "json", False)
+    width, height = getattr(args, "width", None), getattr(args, "height", None)
+    interactive = (not any((svg, want_json, getattr(args, "once", False), getattr(args, "no_tui", False)))
+                   and os.environ.get("TERM", "").lower() != "dumb" and sys.stdout.isatty()
+                   and (pipe or sys.stdin.isatty()))
+    if interactive and hasattr(os, "tcgetpgrp"):
+        try:
+            interactive = os.tcgetpgrp(sys.stdout.fileno()) == os.getpgrp()
+        except OSError:
+            pass
+    color = "none"
+    if interactive and not os.environ.get("NO_COLOR"):
+        color = detect_color_mode(sys.stdout, requested=getattr(args, "color", "auto"))
+    theme, _ = detect_theme_with_confidence(sys.stdout, requested=getattr(args, "theme", "auto"), probe_osc11=False)
+    show_help = False
+
+    def draw():
+        size = _raw_terminal_size() if interactive else None
+        return render_frame(tail.state, view=view, color_mode=color, theme=theme, show_help=show_help,
+                            width=width if width is not None else size[0] if size else HORIZON_WIDTH,
+                            height=height if height is not None else size[1] if size else HORIZON_HEIGHT)
+
+    if interactive:
+        tail.state.source = "stdin" if pipe else f"✓ {1/interval:g}Hz"
+        with _TerminalSession(keys=not pipe) as term:
+            deadline = 0.0
+            while not term.stop_requested:
+                now = time.monotonic()
+                if not tail.state.paused and now >= deadline:
+                    if pipe:
+                        try:
+                            ready = select.select([tail.stream], [], [], 0)[0]
+                        except (OSError, ValueError, TypeError):
+                            ready = True
+                        if ready:
+                            tail.poll()
+                        else:
+                            tail.more = False
+                            tail.feed(b"", now)
+                    else:
+                        tail.poll()
+                    deadline = now if tail.more else now + interval
+                term.paint(draw())
+                if tail.state.eof:
+                    break
+                term.resize_pending = False
+                while not term.stop_requested and not term.resize_pending:
+                    remaining = .25 if tail.state.paused else deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if pipe:
+                        term.handle_pending_suspend()
+                        time.sleep(min(remaining, .1))
+                        continue
+                    key = term.read_key(min(remaining, .1))
+                    if not key:
+                        continue
+                    key = key.lower()
+                    if key in ("q", "\x03"):
+                        term.stop_requested = True
+                    elif key == "p":
+                        tail.state.paused = not tail.state.paused
+                    elif key in ("s", "c", "n", "f"):
+                        tail.session.select(key)
+                    elif key == "t":
+                        theme = _next_theme(theme)
+                    elif key == "?":
+                        show_help = not show_help
+                    break
+    else:
+        tail.poll()
+        while tail.more:
+            tail.poll()
+    payload = tail.state.summary()
+    if svg:
+        out = Path(svg)
+        try:
+            if not pipe and out.exists() and out.samefile(path):
+                raise HybridAFDError("ERR_INVALID_ARGS", "The SVG output must differ from the input stream.")
+            text = render_frame(tail.state, output_format="svg", theme=theme)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise HybridAFDError("ERR_CONFIG_NOT_FOUND", "Cannot write the evaluation SVG.") from exc
+        return dict(ok=True, mode="render_svg", output=str(out), bytes=len(text.encode()), frame=payload)
+    if not want_json:
+        if not interactive or tail.state.eof:
+            _safe_write(sys.stdout, draw() + "\n")
+            sys.stdout.flush()
+        payload["_banner_printed"] = True
+    return payload
+
+
 def run_monitor_cmd(args: Any) -> dict[str, Any]:
     """Execute `./hybridafd monitor` (live 2 Hz TUI, --once, --json, --replay, or --render-svg)."""
     replay_path = getattr(args, "replay", None)
@@ -3787,8 +4070,6 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
     no_tui = bool(getattr(args, "no_tui", False))
     raw_view = getattr(args, "view", None)
     explicit_view = validate_view(raw_view, default="layers") if raw_view is not None else None
-    lock_raw = getattr(args, "lock", None)
-    lock_baseline = load_monitor_lock_baseline(lock_raw) if (lock_raw and load_monitor_lock_baseline is not None) else None
     window_s = int(getattr(args, "window", 3) or 3)
     if window_s not in WINDOW_CHOICES:
         raise HybridAFDError("ERR_INVALID_ARGS", f"--window must be one of {WINDOW_CHOICES} (got {window_s}).")
@@ -3799,6 +4080,13 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             "ERR_INVALID_ARGS",
             f"--interval must be between {MIN_POLL_INTERVAL} and {MAX_POLL_INTERVAL} seconds (got {raw_interval}).",
         )
+    if getattr(args, "eval", None) is not None:
+        return _run_eval(args, poll_interval_s, explicit_view or "layers")
+    tab = getattr(args, "tab", None) or "tape"
+    if tab not in ("gate5", "tape") or (tab == "gate5" and not _HORIZON_TUI_AVAILABLE):
+        raise HybridAFDError("ERR_INVALID_ARGS", "Unknown or unavailable monitor tab.")
+    lock_raw = getattr(args, "lock", None)
+    lock_baseline = load_monitor_lock_baseline(lock_raw) if (lock_raw and load_monitor_lock_baseline is not None) else None
     width_opt = getattr(args, "width", None)
     height_opt = getattr(args, "height", None)
     color_req = str(getattr(args, "color", "auto") or "auto")
@@ -3825,7 +4113,15 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
     # pressing `v` cycles cleanly through layers -> spectrum -> quiet -> delta.
     cur_view = explicit_view if explicit_view is not None else "layers"
     # One-shot prints are never cut to the terminal height; only an explicit --height compacts them.
-    once_height = _detect_height(height_opt) if height_opt is not None else None
+    def _width():
+        return width_opt if tab == "gate5" and width_opt is not None else _detect_width(width_opt)
+
+    def _height():
+        return height_opt if tab == "gate5" and height_opt is not None else _detect_height(height_opt)
+
+    once_height = _height() if height_opt is not None else None
+    if tab == "gate5" and (no_tui or is_dumb or not is_tty or os.environ.get("NO_COLOR")):
+        color_req = "none"
 
     def _resolve_tui_theme(cmode: str) -> str:
         # Skip live OSC 11 probing on non-interactive/--once runs (never leak replies into shell input).
@@ -3843,34 +4139,39 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                 return _render_too_small(raw_sz[0], raw_sz[1], cmode, theme)
         return render_monitor_text(
             frm,
-            width=_detect_width(width_opt),
-            height=_detect_height(height_opt),
+            width=_width(),
+            height=_height(),
             color_mode=cmode,
             theme=theme,
             show_help=show_help,
             ply_mode=pmode,
             view=view_name,
-            lock=lock_baseline,
+            tab=tab, lock=lock_baseline,
         )
 
     # 1. Zero-hardware --replay mode
     if replay_path:
         frame = frame_from_receipt(replay_path)
+        expected_model = getattr(args, "model", None)
+        if frame.gate5 and expected_model:
+            frame.gate5 = frame.gate5.for_model(expected_model)
         if render_svg_path:
             svg_out = Path(render_svg_path)
+            if svg_out.exists() and svg_out.samefile(replay_path):
+                raise HybridAFDError("ERR_INVALID_ARGS", "The SVG output must differ from the input receipt.")
             svg_out.parent.mkdir(parents=True, exist_ok=True)
             svg_view = explicit_view or "layers"
-            svg_text = render_monitor_svg(frame, view=svg_view, lock=lock_baseline)
+            svg_text = render_monitor_svg(frame, view=svg_view, tab=tab, lock=lock_baseline, theme=theme_req if tab == "gate5" and theme_req == "light" else "dark")
             svg_out.write_text(svg_text, encoding="utf-8")
             return {
                 "ok": True,
                 "mode": "render_svg",
                 "output": str(svg_out),
                 "bytes": len(svg_text.encode("utf-8")),
-                "frame": frame.to_dict(),
+                "frame": frame.to_dict(tab),
             }
         if want_json:
-            return {"ok": True, **frame.to_dict()}
+            return {"ok": True, **frame.to_dict(tab)}
         cmode = detect_color_mode(sys.stdout, requested=color_req)
         if not interactive:
             resolved_theme = _resolve_tui_theme(cmode)
@@ -3878,19 +4179,23 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                 sys.stdout,
                 render_monitor_text(
                     frame,
-                    width=_detect_width(width_opt),
+                    width=_width(),
                     height=once_height,
                     color_mode=cmode,
                     theme=resolved_theme,
                     ply_mode=ply_mode,
                     view=cur_view,
-                    lock=lock_baseline,
+                    tab=tab, lock=lock_baseline,
                 ) + "\n",
             )
             sys.stdout.flush()
-            return {"ok": True, "_banner_printed": True, **frame.to_dict()}
+            return {"ok": True, "_banner_printed": True, **frame.to_dict(tab)}
         # Interactive replay preview cycling real measured phases (q quit, p pause, v view, r rows, t theme, ? keys)
         replay_seq = replay_frames_from_receipt(replay_path)
+        if expected_model:
+            for item, _ in replay_seq:
+                if item.gate5:
+                    item.gate5 = item.gate5.for_model(expected_model)
         phase_idx = 0
         show_help = False
         paused = False
@@ -3919,6 +4224,9 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                         if not paused:
                             phase_deadline = time.monotonic() + cur_hold
                         break
+                    if key in ("g", "G") and _HORIZON_TUI_AVAILABLE:
+                        tab = "gate5" if tab == "tape" else "tape"
+                        break
                     if key in ("v", "V"):
                         cur_view = next_view(cur_view)
                         break
@@ -3935,7 +4243,7 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                     if key == "?":
                         show_help = not show_help
                         break
-        return {"ok": True, "_banner_printed": True, **frame.to_dict()}
+        return {"ok": True, "_banner_printed": True, **frame.to_dict(tab)}
 
     # 2. Live telemetry mode
     api_health_url, api_metrics_url, stats_url, api_p, stats_p = resolve_monitor_endpoints(
@@ -4029,13 +4337,21 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             stats_err=st_err,
         )
 
+    def _snapshot():
+        if tab == "tape":
+            return _poll_once(once_mode=True)
+        # A lifetime sample cannot establish a decode delta.
+        _poll_once()
+        time.sleep(poll_interval_s)
+        return _poll_once()
+
     try:
         if render_svg_path:
-            frame = _poll_once(once_mode=True)
+            frame = _snapshot()
             svg_out = Path(render_svg_path)
             svg_out.parent.mkdir(parents=True, exist_ok=True)
             svg_view = explicit_view or "layers"
-            svg_text = render_monitor_svg(frame, view=svg_view, lock=lock_baseline)
+            svg_text = render_monitor_svg(frame, view=svg_view, tab=tab, lock=lock_baseline, theme=theme_req if tab == "gate5" and theme_req == "light" else "dark")
             svg_out.write_text(svg_text, encoding="utf-8")
             return {
                 "ok": True,
@@ -4044,30 +4360,30 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                 "bytes": len(svg_text.encode("utf-8")),
                 "api_port": api_p,
                 "stats_port": stats_p,
-                "frame": frame.to_dict(),
+                "frame": frame.to_dict(tab),
             }
         if want_json:
-            frame = _poll_once(once_mode=True)
-            return {"ok": True, "api_port": api_p, "stats_port": stats_p, **frame.to_dict()}
+            frame = _snapshot()
+            return {"ok": True, "api_port": api_p, "stats_port": stats_p, **frame.to_dict(tab)}
         cmode = detect_color_mode(sys.stdout, requested=color_req)
         if not interactive:
             resolved_theme = _resolve_tui_theme(cmode)
-            frame = _poll_once(once_mode=True)
+            frame = _snapshot()
             _safe_write(
                 sys.stdout,
                 render_monitor_text(
                     frame,
-                    width=_detect_width(width_opt),
+                    width=_width(),
                     height=once_height,
                     color_mode=cmode,
                     theme=resolved_theme,
                     ply_mode=ply_mode,
                     view=cur_view,
-                    lock=lock_baseline,
+                    tab=tab, lock=lock_baseline,
                 ) + "\n",
             )
             sys.stdout.flush()
-            return {"ok": True, "_banner_printed": True, "api_port": api_p, "stats_port": stats_p, **frame.to_dict()}
+            return {"ok": True, "_banner_printed": True, "api_port": api_p, "stats_port": stats_p, **frame.to_dict(tab)}
 
         # Interactive 2 Hz (default) TUI loop
         paused = False
@@ -4100,6 +4416,9 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
                         if not paused:
                             next_poll = min(next_poll, time.monotonic() + MIN_POLL_INTERVAL)
                         break
+                    if key in ("g", "G") and _HORIZON_TUI_AVAILABLE:
+                        tab = "gate5" if tab == "tape" else "tape"
+                        break
                     if key in ("v", "V"):
                         cur_view = next_view(cur_view)
                         break
@@ -4123,7 +4442,7 @@ def run_monitor_cmd(args: Any) -> dict[str, Any]:
             "_banner_printed": True,
             "api_port": api_p,
             "stats_port": stats_p,
-            **(last_frame.to_dict() if last_frame is not None else {}),
+            **(last_frame.to_dict(tab) if last_frame is not None else {}),
         }
     finally:
         for wc in worker_clients:

@@ -10,6 +10,7 @@ const cuda = @import("cuda");
 const common = @import("afd_common");
 const afd_moe_fatbin = @import("afd_moe_fatbin");
 const wire = common.afd_client;
+const afd3 = common.afd3_session;
 const stats_http = common.stats_http;
 const cfg = @import("config.zig");
 const policy = @import("afd_policy.zig");
@@ -21,12 +22,30 @@ pub const configuredLocalMask = policy.configuredLocalMask;
 pub const isLocalLayer = policy.isLocalLayer;
 
 pub var global_stats: GlobalStats = GlobalStats.initWithDefaults(.{
+    .quant_mode = wire.AFD_QUANT_FP8B128,
     .local_layers = policy.TOTAL_LAYERS,
     .port = wire.AFD_DEFAULT_PORT,
     .prefill_compress_enabled = false,
 });
 
-var active_slot: wire.Afd3SessionSlot = .{};
+var active_slot: afd3.Afd3SessionSlot = .{};
+
+fn glm53Spec() common.expert_contract.ContractSpec {
+    return .{
+        .architecture = common.expert_contract.arch_bias_moe,
+        .routing_revision = common.expert_contract.arch_bias_moe,
+        .vocabulary = 154880,
+        .routed_scale_bits = @bitCast(@as(f32, 2.5)),
+        .allowed_layers = ((@as(u128, 1) << 45) - 1) & ~@as(u128, 7),
+        .num_experts = 288,
+        .router_prefix_fmt = "model.language_model.layers.{d}.mlp.gate.",
+        .has_bias = true,
+    };
+}
+
+fn glm53SupportedPair(local: u32, peer: u32) bool {
+    return local == wire.AFD_QUANT_FP8B128 and peer == wire.AFD_QUANT_NVFP4;
+}
 
 const STATS_SPEC: stats_http.StatsFormatSpec = .{
     .style = .standard,
@@ -59,7 +78,7 @@ pub fn resetStats() void {
 
 /// Pinned host staging + AFD3 session + `tf_afd_add_bf16_f32` combine kernel for GLM-5.3-Flash remote layers `[K..44]`.
 pub const AfdState = struct {
-    sess: *wire.Afd3Session,
+    sess: *afd3.Afd3Session,
     d: *const cuda.Driver,
     ops_mod: cuda.Module,
     add_bf16_f32: cuda.Function,
@@ -73,12 +92,44 @@ pub const AfdState = struct {
     topk: usize,
     max_rows: usize,
 
-    pub fn initIfEnabled(gpa: std.mem.Allocator, d: *const cuda.Driver, c: cfg.Config, rank: usize, max_rows: usize) !?*AfdState {
+    pub fn initIfEnabled(gpa: std.mem.Allocator, d: *const cuda.Driver, c: cfg.Config, rank: usize, max_rows: usize, io: std.Io, checkpoint: []const u8, config_text: []const u8, raw_fp8: bool) !?*AfdState {
         if (rank != 0) return null;
         const total_layers: usize = c.layers;
-        const local_mask = policy.configuredLocalMask(total_layers) orelse return null;
+        const requested = try wire.resolveRemoteQuantFromEnv(wire.AFD_QUANT_FP8B128);
+        const local_mask = policy.configuredLocalMask(total_layers) orelse {
+            if (requested.dual_quant) return error.DualQuantRequiresRemoteLayers;
+            return null;
+        };
         const remote_mask = policy.remoteMaskFromLocal(total_layers, local_mask);
-        const sess = (try wire.Afd3Session.openFromEnv(gpa, .{
+        // This adapter executes the original FP8-B128 CUDA expert path. A
+        // converted or mixed local checkpoint cannot advertise that format.
+        if (!raw_fp8 and remote_mask != 0) return error.UnsupportedLocalExpertFormat;
+        const ec = common.expert_contract;
+        var bound_verifier: ?ec.BoundVerifier = null;
+        if (requested.dual_quant) {
+            if (remote_mask == 0) return error.DualQuantRequiresRemoteLayers;
+            if (!glm53SupportedPair(wire.AFD_QUANT_FP8B128, requested.expected_remote_quant))
+                return error.UnsupportedDualQuantPair;
+            const spec = glm53Spec();
+            var ck = try @import("core").Checkpoint.openModel(gpa, io, checkpoint);
+            defer ck.close();
+            const ev = try ec.coordinatorWithSpec(gpa, io, checkpoint, config_text, &ck, spec, wire.AFD_QUANT_FP8B128, remote_mask);
+            bound_verifier = .{
+                .local = ev,
+                .spec = spec,
+                .pair_fn = glm53SupportedPair,
+            };
+        }
+        const verifier_opt: ?wire.ContractVerifier = if (bound_verifier != null)
+            .{ .ctx = &bound_verifier.?, .verify_fn = ec.BoundVerifier.verifyPeerBytes }
+        else
+            null;
+        const sess = (try afd3.Afd3Session.openFromEnv(gpa, .{
+            .contract_verifier = verifier_opt,
+            .dual_quant_admitted = bound_verifier != null,
+            .inter = c.moe_inter,
+            .experts = c.experts,
+            .local_quant = wire.AFD_QUANT_FP8B128,
             .tag = "glm53-afd",
             .hidden = c.hidden,
             .topk = c.topk,
@@ -86,6 +137,7 @@ pub const AfdState = struct {
             .local_mask = local_mask,
             .remote_mask = remote_mask,
             .wts_prescaled = true, // `tf_glm_topk` already applies `routed_scale = 2.5`
+            .default_pingpong_min_rows = common.afd_pipeline.DEFAULT_AFD3_PINGPONG_MIN_ROWS,
         }, &global_stats)) orelse return null;
         errdefer sess.deinit(&global_stats);
 

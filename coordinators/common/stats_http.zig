@@ -171,10 +171,21 @@ pub fn routeAfdPath(path: []const u8) AfdRoute {
     return .not_found;
 }
 
+pub const SCHEDULE_FAMILY_STAGGERED_CABI: []const u8 = "staggered_2mb_cabi";
+pub const SCHEDULE_FAMILY_TWO_LANE: []const u8 = "two_lane_intra_layer";
+/// Uncensored telemetry distinguishes separated shared-expert,
+/// excluded hidden mb0 lm_head, uncensored recv-blocked, and schedule_family telemetry
+/// from legacy v0.3.0 receipts (`telemetry_version` absent / 1).
+pub const TELEMETRY_VERSION: u32 = 2;
+
 pub const CAbiStatsMeta = struct {
     model_type: []const u8,
+    model_name: ?[]const u8 = null,
+    total_layers: u32 = 0,
     link_topology: []const u8,
+    schedule_family: []const u8 = SCHEDULE_FAMILY_STAGGERED_CABI,
     fp8_env_on: bool = false,
+    drafter_label: []const u8 = "dspark",
     dspark_block: u32 = 0,
     dspark_policy: []const u8 = "adaptive",
     dspark_proposals: u64 = 0,
@@ -182,31 +193,74 @@ pub const CAbiStatsMeta = struct {
     dspark_last_k: u32 = 0,
     dspark_rounds: u64 = 0,
     dspark_sum_acc: u64 = 0,
+    worker_info_json: ?[]const u8 = null,
 };
+
+fn quantName(id: u32) []const u8 {
+    return switch (id) {
+        0 => "mxfp4",
+        1 => "nvfp4",
+        2 => "fp8",
+        3 => "bf16",
+        else => "unknown",
+    };
+}
+
+fn quantFields(buf: *[192]u8, local: u32, remote: u32) []const u8 {
+    const dual = local != remote;
+    return std.fmt.bufPrint(buf, "\"quant\":\"{s}\",\"local_quant\":\"{s}\",\"remote_quant\":\"{s}\",\"dual_quant\":{},\"experimental\":{}", .{
+        quantName(local), quantName(local), quantName(remote), dual, dual,
+    }) catch unreachable;
+}
 
 /// Format C-ABI engine health counters + adaptive drafter telemetry into `body_buf`.
 /// Accepts any `*const AfdHealthInfo` struct matching `cuda/afd_engine_api.h`.
 pub fn formatCAbiStatsJson(body_buf: []u8, hi: anytype, meta: CAbiStatsMeta) []const u8 {
+    const HealthT = @TypeOf(hi.*);
     const wdiv: f64 = if (hi.window_calls > 0) @floatFromInt(hi.window_calls) else 1.0;
     const avg_rtt: f64 = @as(f64, @floatFromInt(hi.us_wire_rtt)) / wdiv;
     const avg_gpu: f64 = @as(f64, @floatFromInt(hi.us_mac_gpu)) / wdiv;
+    const us_shared: u64 = if (@hasField(HealthT, "us_coord_shared_expert")) hi.us_coord_shared_expert else 0;
+    const us_recv_blk: u64 = if (@hasField(HealthT, "us_recv_blocked")) hi.us_recv_blocked else 0;
+    const wrb: [5]u64 = if (@hasField(HealthT, "window_row_buckets")) hi.window_row_buckets else .{ 0, 0, 0, 0, 0 };
     const fp8_on = meta.fp8_env_on or (hi.fp8_wire_calls > 0);
+
+    var quant_buf: [192]u8 = undefined;
+    const quant_id = if (@hasField(HealthT, "fp4_mode")) hi.fp4_mode else 0;
+    const quant_part = quantFields(&quant_buf, quant_id, quant_id);
+    var opt_hdr_buf: [512]u8 = undefined;
+    var opt_hdr_len: usize = 0;
+    {
+        const s = std.fmt.bufPrint(opt_hdr_buf[opt_hdr_len..], "\"telemetry_version\":{d},{s},", .{ TELEMETRY_VERSION, quant_part }) catch unreachable;
+        opt_hdr_len += s.len;
+    }
+    if (meta.model_name) |mn| {
+        const s = std.fmt.bufPrint(opt_hdr_buf[opt_hdr_len..], "\"model\":\"{s}\",", .{mn}) catch "";
+        opt_hdr_len += s.len;
+    }
+    if (meta.total_layers > 0) {
+        const s = std.fmt.bufPrint(opt_hdr_buf[opt_hdr_len..], "\"total_layers\":{d},", .{meta.total_layers}) catch "";
+        opt_hdr_len += s.len;
+    }
+    const opt_hdr = opt_hdr_buf[0..opt_hdr_len];
+
     const p1 = std.fmt.bufPrint(
         body_buf,
         "{{" ++
-            "\"ok\":{d},\"stats_schema\":2,\"model_type\":\"{s}\",\"local_layers\":{d},\"max_slots\":{d},\"max_context\":{d}," ++
+            "\"ok\":{d},\"stats_schema\":2,\"schedule_family\":\"{s}\",\"model_type\":\"{s}\",{s}\"local_layers\":{d},\"max_slots\":{d},\"max_context\":{d}," ++
             "\"transport\":{d},\"pingpong\":{d},\"intra_pingpong\":{d},\"active_snapshots\":{d}," ++
             "\"gpu_alloc_bytes\":[{d},{d}],\"gpu_vram_used_bytes\":[{d},{d}]," ++
             "\"gpu_vram_peak_bytes\":[{d},{d}],\"gpu_vram_total_bytes\":[{d},{d}]," ++
             "\"host_rss_bytes\":{d},\"host_hwm_bytes\":{d},\"engram_bytes\":{d},\"snapshot_bytes\":{d}," ++
             "\"mac_worker_pid\":{d},\"mac_start_layer\":{d},\"mac_simulate_256gb\":{d},",
         .{
-            hi.ok,                      meta.model_type,           hi.local_layers,           hi.max_slots,
-            hi.max_context,             hi.transport,              hi.pingpong,               hi.intra_pingpong,
-            hi.active_snapshots,        hi.gpu_alloc_bytes[0],     hi.gpu_alloc_bytes[1],     hi.gpu_vram_used_bytes[0],
-            hi.gpu_vram_used_bytes[1],  hi.gpu_vram_peak_bytes[0], hi.gpu_vram_peak_bytes[1], hi.gpu_vram_total_bytes[0],
-            hi.gpu_vram_total_bytes[1], hi.host_rss_bytes,         hi.host_hwm_bytes,         hi.engram_bytes,
-            hi.snapshot_bytes,          hi.mac_worker_pid,         hi.mac_start_layer,        hi.mac_simulate_256gb,
+            hi.ok,                     meta.schedule_family,       meta.model_type,            opt_hdr,
+            hi.local_layers,           hi.max_slots,               hi.max_context,             hi.transport,
+            hi.pingpong,               hi.intra_pingpong,          hi.active_snapshots,        hi.gpu_alloc_bytes[0],
+            hi.gpu_alloc_bytes[1],     hi.gpu_vram_used_bytes[0],  hi.gpu_vram_used_bytes[1],  hi.gpu_vram_peak_bytes[0],
+            hi.gpu_vram_peak_bytes[1], hi.gpu_vram_total_bytes[0], hi.gpu_vram_total_bytes[1], hi.host_rss_bytes,
+            hi.host_hwm_bytes,         hi.engram_bytes,            hi.snapshot_bytes,          hi.mac_worker_pid,
+            hi.mac_start_layer,        hi.mac_simulate_256gb,
         },
     ) catch return "{\"ok\":0}\n";
     const dp_avg_k: f64 = if (meta.dspark_proposals > 0)
@@ -225,33 +279,57 @@ pub fn formatCAbiStatsJson(body_buf: []u8, hi: anytype, meta: CAbiStatsMeta) []c
             "\"window_calls\":{d},\"window_rows\":{d},\"pingpong_calls\":{d}," ++
             "\"prefill_calls\":{d},\"dspark_calls\":{d}," ++
             "\"us_engram\":{d},\"us_l0_to_k\":{d},\"us_upper_total\":{d},\"us_rtx_upper_only\":{d}," ++
-            "\"us_mac_gpu\":{d},\"us_mac_wall\":{d},\"us_wire_rtt\":{d},\"us_lm_head\":{d},\"us_dspark\":{d}," ++
-            "\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1}," ++
-            "\"us_prefill_lower\":{d},\"us_prefill_upper_rtx\":{d},\"us_prefill_mac_rpc\":{d}," ++
-            "\"wire_bytes_tx\":{d},\"wire_bytes_rx\":{d}," ++
-            "\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},\"us_overlap_saved\":{d},\"overlap_hidden_ratio\":{d:.4},",
+            "\"us_coord_shared_expert\":{d},\"us_mac_gpu\":{d},\"us_mac_wall\":{d},\"us_wire_rtt\":{d}," ++
+            "\"us_recv_blocked\":{d},\"us_lm_head\":{d},\"us_dspark\":{d}," ++
+            "\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1},",
         .{
             hi.mac_metal_active_bytes,  hi.mac_metal_peak_bytes, hi.mac_metal_limit_bytes,
             hi.mac_phys_cur_bytes,      hi.mac_phys_peak_bytes,  hi.mac_reserve_overflows,
             hi.mac_max_mid_pass_growth, hi.window_calls,         hi.window_rows,
             hi.pingpong_calls,          hi.prefill_calls,        hi.dspark_calls,
             hi.us_engram,               hi.us_l0_to_k,           hi.us_upper_total,
-            hi.us_rtx_upper_only,       hi.us_mac_gpu,           hi.us_mac_wall,
-            hi.us_wire_rtt,             hi.us_lm_head,           hi.us_dspark,
-            avg_rtt,                    avg_gpu,                 hi.us_prefill_lower,
-            hi.us_prefill_upper_rtx,    hi.us_prefill_mac_rpc,   hi.wire_bytes_tx,
-            hi.wire_bytes_rx,           fp8_on,                  hi.fp8_wire_calls,
-            hi.us_overlap_saved,        hi.overlap_hidden_ratio,
+            hi.us_rtx_upper_only,       us_shared,               hi.us_mac_gpu,
+            hi.us_mac_wall,             hi.us_wire_rtt,          us_recv_blk,
+            hi.us_lm_head,              hi.us_dspark,            avg_rtt,
+            avg_gpu,
         },
     ) catch return "{\"ok\":0}\n";
+    const drafter_active = meta.dspark_block > 0;
+    const drafter_mode_str: []const u8 = if (drafter_active) meta.drafter_label else "none";
+    var acc_rate_buf: [32]u8 = undefined;
+    const acc_rate_json: []const u8 = if (drafter_active and meta.dspark_rounds > 0 and meta.dspark_sum_k > 0)
+        (std.fmt.bufPrint(&acc_rate_buf, "{d:.4}", .{std.math.clamp(@as(f64, @floatFromInt(meta.dspark_sum_acc)) / @as(f64, @floatFromInt(meta.dspark_sum_k)), 0.0, 1.0)}) catch "null")
+    else
+        "null";
+    var wi_part_buf: [512]u8 = undefined;
+    const wi_part: []const u8 = if (meta.worker_info_json) |wj|
+        (std.fmt.bufPrint(&wi_part_buf, ",\"worker_info\":{s}", .{wj}) catch "")
+    else
+        "";
+    var wrb_buf: [192]u8 = undefined;
+    const wrb_json = std.fmt.bufPrint(
+        &wrb_buf,
+        "{{\"b1\":{d},\"b2_3\":{d},\"b4_7\":{d},\"b8_15\":{d},\"b16p\":{d}}}",
+        .{ wrb[0], wrb[1], wrb[2], wrb[3], wrb[4] },
+    ) catch "{\"b1\":0,\"b2_3\":0,\"b4_7\":0,\"b8_15\":0,\"b16p\":0}";
     const p3 = std.fmt.bufPrint(
         body_buf[p1.len + p2.len ..],
-        "\"link_topology\":\"{s}\",\"dspark_block\":{d},\"dspark_policy\":\"{s}\"," ++
-            "\"dspark_avg_target_k\":{d:.2},\"dspark_last_target_k\":{d},\"dspark_avg_accepted\":{d:.2}" ++
+        "\"us_prefill_lower\":{d},\"us_prefill_upper_rtx\":{d},\"us_prefill_mac_rpc\":{d}," ++
+            "\"wire_bytes_tx\":{d},\"wire_bytes_rx\":{d}," ++
+            "\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},\"us_overlap_saved\":{d},\"overlap_hidden_ratio\":{d:.4}," ++
+            "\"link_topology\":\"{s}\",\"dspark_block\":{d},\"dspark_policy\":\"{s}\"," ++
+            "\"dspark_avg_target_k\":{d:.2},\"dspark_last_target_k\":{d},\"dspark_avg_accepted\":{d:.2}," ++
+            "\"gpu_power_w\":null,\"gpu_throttle_reasons\":null," ++
+            "\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"window_row_buckets\":{s}{s}" ++
             "}}\n",
         .{
-            meta.link_topology, meta.dspark_block,  meta.dspark_policy,
-            dp_avg_k,           meta.dspark_last_k, dp_avg_acc,
+            hi.us_prefill_lower, hi.us_prefill_upper_rtx, hi.us_prefill_mac_rpc,
+            hi.wire_bytes_tx,    hi.wire_bytes_rx,        fp8_on,
+            hi.fp8_wire_calls,   hi.us_overlap_saved,     hi.overlap_hidden_ratio,
+            meta.link_topology,  meta.dspark_block,       meta.dspark_policy,
+            dp_avg_k,            meta.dspark_last_k,      dp_avg_acc,
+            drafter_mode_str,    acc_rate_json,           wrb_json,
+            wi_part,
         },
     ) catch return "{\"ok\":0}\n";
     return body_buf[0 .. p1.len + p2.len + p3.len];
@@ -288,15 +366,18 @@ fn writeAllFd(fd: c_int, data: []const u8) void {
 // ============================================================================
 
 const CuMemGetInfoFn = *const fn (*usize, *usize) callconv(.c) c_int;
-var cached_cu_mem_info_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=ready, 2=unavailable
+var cached_cu_mem_info_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=ready, 2=unavailable, 3=loading
 var cached_cu_mem_info_fn: ?CuMemGetInfoFn = null;
 
 /// Query current GPU VRAM used bytes via `libcuda.so.1` on Linux; returns 0 on macOS or without CUDA.
 pub fn queryGpuVramUsedBytes() u64 {
     if (comptime builtin.os.tag != .linux) return 0;
     const st = cached_cu_mem_info_state.load(.acquire);
-    if (st == 2) return 0;
+    if (st == 2 or st == 3) return 0;
     if (st == 0) {
+        // Only one caller publishes the non-atomic function pointer. A racing
+        // HTTP reader can return the previous peak until the next poll.
+        if (cached_cu_mem_info_state.cmpxchgStrong(0, 3, .acq_rel, .acquire) != null) return 0;
         if (std.DynLib.open("libcuda.so.1")) |lib_val| {
             var lib = lib_val;
             if (lib.lookup(CuMemGetInfoFn, "cuMemGetInfo_v2")) |f| {
@@ -383,6 +464,8 @@ pub const GlobalStats = struct {
     remote_layers: std.atomic.Value(u32) = .init(0),
     start_layer: std.atomic.Value(u32) = .init(0),
     quant_mode: std.atomic.Value(u32) = .init(0),
+    remote_quant_mode: std.atomic.Value(u32) = .init(0xFFFF_FFFF),
+    dual_quant: std.atomic.Value(bool) = .init(false),
     execution_topology: std.atomic.Value(u32) = .init(0), // 0=split, 1=standalone_gpu, 2=standalone_mac
     active_drafter: std.atomic.Value(u32) = .init(0), // 0=none, 1=mtp1, 2=dflash2
     ple_mode: std.atomic.Value(u32) = .init(0), // 0=rtx_ram, 1=nvme
@@ -397,9 +480,9 @@ pub const GlobalStats = struct {
 
     total_net_us: std.atomic.Value(u64) = .init(0),
     total_wire_rtt_us: std.atomic.Value(u64) = .init(0),
+    total_recv_blocked_us: std.atomic.Value(u64) = .init(0),
     total_mac_gpu_us: std.atomic.Value(u64) = .init(0),
     total_mac_wall_us: std.atomic.Value(u64) = .init(0),
-    total_overlap_saved_us: std.atomic.Value(u64) = .init(0),
     total_prefill_rtt_us: std.atomic.Value(u64) = .init(0),
     total_prefill_mac_gpu_us: std.atomic.Value(u64) = .init(0),
     total_prefill_mac_wall_us: std.atomic.Value(u64) = .init(0),
@@ -454,6 +537,9 @@ pub const GlobalStats = struct {
     worker_mac_wired_gib_x1000: std.atomic.Value(i64) = .init(-1),
     worker_wired_limit_mb: std.atomic.Value(i64) = .init(-1),
     worker_low_power_mode: std.atomic.Value(i32) = .init(-1),
+    worker_avg_queue_wait_us_x100: std.atomic.Value(i64) = .init(-1),
+    worker_avg_inflight_rpcs_x100: std.atomic.Value(i64) = .init(-1),
+    worker_rdma_rtt_us_x100: std.atomic.Value(i64) = .init(-1),
     worker_tuning_sha_buf: [64]u8 = @splat(0),
     worker_tuning_sha_len: std.atomic.Value(usize) = .init(0),
 
@@ -568,7 +654,10 @@ pub const GlobalStats = struct {
         mac_gpu_us: u32,
         mac_wall_us: u32,
     ) void {
-        _ = self.rpc_calls.fetchAdd(1, .acq_rel);
+        // CUDA contexts are thread-local. HTTP stats pollers need not have a
+        // context, so refresh the startup sample on the actual compute path.
+        const index = self.rpc_calls.fetchAdd(1, .acq_rel);
+        if (index % 2048 == 0) _ = self.sampleGpuVramPeak();
         _ = self.rpc_rows.fetchAdd(n_rows, .acq_rel);
         _ = self.total_net_us.fetchAdd(net_us, .acq_rel);
         if (is_prefill) {
@@ -599,9 +688,9 @@ pub const GlobalStats = struct {
         self.fp8_wire_calls.store(0, .release);
         self.total_net_us.store(0, .release);
         self.total_wire_rtt_us.store(0, .release);
+        self.total_recv_blocked_us.store(0, .release);
         self.total_mac_gpu_us.store(0, .release);
         self.total_mac_wall_us.store(0, .release);
-        self.total_overlap_saved_us.store(0, .release);
         self.total_prefill_rtt_us.store(0, .release);
         self.total_prefill_mac_gpu_us.store(0, .release);
         self.total_prefill_mac_wall_us.store(0, .release);
@@ -637,6 +726,7 @@ pub const StatsStyle = enum {
 
 pub const StatsFormatSpec = struct {
     style: StatsStyle = .standard,
+    schedule_family: []const u8 = SCHEDULE_FAMILY_TWO_LANE,
     model_name: []const u8 = "",
     family_name: []const u8 = "",
     drafter_label: []const u8 = "none",
@@ -651,6 +741,17 @@ fn bucketAvg(sum: u64, cnt: u64) f64 {
     return if (cnt > 0) @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(cnt)) else 0.0;
 }
 
+pub const WorkerInfoExtra = struct {
+    avg_queue_wait_us_x100: i64 = -1,
+    avg_inflight_rpcs_x100: i64 = -1,
+    rdma_rtt_us_x100: i64 = -1,
+};
+
+fn formatOptionalX100(buf: []u8, raw: i64) []const u8 {
+    if (raw < 0) return "null";
+    return std.fmt.bufPrint(buf, "{d:.2}", .{@as(f64, @floatFromInt(raw)) / 100.0}) catch "null";
+}
+
 /// Format the canonical `worker_info` JSON object used across all `/afd_stats` serializers.
 pub fn formatWorkerInfoJson(
     buf: []u8,
@@ -660,21 +761,64 @@ pub fn formatWorkerInfoJson(
     wired_limit_mb: i64,
     tuning_sha: []const u8,
 ) []const u8 {
+    return formatWorkerInfoJsonEx(buf, mac_wired_gib, swap_used_mb_x100, low_power_mode, wired_limit_mb, tuning_sha, .{});
+}
+
+/// Extended `worker_info` formatter including Mac concurrency (`avg_queue_wait_us`,
+/// `avg_inflight_rpcs`) and EP=2 FP32 `rdma_rtt_us` telemetry when available.
+pub fn formatWorkerInfoJsonEx(
+    buf: []u8,
+    mac_wired_gib: f64,
+    swap_used_mb_x100: i64,
+    low_power_mode: i32,
+    wired_limit_mb: i64,
+    tuning_sha: []const u8,
+    extra: WorkerInfoExtra,
+) []const u8 {
     var swap_buf: [32]u8 = undefined;
-    const swap_json: []const u8 = if (swap_used_mb_x100 >= 0)
-        (std.fmt.bufPrint(&swap_buf, "{d:.2}", .{@as(f64, @floatFromInt(swap_used_mb_x100)) / 100.0}) catch "null")
-    else
-        "null";
+    const swap_json = formatOptionalX100(&swap_buf, swap_used_mb_x100);
     var wl_buf: [32]u8 = undefined;
     const wl_json: []const u8 = if (wired_limit_mb >= 0)
         (std.fmt.bufPrint(&wl_buf, "{d}", .{wired_limit_mb}) catch "null")
     else
         "null";
     const lpm_json: []const u8 = if (low_power_mode < 0) "null" else (if (low_power_mode != 0) "true" else "false");
+    var qw_buf: [32]u8 = undefined;
+    const qw_json = formatOptionalX100(&qw_buf, extra.avg_queue_wait_us_x100);
+    var inf_buf: [32]u8 = undefined;
+    const inf_json = formatOptionalX100(&inf_buf, extra.avg_inflight_rpcs_x100);
+    var rdma_buf: [32]u8 = undefined;
+    const rdma_json = formatOptionalX100(&rdma_buf, extra.rdma_rtt_us_x100);
     return std.fmt.bufPrint(
         buf,
-        "{{\"mac_wired_gib\":{d:.3},\"swap_used_mb\":{s},\"low_power_mode\":{s},\"wired_limit_mb\":{s},\"tuning_sha256\":\"{s}\"}}",
-        .{ mac_wired_gib, swap_json, lpm_json, wl_json, tuning_sha },
+        "{{\"mac_wired_gib\":{d:.3},\"swap_used_mb\":{s},\"low_power_mode\":{s},\"wired_limit_mb\":{s},\"tuning_sha256\":\"{s}\",\"avg_queue_wait_us\":{s},\"avg_inflight_rpcs\":{s},\"rdma_rtt_us\":{s}}}",
+        .{ mac_wired_gib, swap_json, lpm_json, wl_json, tuning_sha, qw_json, inf_json, rdma_json },
+    ) catch "{}";
+}
+
+/// Format the canonical `row_buckets` JSON object (`b1`, `b2_4`, `b5_16`, `b17p`) shared by
+/// both `.bucketed` and `.standard` Zig `/afd_stats` serializers.
+pub fn formatRowBucketsJson(buf: []u8, s: *const GlobalStats) []const u8 {
+    var b_calls: [4]u64 = undefined;
+    var b_net: [4]f64 = undefined;
+    var b_gpu: [4]f64 = undefined;
+    var b_wall: [4]f64 = undefined;
+    for (&s.buckets, 0..) |*bk, i| {
+        const bc = bk.calls.load(.acquire);
+        b_calls[i] = bc;
+        b_net[i] = bucketAvg(bk.net_us.load(.acquire), bc);
+        b_gpu[i] = bucketAvg(bk.mac_gpu_us.load(.acquire), bc);
+        b_wall[i] = bucketAvg(bk.mac_wall_us.load(.acquire), bc);
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "{{\"b1\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b2_4\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b5_16\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b17p\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}}}}",
+        .{
+            b_calls[0], b_net[0], b_gpu[0], b_wall[0],
+            b_calls[1], b_net[1], b_gpu[1], b_wall[1],
+            b_calls[2], b_net[2], b_gpu[2], b_wall[2],
+            b_calls[3], b_net[3], b_gpu[3], b_wall[3],
+        },
     ) catch "{}";
 }
 
@@ -711,7 +855,18 @@ pub fn formatStatsJson(
     const swap_raw = s.worker_swap_used_mb_x100.load(.acquire);
     const wl_raw = s.worker_wired_limit_mb.load(.acquire);
     const lpm_raw = s.worker_low_power_mode.load(.acquire);
+    const worker_extra: WorkerInfoExtra = .{
+        .avg_queue_wait_us_x100 = s.worker_avg_queue_wait_us_x100.load(.acquire),
+        .avg_inflight_rpcs_x100 = s.worker_avg_inflight_rpcs_x100.load(.acquire),
+        .rdma_rtt_us_x100 = s.worker_rdma_rtt_us_x100.load(.acquire),
+    };
+    var buckets_buf: [640]u8 = undefined;
+    const buckets_json = formatRowBucketsJson(&buckets_buf, s);
 
+    var quant_buf: [192]u8 = undefined;
+    const local_quant = s.quant_mode.load(.acquire);
+    const remote_quant = s.remote_quant_mode.load(.acquire);
+    const quant_part = quantFields(&quant_buf, local_quant, if (remote_quant == 0xFFFF_FFFF) local_quant else remote_quant);
     if (spec.style == .bucketed) {
         const calls = s.rpc_calls.load(.acquire);
         const rows = s.rpc_rows.load(.acquire);
@@ -719,7 +874,6 @@ pub fn formatStatsJson(
         const gpu_us = s.total_mac_gpu_us.load(.acquire) + s.total_prefill_mac_gpu_us.load(.acquire);
         const wall_us = s.total_mac_wall_us.load(.acquire) + s.total_prefill_mac_wall_us.load(.acquire);
         const health = mac_health orelse MacHealthSnapshot{};
-        const qstr: []const u8 = if (s.quant_mode.load(.acquire) == 3) "bf16" else "fp8";
         const ple_str: []const u8 = if (s.ple_mode.load(.acquire) == 1) "nvme" else "rtx_ram";
         const topo_str: []const u8 = switch (s.execution_topology.load(.acquire)) {
             1 => "standalone_gpu",
@@ -757,37 +911,14 @@ pub fn formatStatsJson(
         else
             "null";
 
-        var b_calls: [4]u64 = undefined;
-        var b_net: [4]f64 = undefined;
-        var b_gpu: [4]f64 = undefined;
-        var b_wall: [4]f64 = undefined;
-        for (&s.buckets, 0..) |*bk, i| {
-            const bc = bk.calls.load(.acquire);
-            b_calls[i] = bc;
-            b_net[i] = bucketAvg(bk.net_us.load(.acquire), bc);
-            b_gpu[i] = bucketAvg(bk.mac_gpu_us.load(.acquire), bc);
-            b_wall[i] = bucketAvg(bk.mac_wall_us.load(.acquire), bc);
-        }
-        const buckets_json = try std.fmt.allocPrint(
-            a,
-            "{{\"b1\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b2_4\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b5_16\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}},\"b17p\":{{\"calls\":{d},\"net_us\":{d:.2},\"mac_gpu_us\":{d:.2},\"mac_wall_us\":{d:.2}}}}}",
-            .{
-                b_calls[0], b_net[0], b_gpu[0], b_wall[0],
-                b_calls[1], b_net[1], b_gpu[1], b_wall[1],
-                b_calls[2], b_net[2], b_gpu[2], b_wall[2],
-                b_calls[3], b_net[3], b_gpu[3], b_wall[3],
-            },
-        );
-        defer a.free(buckets_json);
-
         const mac_wired_raw = s.worker_mac_wired_gib_x1000.load(.acquire);
         const phys_peak_b = if (health.phys_peak_bytes > 0) health.phys_peak_bytes else s.mac_phys_peak_bytes.load(.acquire);
         const mac_wired_gib: f64 = if (mac_wired_raw >= 0)
             @as(f64, @floatFromInt(mac_wired_raw)) / 1000.0
         else
             @as(f64, @floatFromInt(phys_peak_b)) / (1024.0 * 1024.0 * 1024.0);
-        var worker_info_buf: [256]u8 = undefined;
-        const worker_info_json = formatWorkerInfoJson(&worker_info_buf, mac_wired_gib, swap_raw, lpm_raw, wl_raw, tuning_sha);
+        var worker_info_buf: [384]u8 = undefined;
+        const worker_info_json = formatWorkerInfoJsonEx(&worker_info_buf, mac_wired_gib, swap_raw, lpm_raw, wl_raw, tuning_sha, worker_extra);
 
         const health_json = try std.fmt.allocPrint(
             a,
@@ -819,12 +950,19 @@ pub fn formatStatsJson(
             },
         ) catch "";
 
+        const active_val = s.active.load(.acquire);
+        var hdr_part_buf: [512]u8 = undefined;
+        const hdr_part = std.fmt.bufPrint(
+            &hdr_part_buf,
+            "\"stats_schema\":1,\"telemetry_version\":{d},\"schedule_family\":\"{s}\",\"active\":{},\"family\":\"{s}\",",
+            .{ TELEMETRY_VERSION, spec.schedule_family, active_val, spec.family_name },
+        ) catch (if (active_val) "\"stats_schema\":1,\"telemetry_version\":2,\"active\":true,\"family\":\"\"," else "\"stats_schema\":1,\"telemetry_version\":2,\"active\":false,\"family\":\"\",");
+
         return std.fmt.allocPrint(
             a,
-            "{{\"stats_schema\":1,\"active\":{},\"family\":\"{s}\",\"execution_topology\":\"{s}\",\"active_drafter\":\"{s}\",\"draft_tokens_proposed\":{d},\"draft_tokens_accepted\":{d},\"dflash_policy\":\"{s}\",\"dflash_avg_k\":{d:.2},\"dflash_last_k\":{d},\"dflash_rounds\":{d},\"quant\":\"{s}\",\"local_layers\":{d},\"remote_layers\":{d},\"local_layer_mask\":\"0x{x}\",\"ple_offload\":\"{s}\",\"ple_bytes\":{d},\"gpu_vram_peak_bytes\":{d},\"host_rss_bytes\":{d},\"gpu_power_w\":null,\"gpu_throttle_reasons\":null,\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"cuda_tuning_loaded\":{},\"cuda_gemv_bf16_nw\":{d},\"cuda_segment_graphs\":{s},{s}\"calls\":{d},\"rows\":{d},\"avg_net_us\":{d:.2},\"avg_mac_gpu_us\":{d:.2},\"avg_mac_wall_us\":{d:.2},\"row_buckets\":{s},\"worker_info\":{s},\"mac_health\":{s}}}",
+            "{{{s}\"execution_topology\":\"{s}\",\"active_drafter\":\"{s}\",\"draft_tokens_proposed\":{d},\"draft_tokens_accepted\":{d},\"dflash_policy\":\"{s}\",\"dflash_avg_k\":{d:.2},\"dflash_last_k\":{d},\"dflash_rounds\":{d},{s},\"local_layers\":{d},\"remote_layers\":{d},\"local_layer_mask\":\"0x{x}\",\"ple_offload\":\"{s}\",\"ple_bytes\":{d},\"gpu_vram_peak_bytes\":{d},\"host_rss_bytes\":{d},\"gpu_power_w\":null,\"gpu_throttle_reasons\":null,\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s},\"cuda_tuning_loaded\":{},\"cuda_gemv_bf16_nw\":{d},\"cuda_segment_graphs\":{s},{s}\"calls\":{d},\"rows\":{d},\"avg_net_us\":{d:.2},\"avg_mac_gpu_us\":{d:.2},\"avg_mac_wall_us\":{d:.2},\"row_buckets\":{s},\"worker_info\":{s},\"mac_health\":{s}}}",
             .{
-                s.active.load(.acquire),
-                spec.family_name,
+                hdr_part,
                 topo_str,
                 drafter_str,
                 draft_proposed,
@@ -833,7 +971,7 @@ pub fn formatStatsJson(
                 dflash_avg_k,
                 dflash_last_k,
                 dflash_rounds,
-                qstr,
+                quant_part,
                 s.local_layers.load(.acquire),
                 s.remote_layers.load(.acquire),
                 s.local_mask.load(.acquire),
@@ -913,15 +1051,15 @@ pub fn formatStatsJson(
     else
         "";
 
-    var worker_suffix_buf: [288]u8 = undefined;
+    var worker_suffix_buf: [448]u8 = undefined;
     const worker_suffix: []const u8 = if (spec.include_host_vram_drafter_worker) blk: {
         const mac_wired_raw = s.worker_mac_wired_gib_x1000.load(.acquire);
         const mac_wired_gib: f64 = if (mac_wired_raw >= 0)
             @as(f64, @floatFromInt(mac_wired_raw)) / 1000.0
         else
             @as(f64, @floatFromInt(s.mac_phys_cur_bytes.load(.monotonic))) / (1024.0 * 1024.0 * 1024.0);
-        var wi_buf: [256]u8 = undefined;
-        const wi = formatWorkerInfoJson(&wi_buf, mac_wired_gib, swap_raw, lpm_raw, wl_raw, tuning_sha);
+        var wi_buf: [384]u8 = undefined;
+        const wi = formatWorkerInfoJsonEx(&wi_buf, mac_wired_gib, swap_raw, lpm_raw, wl_raw, tuning_sha, worker_extra);
         break :blk std.fmt.bufPrint(&worker_suffix_buf, ",\"worker_info\":{s}", .{wi}) catch "";
     } else "";
 
@@ -937,13 +1075,29 @@ pub fn formatStatsJson(
             s.kv_prefix_shared_pages.load(.acquire),
         },
     ) catch "";
+    var wire_part_buf: [128]u8 = undefined;
+    const wire_part = std.fmt.bufPrint(
+        &wire_part_buf,
+        "\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_recv_blocked_us\":{d:.1},",
+        .{
+            @as(f64, @floatFromInt(rtt_us)) / div,
+            @as(f64, @floatFromInt(s.total_recv_blocked_us.load(.monotonic))) / div,
+        },
+    ) catch "";
+
+    const std_active = s.active.load(.acquire);
+    var std_hdr_buf: [512]u8 = undefined;
+    const std_hdr = std.fmt.bufPrint(
+        &std_hdr_buf,
+        "\"stats_schema\":1,\"telemetry_version\":{d},\"schedule_family\":\"{s}\",\"active\":{},\"model\":\"{s}\",{s},",
+        .{ TELEMETRY_VERSION, spec.schedule_family, std_active, spec.model_name, quant_part },
+    ) catch (if (std_active) "\"stats_schema\":1,\"telemetry_version\":2,\"active\":true,\"model\":\"\"," else "\"stats_schema\":1,\"telemetry_version\":2,\"active\":false,\"model\":\"\",");
 
     return std.fmt.allocPrint(
         a,
-        "{{\"stats_schema\":1,\"active\":{},\"model\":\"{s}\",{s}\"local_layers\":{d},\"remote_layers\":{d},\"remote_host\":\"{s}\",\"remote_port\":{d},{s}\"pingpong_enabled\":{},\"overlap_shared_enabled\":{},{s}\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},{s}\"cuda_segment_graphs\":{s},{s}\"rpc_calls\":{d},\"decode_rpc_calls\":{d},\"prefill_rpc_calls\":{d},\"pingpong_calls\":{d},\"rpc_rows\":{d},\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1},\"avg_decode_mac_wall_us\":{d:.1},\"tx_bytes\":{d},\"rx_bytes\":{d},\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_phys_cur_bytes\":{d},\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d}{s}}}",
+        "{{{s}{s}\"local_layers\":{d},\"remote_layers\":{d},\"remote_host\":\"{s}\",\"remote_port\":{d},{s}\"pingpong_enabled\":{},\"overlap_shared_enabled\":{},{s}\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},{s}\"cuda_segment_graphs\":{s},{s}\"rpc_calls\":{d},\"decode_rpc_calls\":{d},\"prefill_rpc_calls\":{d},\"pingpong_calls\":{d},\"rpc_rows\":{d},{s}\"avg_decode_mac_gpu_us\":{d:.1},\"avg_decode_mac_wall_us\":{d:.1},\"tx_bytes\":{d},\"rx_bytes\":{d},\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_phys_cur_bytes\":{d},\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d},\"row_buckets\":{s}{s}}}",
         .{
-            s.active.load(.acquire),
-            spec.model_name,
+            std_hdr,
             split_prefix,
             s.local_layers.load(.monotonic),
             s.remote_layers.load(.monotonic),
@@ -963,7 +1117,7 @@ pub fn formatStatsJson(
             s.prefill_rpc_calls.load(.monotonic),
             s.pingpong_calls.load(.monotonic),
             s.rpc_rows.load(.monotonic),
-            @as(f64, @floatFromInt(rtt_us)) / div,
+            wire_part,
             @as(f64, @floatFromInt(gpu_us)) / div,
             @as(f64, @floatFromInt(wall_us)) / div,
             s.total_tx_bytes.load(.monotonic),
@@ -973,6 +1127,7 @@ pub fn formatStatsJson(
             s.mac_phys_cur_bytes.load(.monotonic),
             s.mac_reserve_overflows.load(.monotonic),
             s.mac_max_mid_pass_growth.load(.monotonic),
+            buckets_json,
             worker_suffix,
         },
     );
@@ -1095,6 +1250,7 @@ test "formatStatsJson emits valid JSON across standard and bucketed specs" {
     const p1 = try std.json.parseFromSlice(std.json.Value, a, s_mask, .{});
     defer p1.deinit();
     try std.testing.expectEqual(@as(i64, 1), p1.value.object.get("stats_schema").?.integer);
+    try std.testing.expect(!p1.value.object.get("experimental").?.bool);
     try std.testing.expectEqualStrings("0x7", p1.value.object.get("local_mask").?.string);
     try std.testing.expectEqual(@as(i64, 18), p1.value.object.get("kv_pages_used").?.integer);
     try std.testing.expectEqual(@as(i64, 64), p1.value.object.get("kv_pages_total").?.integer);
@@ -1113,6 +1269,25 @@ test "formatStatsJson emits valid JSON across standard and bucketed specs" {
     try std.testing.expectEqual(@as(i64, 18), p2.value.object.get("kv_pages_used").?.integer);
     try std.testing.expectEqual(@as(i64, 64), p2.value.object.get("kv_pages_total").?.integer);
     try std.testing.expectEqual(@as(i64, 6), p2.value.object.get("kv_prefix_shared_pages").?.integer);
+    try std.testing.expectEqual(false, p2.value.object.get("dual_quant").?.bool);
+    try std.testing.expect(!p2.value.object.get("experimental").?.bool);
+
+    // Explicit dual-quant telemetry (CUDA BF16 + Mac FP8)
+    st.quant_mode.store(3, .release);
+    st.remote_quant_mode.store(2, .release);
+    st.dual_quant.store(true, .release);
+    const s_dual = try formatStatsJson(a, &st, .{
+        .style = .bucketed,
+        .family_name = "synthetic_moe",
+    }, .{ .status = 0, .num_remote_layers = 2, .moe_calls = 1 });
+    defer a.free(s_dual);
+    const p3 = try std.json.parseFromSlice(std.json.Value, a, s_dual, .{});
+    defer p3.deinit();
+    try std.testing.expectEqualStrings("bf16", p3.value.object.get("quant").?.string);
+    try std.testing.expectEqualStrings("bf16", p3.value.object.get("local_quant").?.string);
+    try std.testing.expectEqualStrings("fp8", p3.value.object.get("remote_quant").?.string);
+    try std.testing.expectEqual(true, p3.value.object.get("dual_quant").?.bool);
+    try std.testing.expect(p3.value.object.get("experimental").?.bool);
 }
 
 test "GlobalStats.initWithDefaults preserves never-initialized /afd_stats fields" {
@@ -1212,6 +1387,171 @@ test "routeAfdPath and formatCAbiStatsJson handle all sidecar routes and valid J
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("stats_schema").?.integer);
+    try std.testing.expect(!parsed.value.object.get("experimental").?.bool);
+    try std.testing.expectEqualStrings(SCHEDULE_FAMILY_STAGGERED_CABI, parsed.value.object.get("schedule_family").?.string);
     try std.testing.expectEqualStrings("synthetic", parsed.value.object.get("model_type").?.string);
     try std.testing.expectEqual(@as(i64, 8), parsed.value.object.get("dspark_block").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("us_coord_shared_expert").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("us_recv_blocked").?.integer);
+}
+
+test "standard /afd_stats serializer emits row_buckets, schedule_family, recv_blocked, and extended worker_info" {
+    const a = std.testing.allocator;
+    var st: GlobalStats = .{};
+    st.active.store(true, .release);
+    st.setHost("192.0.2.20", 29950);
+    st.local_layers.store(20, .monotonic);
+    st.remote_layers.store(20, .monotonic);
+    st.recordRpc(1, false, 400, 120, 260, 280);
+    st.recordRpc(4, false, 600, 150, 410, 450);
+    st.recordRpc(8, false, 900, 200, 650, 700);
+    st.recordRpc(32, true, 2400, 400, 1800, 2000);
+    _ = st.total_recv_blocked_us.fetchAdd(900, .monotonic);
+    st.worker_avg_queue_wait_us_x100.store(1850, .release);
+    st.worker_avg_inflight_rpcs_x100.store(160, .release);
+    st.worker_rdma_rtt_us_x100.store(3925, .release);
+
+    const out = try formatStatsJson(a, &st, .{
+        .style = .standard,
+        .model_name = "Synthetic-Standard",
+        .drafter_label = "dspark",
+        .include_local_mask = true,
+        .include_host_vram_drafter_worker = true,
+    }, null);
+    defer a.free(out);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, TELEMETRY_VERSION), obj.get("telemetry_version").?.integer);
+    try std.testing.expectEqualStrings(SCHEDULE_FAMILY_TWO_LANE, obj.get("schedule_family").?.string);
+    try std.testing.expectApproxEqAbs(@as(f64, 300.0), obj.get("avg_decode_recv_blocked_us").?.float, 0.2);
+
+    const rb = obj.get("row_buckets").?.object;
+    try std.testing.expectEqual(@as(i64, 1), rb.get("b1").?.object.get("calls").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 260.0), rb.get("b1").?.object.get("mac_gpu_us").?.float, 0.01);
+    try std.testing.expectEqual(@as(i64, 1), rb.get("b2_4").?.object.get("calls").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), rb.get("b5_16").?.object.get("calls").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), rb.get("b17p").?.object.get("calls").?.integer);
+
+    const wi = obj.get("worker_info").?.object;
+    try std.testing.expectApproxEqAbs(@as(f64, 18.5), wi.get("avg_queue_wait_us").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.6), wi.get("avg_inflight_rpcs").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 39.25), wi.get("rdma_rtt_us").?.float, 0.01);
+
+    // Bucketed serializer also declares schedule_family and telemetry_version uniformly
+    const b_out = try formatStatsJson(a, &st, .{ .style = .bucketed, .family_name = "synthetic_bucketed" }, null);
+    defer a.free(b_out);
+    const b_parsed = try std.json.parseFromSlice(std.json.Value, a, b_out, .{});
+    defer b_parsed.deinit();
+    try std.testing.expectEqual(@as(i64, TELEMETRY_VERSION), b_parsed.value.object.get("telemetry_version").?.integer);
+    try std.testing.expectEqualStrings(SCHEDULE_FAMILY_TWO_LANE, b_parsed.value.object.get("schedule_family").?.string);
+}
+
+test "formatCAbiStatsJson preserves C-ABI schema fields and uncensored timers" {
+    const CAbiHealth = struct {
+        ok: u32 = 1,
+        local_layers: u32 = 20,
+        max_slots: u32 = 8,
+        max_context: u32 = 131072,
+        transport: u32 = 0,
+        pingpong: u32 = 1,
+        intra_pingpong: u32 = 1,
+        active_snapshots: u32 = 1,
+        gpu_alloc_bytes: [2]u64 = .{ 100, 200 },
+        gpu_vram_used_bytes: [2]u64 = .{ 300, 400 },
+        gpu_vram_peak_bytes: [2]u64 = .{ 500, 600 },
+        gpu_vram_total_bytes: [2]u64 = .{ 700, 800 },
+        host_rss_bytes: u64 = 900,
+        host_hwm_bytes: u64 = 1000,
+        engram_bytes: u64 = 2000,
+        snapshot_bytes: u64 = 3000,
+        mac_worker_pid: u32 = 777,
+        mac_start_layer: u32 = 20,
+        mac_simulate_256gb: u32 = 0,
+        mac_metal_active_bytes: u64 = 4000,
+        mac_metal_peak_bytes: u64 = 5000,
+        mac_metal_limit_bytes: u64 = 6000,
+        mac_phys_cur_bytes: u64 = 7000,
+        mac_phys_peak_bytes: u64 = 8000,
+        mac_reserve_overflows: u64 = 0,
+        mac_max_mid_pass_growth: u64 = 0,
+        window_calls: u64 = 10,
+        window_rows: u64 = 50,
+        pingpong_calls: u64 = 10,
+        prefill_calls: u64 = 1,
+        dspark_calls: u64 = 10,
+        us_engram: u64 = 50,
+        us_l0_to_k: u64 = 5000,
+        us_upper_total: u64 = 16000,
+        us_rtx_upper_only: u64 = 4200,
+        us_coord_shared_expert: u64 = 1300,
+        us_mac_gpu: u64 = 14000,
+        us_mac_wall: u64 = 15000,
+        us_wire_rtt: u64 = 19000,
+        us_recv_blocked: u64 = 11500,
+        us_lm_head: u64 = 700,
+        us_dspark: u64 = 600,
+        us_prefill_lower: u64 = 0,
+        us_prefill_upper_rtx: u64 = 0,
+        us_prefill_mac_rpc: u64 = 0,
+        wire_bytes_tx: u64 = 10000,
+        wire_bytes_rx: u64 = 10000,
+        fp8_wire_calls: u64 = 0,
+        us_overlap_saved: u64 = 4500,
+        overlap_hidden_ratio: f64 = 0.3,
+        window_row_buckets: [5]u64 = .{ 1, 2, 4, 3, 5 },
+    };
+    const hi: CAbiHealth = .{};
+    var wi_buf: [384]u8 = undefined;
+    const wi = formatWorkerInfoJsonEx(&wi_buf, 128.5, 0, 0, 0, "abc123", .{
+        .avg_queue_wait_us_x100 = 2250,
+        .avg_inflight_rpcs_x100 = 185,
+        .rdma_rtt_us_x100 = 3800,
+    });
+    var body_buf: [8192]u8 = undefined;
+    const out = formatCAbiStatsJson(&body_buf, &hi, .{
+        .model_type = "synthetic_cabi",
+        .model_name = "synthetic-cabi-model",
+        .total_layers = 40,
+        .link_topology = "single_10gbe",
+        .schedule_family = SCHEDULE_FAMILY_STAGGERED_CABI,
+        .dspark_block = 7,
+        .dspark_policy = "adaptive",
+        .dspark_proposals = 10,
+        .dspark_sum_k = 60,
+        .dspark_last_k = 6,
+        .dspark_rounds = 10,
+        .dspark_sum_acc = 45,
+        .worker_info_json = wi,
+    });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 2), obj.get("stats_schema").?.integer);
+    try std.testing.expectEqual(@as(i64, TELEMETRY_VERSION), obj.get("telemetry_version").?.integer);
+    try std.testing.expectEqualStrings(SCHEDULE_FAMILY_STAGGERED_CABI, obj.get("schedule_family").?.string);
+    try std.testing.expectEqualStrings("synthetic-cabi-model", obj.get("model").?.string);
+    try std.testing.expectEqualStrings("synthetic_cabi", obj.get("model_type").?.string);
+    try std.testing.expectEqual(@as(i64, 40), obj.get("total_layers").?.integer);
+    try std.testing.expectEqual(@as(i64, 1300), obj.get("us_coord_shared_expert").?.integer);
+    try std.testing.expectEqual(@as(i64, 11500), obj.get("us_recv_blocked").?.integer);
+    try std.testing.expectEqual(@as(i64, 4200), obj.get("us_rtx_upper_only").?.integer);
+    try std.testing.expectEqual(@as(i64, 16000), obj.get("us_upper_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 700), obj.get("us_lm_head").?.integer);
+    try std.testing.expectEqual(@as(i64, 4500), obj.get("us_overlap_saved").?.integer);
+    try std.testing.expectEqualStrings("dspark", obj.get("drafter_mode").?.string);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), obj.get("drafter_accept_rate").?.float, 0.001);
+    try std.testing.expect(obj.get("gpu_power_w").? == .null);
+    try std.testing.expect(obj.get("gpu_throttle_reasons").? == .null);
+    const wi_obj = obj.get("worker_info").?.object;
+    try std.testing.expectApproxEqAbs(@as(f64, 22.5), wi_obj.get("avg_queue_wait_us").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.85), wi_obj.get("avg_inflight_rpcs").?.float, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 38.0), wi_obj.get("rdma_rtt_us").?.float, 0.01);
+    const wrb_obj = obj.get("window_row_buckets").?.object;
+    try std.testing.expectEqual(@as(i64, 1), wrb_obj.get("b1").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), wrb_obj.get("b2_3").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), wrb_obj.get("b4_7").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), wrb_obj.get("b8_15").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), wrb_obj.get("b16p").?.integer);
 }

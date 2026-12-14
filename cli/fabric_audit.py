@@ -18,7 +18,8 @@ import platform
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
+from collections.abc import Mapping
 
 from cli.afd_adapter import detect_macos_mlx5_ifaces, parse_macos_link_gbps
 

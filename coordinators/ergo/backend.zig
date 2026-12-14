@@ -7,6 +7,7 @@ const c = @import("c_abi.zig");
 const dspark_adaptive = @import("dspark_adaptive.zig");
 const afd_common = @import("afd_common");
 const wire = afd_common.afd_client;
+const WorkerTelemetry = wire.WorkerTelemetry;
 const stats_http = afd_common.stats_http;
 
 const serve_lanes = host.serve_lanes;
@@ -850,7 +851,9 @@ pub const Backend = struct {
 
     fn statsLoop(b: *Backend) void {
         var req_buf: [4096]u8 = undefined;
-        var body_buf: [4096]u8 = undefined;
+        var body_buf: [8192]u8 = undefined;
+        var wt: WorkerTelemetry = .{};
+        defer wt.closeFd();
         const require_key = if (std.c.getenv("HYBRIDAFD_API_KEY")) |p| std.mem.span(p).len > 0 else false;
         const fp8_env_on = wire.envBool("AFD_FP8_WIRE", false) or wire.envBool("HYBRIDAFD_WIRE_FP8", false);
         while (!b.stats_stop.load(.acquire)) {
@@ -918,10 +921,19 @@ pub const Backend = struct {
                 .stats => blk: {
                     var hi: c.AfdHealthInfo = std.mem.zeroes(c.AfdHealthInfo);
                     _ = c.afd_health(b.eng, &hi);
+                    var wi_buf: [512]u8 = undefined;
+                    const worker_info_json: ?[]const u8 = if (b.opt.local_layers < b.dims.layers and b.opt.peer_host.len > 0) wi: {
+                        wt.poll(b.opt.peer_host, b.opt.peer_port);
+                        break :wi wt.formatJson(&wi_buf, hi.mac_phys_peak_bytes);
+                    } else null;
                     break :blk stats_http.formatCAbiStatsJson(&body_buf, &hi, .{
                         .model_type = "ergo",
+                        .model_name = "ergo-1.1t-mxfp4",
+                        .total_layers = b.dims.layers,
                         .link_topology = b.opt.link_topology_name,
+                        .schedule_family = stats_http.SCHEDULE_FAMILY_STAGGERED_CABI,
                         .fp8_env_on = fp8_env_on,
+                        .drafter_label = "dspark",
                         .dspark_block = if (b.opt.drafts) b.opt.dspark_block else 0,
                         .dspark_policy = b.opt.dspark_policy.name(),
                         .dspark_proposals = b.dspark_proposals_ctr.load(.monotonic),
@@ -929,6 +941,7 @@ pub const Backend = struct {
                         .dspark_last_k = b.dspark_last_k_ctr.load(.monotonic),
                         .dspark_rounds = b.dspark_rounds_ctr.load(.monotonic),
                         .dspark_sum_acc = b.dspark_sum_acc_ctr.load(.monotonic),
+                        .worker_info_json = worker_info_json,
                     });
                 },
                 .not_found => {

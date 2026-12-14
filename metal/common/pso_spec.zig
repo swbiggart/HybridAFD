@@ -36,6 +36,47 @@ pub const Codec = enum(u32) {
     }
 };
 
+/// Direct BF16/FP8 storage is contiguous for prefill. Clamped activation and
+/// distributed reduction also need rank-local expert pointers for decode.
+pub fn needsDirectPtrs(codec: Codec, act_mode: u32, world: u32) bool {
+    return (codec == .bf16 or codec == .fp8b128) and (world > 1 or act_mode != 0);
+}
+
+pub const LocalDispatch = enum { pointers, contiguous, upstream };
+
+/// Only MXFP4 layers can carry a TensorFold ExpertPtrs table. A small buffer
+/// used for unused bindings on other codecs is never such a table.
+pub fn localDispatch(codec: Codec, ptrs: bool, contig: bool, allow_contig: bool) !LocalDispatch {
+    if (ptrs) return .pointers;
+    if (contig and allow_contig) return .contiguous;
+    if (codec != .mxfp4) return error.UnsupportedExpertTable;
+    return .upstream;
+}
+
+pub fn requireUpstreamTable(codec: Codec, length: usize, experts: u32, stride: usize) !void {
+    if (codec != .mxfp4 or experts == 0 or stride == 0 or length / stride < experts)
+        return error.UnsupportedExpertTable;
+}
+
+test "EP=2 BF16 dispatch selects rank-local pointers for FP32 reduction" {
+    for ([_]Codec{ .bf16, .fp8b128 }) |codec| {
+        try std.testing.expect(!needsDirectPtrs(codec, 0, 1));
+        try std.testing.expect(needsDirectPtrs(codec, 1, 1));
+        try std.testing.expectEqual(LocalDispatch.contiguous, try localDispatch(codec, false, true, true));
+        const ptrs = needsDirectPtrs(codec, 0, 2);
+        try std.testing.expect(ptrs);
+        for ([_]bool{ false, true }) |allow_contig| {
+            try std.testing.expectEqual(LocalDispatch.pointers, try localDispatch(codec, ptrs, true, allow_contig));
+        }
+        try std.testing.expectError(error.UnsupportedExpertTable, localDispatch(codec, false, true, false));
+        try std.testing.expectError(error.UnsupportedExpertTable, requireUpstreamTable(codec, 256, 4, 32));
+    }
+    try std.testing.expectEqual(LocalDispatch.upstream, try localDispatch(.mxfp4, false, false, false));
+    try requireUpstreamTable(.mxfp4, 192, 4, 48);
+    try std.testing.expectError(error.UnsupportedExpertTable, requireUpstreamTable(.mxfp4, 191, 4, 48));
+    try std.testing.expectError(error.UnsupportedExpertTable, requireUpstreamTable(.nvfp4, 192, 4, 48));
+}
+
 pub const KernelVariant = enum {
     fused,
     ptrs_dec,

@@ -8,6 +8,23 @@
 #include "common/qmm_frag.cuh"
 #endif
 #include <cuda_fp16.h>
+
+// A token prefix may have been computed by single-token decode, a draft,
+// or a bulk prefill. Require byte equality before aliasing two full pages.
+// The host submits aligned, 256-byte-padded pages. One byte per CTA is
+// written unconditionally, so reusing this output needs no separate clear.
+extern "C" __global__ void qwen4_kv_page_mismatch(
+    const uint4 *a, const uint4 *b, unsigned long long n, unsigned char *flags) {
+    unsigned int diff = 0;
+    for (unsigned long long i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += gridDim.x * blockDim.x) {
+        const uint4 x = a[i], y = b[i];
+        diff |= (x.x ^ y.x) | (x.y ^ y.y) | (x.z ^ y.z) | (x.w ^ y.w);
+    }
+    const int mismatch = __syncthreads_or(diff != 0);
+    if (threadIdx.x == 0) flags[blockIdx.x] = (unsigned char)mismatch;
+}
+
 #define TF_INLINE __device__ __forceinline__
 #define TF_DATA
 #define TF_INDEX unsigned long long

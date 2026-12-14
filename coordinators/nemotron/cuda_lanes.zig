@@ -35,6 +35,8 @@ const Lane = struct { seq: *state.Seq, own: bool = false, paged: bool = false, p
 const Taps = struct { prompt: std.ArrayList(u8) = .empty, from: usize = 0, verified: ?u64 = null };
 
 pub const Cuda = struct {
+    pub const eagerWindow = @import("cuda_admission.zig").eagerWindow;
+
     gpa: std.mem.Allocator,
     e: *Engine,
     head: ?*Head,

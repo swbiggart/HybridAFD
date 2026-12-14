@@ -45,6 +45,10 @@ pub const TuningBucket = struct {
 };
 
 pub fn defaultBucket(quant_slug: []const u8, is_down: bool) TuningBucket {
+    const Worker = @import("root");
+    if (@hasDecl(Worker, "two_row_down_quants")) {
+        if (twoRowDefault(Worker.two_row_down_quants, quant_slug, is_down)) |bucket| return bucket;
+    }
     if (std.mem.eql(u8, quant_slug, "affine4")) {
         return if (is_down)
             .{ .batch = 1, .sg_per_tg = 1, .rps = 4, .k_unroll = 1, .stage_x = 0 }
@@ -948,7 +952,7 @@ pub const TuningConfig = struct {
             }
         }
 
-        // 2. Search HYBRIDAFD_TUNING_DIR (if set), ./tuning, and <exe_dir>/../../tuning
+        // 2. Search HYBRIDAFD_TUNING_DIR (if set), ./tuning, and the executable's checkout.
         var dirs: [3][]const u8 = .{ "", "tuning", "" };
         var n_dirs: usize = 2;
         if (std.c.getenv("HYBRIDAFD_TUNING_DIR")) |ev| {
@@ -1006,11 +1010,20 @@ pub const TuningConfig = struct {
         var sz: u32 = raw.len;
         if (_NSGetExecutablePath(&raw, &sz) != 0) return null;
         const exe_path = std.mem.sliceTo(&raw, 0);
-        // Expected layout: <repo>/.build/bin/hybridafd-mac-worker -> strip 3 components -> <repo>/tuning
-        const dir1 = std.fs.path.dirname(exe_path) orelse return null;
-        const dir2 = std.fs.path.dirname(dir1) orelse return null;
-        const dir3 = std.fs.path.dirname(dir2) orelse return null;
-        return std.fmt.bufPrint(out_buf, "{s}/tuning", .{dir3}) catch null;
+        return tuningDirForExe(out_buf, exe_path);
+    }
+
+    fn tuningDirForExe(out_buf: []u8, exe_path: []const u8) ?[]const u8 {
+        const dir = std.fs.path.dirname(exe_path) orelse return null;
+        const parent = std.fs.path.dirname(dir) orelse return null;
+        const build = std.fs.path.dirname(parent) orelse return null;
+        // _NSGetExecutablePath may expose the alias or the immutable directory.
+        const root = if (std.mem.eql(u8, std.fs.path.basename(build), ".build") and
+            std.mem.eql(u8, std.fs.path.basename(parent), "bin"))
+            std.fs.path.dirname(build) orelse return null
+        else
+            build;
+        return std.fmt.bufPrint(out_buf, "{s}/tuning", .{root}) catch null;
     }
 
     pub fn readSmallFile(a: Allocator, path: []const u8) ?[]u8 {
@@ -1518,5 +1531,42 @@ test "tuning cap safety: >32 shapes stream cleanly and >MAX_BUCKETS fails closed
         try ovf_doc.appendSlice(a, "]}");
         const ovf_cfg = TuningConfig.parseFromJson(ovf_doc.items, "ovf.json", "mxfp4", "dsv41");
         try std.testing.expect(!ovf_cfg.loaded);
+    }
+}
+
+// Some codebook kernels support only two rows per SIMD group on down projection.
+// Only their own build roots opt in. Measured buckets still take precedence.
+fn twoRowDefault(comptime formats: anytype, quant_slug: []const u8, is_down: bool) ?TuningBucket {
+    inline for (formats) |format| {
+        if (std.mem.eql(u8, quant_slug, format)) {
+            return .{ .batch = 1, .sg_per_tg = if (is_down) 4 else 2, .rps = 2, .k_unroll = 1, .stage_x = 0 };
+        }
+    }
+    return null;
+}
+
+test "two-row fallback is isolated to the declaring worker and listed formats" {
+    const formats = [_][]const u8{ "codebook_a", "codebook_b" };
+    for (formats) |quant| {
+        const down = twoRowDefault(formats, quant, true).?;
+        try std.testing.expectEqual(2, down.rps);
+        try std.testing.expectEqual(4, down.sg_per_tg);
+        try std.testing.expectEqual(2, twoRowDefault(formats, quant, false).?.sg_per_tg);
+        try std.testing.expectEqual(4, defaultBucket(quant, true).rps);
+    }
+    for ([_][]const u8{ "affine4", "affine8", "mxfp4", "nvfp4", "bf16", "fp8", "mxfp8" }) |quant| {
+        try std.testing.expectEqual(null, twoRowDefault(formats, quant, true));
+        try std.testing.expectEqual(null, twoRowDefault(formats, quant, false));
+    }
+}
+
+test "tuning directory follows versioned and legacy lab binary layouts" {
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{
+        "/repo/.build/bin/hybridafd-mac-worker",
+        "/repo/.build/bin/current/hybridafd-mac-worker",
+        "/repo/.build/bin/0123456789abcdef0123456789abcdef01234567/hybridafd-mac-worker",
+    }) |exe| {
+        try std.testing.expectEqualStrings("/repo/tuning", TuningConfig.tuningDirForExe(&buf, exe).?);
     }
 }

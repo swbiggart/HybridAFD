@@ -1,13 +1,11 @@
 """Unit tests for Qwen4-35B-A3B (FP8 & BF16) catalog, CLI, slicer, and tuning tables."""
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -16,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from cli.catalog import Catalog  # noqa: E402
 from cli.errors import HybridAFDError  # noqa: E402
 from cli.main import build_parser  # noqa: E402
-from cli.plan_cmd import run_plan_cmd  # noqa: E402
+from cli.plan_cmd import PROVEN_PRESETS, run_plan_cmd  # noqa: E402
 from cli.serve_cmd import AFD_WIRE_MAGIC_EP_EXT, _wire_magic_for_model, run_serve_cmd  # noqa: E402
 from cli.worker_cmd import build_worker_argv, run_worker_cmd  # noqa: E402
 
@@ -141,7 +139,10 @@ class TestQwen4Support(unittest.TestCase):
             res = run_plan_cmd(args, catalog=cat)
             self.assertTrue(res["ok"], f"preset {preset_name} failed")
             self.assertEqual(res["preset"], preset_name)
+            preset = PROVEN_PRESETS[preset_name]
+            self.assertEqual(res["selected"]["split"]["local_layers"], preset.local_layers)
             receipt_rel = res["selected"]["performance"]["receipt"]
+            self.assertEqual(receipt_rel, preset.receipt)
             self.assertTrue((REPO_ROOT / receipt_rel).is_file(), f"Missing receipt {receipt_rel}")
 
     def test_qwen4_tuning_tables_present_and_valid(self) -> None:
@@ -181,7 +182,6 @@ class TestQwen4Support(unittest.TestCase):
         import platform
         import shutil
         import subprocess
-        import tempfile
 
         src = REPO_ROOT / "tests" / "test_qwen4_prefill_gemm_invariance.mm"
         self.assertTrue(src.is_file(), "Missing tests/test_qwen4_prefill_gemm_invariance.mm")
@@ -220,6 +220,9 @@ class TestQwen4Support(unittest.TestCase):
             if "SKIP: no Metal device" not in run.stderr:
                 self.assertIn("[PASS=true] qwen4_bf16_mma_prefill", run.stdout)
                 self.assertIn("[PASS=true] qwen4_fp8_mma_prefill", run.stdout)
+                if "qwen4_bf16_nax_prefill(BM64)" in run.stdout:
+                    self.assertIn("[PASS=true] qsa_flash_nax_paged 0-ULP", run.stdout)
+                    self.assertIn("[PASS=true] idx_scores_nax_paged 0-ULP", run.stdout)
 
     def test_qwen4_standalone_baseline_receipt(self) -> None:
         baseline = REPO_ROOT / "benchmarks" / "baselines" / "standalone_m5ultra_512g_qwen4_bf16.json"
@@ -231,7 +234,8 @@ class TestQwen4Support(unittest.TestCase):
         self.assertEqual(m_num, m_den, f"Expected 100% exact MTP parity, got {mtp_exact}")
         self.assertTrue(data["metrics"]["parity"]["cold_warm_8k_exact"])
         self.assertTrue(data["metrics"]["parity"]["cold_warm_32k_exact"])
-        self.assertEqual(data["metrics"]["memory"]["mac_swap_used_mb"], 0.0)
+        mem = data["metrics"]["memory"]
+        self.assertEqual(mem.get("mac_swap_used_mb", mem.get("swap_mb")), 0.0)
 
 
 if __name__ == "__main__":

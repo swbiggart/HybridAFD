@@ -15,29 +15,42 @@ const afd_pipe = afd.pipeline;
 const prof = @import("cuda_prof.zig");
 const seg_graph = @import("afd_common").cuda_segment_graph;
 
-pub fn localExpertBytesPerLayer(c: *const cfg.Config) u64 {
+pub fn fp8ExpertBytesPerLayer(c: *const cfg.Config) u64 {
     if (!c.is_moe) return 0;
     const e: u64 = c.num_experts;
     const h: u64 = c.hidden;
     const inter: u64 = c.moe_intermediate;
-    if (c.moe_fp8) {
-        // up: 2 * E * inter * hidden bytes; down: E * hidden * inter bytes; scales: 3 * E * (inter/128)*(hidden/128) * 4
-        const w_bytes = 3 * e * inter * h;
-        const s_bytes = 3 * e * (inter / 128) * (h / 128) * 4;
-        return w_bytes + s_bytes + 4096;
-    } else {
-        // bf16: up = 2 * E * inter * hidden * 2; down = E * hidden * inter * 2
-        return 3 * e * inter * h * 2 + 4096;
-    }
+    // up: 2 * E * inter * hidden bytes; down: E * hidden * inter bytes; scales: 3 * E * (inter/128)*(hidden/128) * 4
+    const w_bytes = 3 * e * inter * h;
+    const s_bytes = 3 * e * (inter / 128) * (h / 128) * 4;
+    return w_bytes + s_bytes + 4096;
+}
+
+pub fn bf16ExpertBytesPerLayer(c: *const cfg.Config) u64 {
+    if (!c.is_moe) return 0;
+    const e: u64 = c.num_experts;
+    const h: u64 = c.hidden;
+    const inter: u64 = c.moe_intermediate;
+    // bf16: up = 2 * E * inter * hidden * 2; down = E * hidden * inter * 2
+    return 3 * e * inter * h * 2 + 4096;
+}
+
+pub fn localExpertBytesPerLayer(c: *const cfg.Config) u64 {
+    return if (c.moe_fp8) fp8ExpertBytesPerLayer(c) else bf16ExpertBytesPerLayer(c);
 }
 
 pub fn totalLocalExpertBytes(c: *const cfg.Config) u64 {
     if (!c.is_moe) return 0;
     const has_worker = afd.envWorkerSpec() != null;
-    const mask = afd.parseLocalMask(c.layers, has_worker);
+    const has_local_fp8 = (!c.moe_fp8) and (!has_worker) and (afd.envLocalFp8WeightsDir() != null);
+    const mask = afd.parseLocalMask(c.layers, has_worker or has_local_fp8);
     var local_count: u64 = 0;
+    var other_count: u64 = 0;
     for (0..c.layers) |li| {
-        if (((mask >> @intCast(li)) & 1) != 0) local_count += 1;
+        if (((mask >> @intCast(li)) & 1) != 0) local_count += 1 else other_count += 1;
+    }
+    if (has_local_fp8) {
+        return local_count * bf16ExpertBytesPerLayer(c) + other_count * fp8ExpertBytesPerLayer(c);
     }
     return local_count * localExpertBytesPerLayer(c);
 }
@@ -165,6 +178,7 @@ pub fn Moe(comptime C: type) type {
         fp8_prompt_down_res: usize = 0,
         fp8_dec_up_sk4_fn: ?C.Function = null,
         fp8_dec_up_red_fn: ?C.Function = null,
+        fp8_dec_up_fused_fn: ?C.Function = null,
         fp8_dec_down_sk_fn: ?C.Function = null,
         router_sh_dec_r: [5]?C.Function = @splat(null),
         bf16_ex: ?Bx = null,
@@ -193,32 +207,89 @@ pub fn Moe(comptime C: type) type {
             c: *const cfg.Config,
             hc_mod: C.Module,
             shared_fast_mod: ?C.Module,
+            io: std.Io,
+            dir: []const u8,
+            config_text: []const u8,
         ) !Self {
             if (c.num_experts == 0 or c.num_experts > 512 or c.topk == 0 or c.topk > 16 or c.topk > c.num_experts) {
                 return error.Qwen4MoeUnsupportedGeometry;
             }
             const worker_spec = afd.envWorkerSpec();
             const has_worker = worker_spec != null;
-            const local_mask = try afd.parseLocalMaskStrict(c.layers, has_worker);
+            const local_fp8_dir = afd.envLocalFp8WeightsDir();
+            const has_local_fp8 = local_fp8_dir != null;
+            if (has_local_fp8 and has_worker) {
+                std.log.err("qwen4_moe: AFD_LOCAL_FP8_WEIGHTS_DIR cannot be combined with AFD_WORKER", .{});
+                return error.InvalidLocalDualQuantConfig;
+            }
+            if (has_local_fp8 and c.moe_fp8) {
+                std.log.err("qwen4_moe: AFD_LOCAL_FP8_WEIGHTS_DIR requires a primary BF16 checkpoint", .{});
+                return error.InvalidLocalDualQuantConfig;
+            }
+            const local_mask = try afd.parseLocalMaskStrict(c.layers, has_worker or has_local_fp8);
             const full_mask: u64 = if (c.layers >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(c.layers)) - 1;
-            const remote_mask: u64 = full_mask & ~local_mask;
+            const other_mask: u64 = full_mask & ~local_mask;
 
             var local_cnt: u32 = 0;
-            var remote_cnt: u32 = 0;
+            var other_cnt: u32 = 0;
             for (0..c.layers) |li| {
-                if (((local_mask >> @intCast(li)) & 1) != 0) local_cnt += 1 else remote_cnt += 1;
+                if (((local_mask >> @intCast(li)) & 1) != 0) local_cnt += 1 else other_cnt += 1;
+            }
+            const remote_cnt: u32 = if (has_local_fp8) 0 else other_cnt;
+            const remote_mask: u64 = if (has_local_fp8) 0 else other_mask;
+            if (has_local_fp8 and (local_cnt == 0 or other_cnt == 0)) {
+                std.log.err("qwen4_moe: local BF16+FP8 sandwich requires 1..{d} BF16 layers (got bf16={d}, fp8={d})", .{ c.layers - 1, local_cnt, other_cnt });
+                return error.InvalidLocalDualQuantConfig;
             }
             if (remote_cnt > 0 and !has_worker) {
                 std.log.err("qwen4_moe: remote layers ({d}) requested without AFD_WORKER", .{remote_cnt});
                 return error.AfdWorkerRequired;
             }
 
-            const quant_mode: u32 = if (c.moe_fp8) afd.AFD_QUANT_FP8B128 else afd.AFD_QUANT_BF16;
+            const local_quant: u32 = if (c.moe_fp8) afd.AFD_QUANT_FP8B128 else afd.AFD_QUANT_BF16;
+            const rq = try afd.resolveRemoteQuantFromEnv(local_quant);
+            if (!has_local_fp8 and remote_cnt == 0 and rq.dual_quant) {
+                std.log.err(
+                    "qwen4_moe: AFD_REMOTE_QUANT={s} requested dual-quant against local {s}, but remote_layers=0",
+                    .{ afd.quantModeName(rq.expected_remote_quant), afd.quantModeName(local_quant) },
+                );
+                return error.DualQuantRequiresRemoteLayers;
+            }
+            if (has_local_fp8) {
+                if (std.c.getenv("AFD_REMOTE_QUANT")) |raw_rq| {
+                    const trimmed = std.mem.trim(u8, std.mem.span(raw_rq), " \t\r\n");
+                    if (trimmed.len > 0 and rq.expected_remote_quant != afd.AFD_QUANT_FP8B128) {
+                        std.log.err("qwen4_moe: AFD_LOCAL_FP8_WEIGHTS_DIR only supports secondary quant fp8 (got {s})", .{afd.quantModeName(rq.expected_remote_quant)});
+                        return error.UnsupportedDualQuantPair;
+                    }
+                }
+            }
+            if (rq.dual_quant and rq.expected_remote_quant != afd.AFD_QUANT_BF16 and rq.expected_remote_quant != afd.AFD_QUANT_FP8B128)
+                return error.UnsupportedDualQuantPair;
+            const ec = @import("afd_common").expert_contract;
+            const proof = if (!has_local_fp8 and rq.dual_quant) try ec.coordinatorWithSpec(
+                a,
+                io,
+                dir,
+                config_text,
+                reader,
+                afd.qwen4Spec(),
+                local_quant,
+                remote_mask,
+            ) else null;
+            const effective_remote_quant: u32 = if (has_local_fp8)
+                afd.AFD_QUANT_FP8B128
+            else if (remote_cnt > 0)
+                rq.expected_remote_quant
+            else
+                local_quant;
             afd.global_stats.active.store(true, .release);
             afd.global_stats.local_layers.store(local_cnt, .release);
             afd.global_stats.remote_layers.store(remote_cnt, .release);
             afd.global_stats.local_mask.store(local_mask, .release);
-            afd.global_stats.quant_mode.store(quant_mode, .release);
+            afd.global_stats.quant_mode.store(local_quant, .release);
+            afd.global_stats.remote_quant_mode.store(effective_remote_quant, .release);
+            afd.global_stats.dual_quant.store(has_local_fp8 or (remote_cnt > 0 and rq.dual_quant), .release);
             afd.global_stats.execution_topology.store(if (remote_cnt > 0) 0 else 1, .release);
 
             var plan_mod = try C.Module.load(b.driver, C.kernels.experts);
@@ -239,14 +310,25 @@ pub fn Moe(comptime C: type) type {
             var fp8_prompt_down_res: usize = 0;
             var fp8_dec_up_sk4_fn: ?C.Function = null;
             var fp8_dec_up_red_fn: ?C.Function = null;
+            var fp8_dec_up_fused_fn: ?C.Function = null;
             var fp8_dec_down_sk_fn: ?C.Function = null;
             var router_sh_dec_r: [5]?C.Function = @splat(null);
             var bf16_ex: ?Bx = null;
             var sh_stream: ?C.Stream = null;
             var ev_fork: ?C.Event = null;
             var ev_join: ?C.Event = null;
-            if (local_cnt > 0) {
-                if (c.moe_fp8) {
+            errdefer {
+                if (ev_join) |*e| e.deinit();
+                if (ev_fork) |*e| e.deinit();
+                if (sh_stream) |*s| s.deinit();
+                if (fp8_fast_mod_owned) if (fp8_fast_mod) |*m| m.unload();
+                if (fp8_ex) |*f| f.unload();
+                if (bf16_ex) |*bf| bf.unload();
+            }
+            const need_fp8_kernels = (local_cnt > 0 and c.moe_fp8) or has_local_fp8;
+            const need_bf16_kernels = local_cnt > 0 and !c.moe_fp8;
+            if (need_fp8_kernels or need_bf16_kernels) {
+                if (need_fp8_kernels) {
                     fp8_ex = try Fx.load(b.driver, sms);
                     if (shared_fast_mod) |m| {
                         fp8_fast_mod = m;
@@ -267,6 +349,7 @@ pub fn Moe(comptime C: type) type {
                         fp8_prompt_down_fn = m.function("qwen4_fp8_prompt_down") catch null;
                         fp8_dec_up_sk4_fn = m.function("qwen4_fp8_decode_up_sk4") catch null;
                         fp8_dec_up_red_fn = m.function("qwen4_fp8_decode_up_reduce_swiglu") catch null;
+                        fp8_dec_up_fused_fn = m.function("qwen4_fp8_decode_up_fused") catch null;
                         fp8_dec_down_sk_fn = m.function("qwen4_fp8_decode_down_sk") catch null;
                         router_sh_dec_r = .{
                             m.function("qwen4_moe_router_sh_r1") catch null,
@@ -282,15 +365,17 @@ pub fn Moe(comptime C: type) type {
                             fp8_prompt_down_res = @max(1, f.occupancy(128, 0) catch 3) * sms;
                         }
                         if (fp8_prompt_up_fn != null and fp8_prompt_down_fn != null) {
-                            std.log.info("qwen4_moe: sm_120a FP8 experts enabled (prompt occ_up={d}/SM occ_dn={d}/SM, decode_sk={} router_sh={})", .{
+                            std.log.info("qwen4_moe: sm_120a FP8 experts enabled (prompt occ_up={d}/SM occ_dn={d}/SM, decode_sk={} decode_fused={} router_sh={})", .{
                                 fp8_prompt_up_res / sms,
                                 fp8_prompt_down_res / sms,
                                 fp8_dec_up_sk4_fn != null and fp8_dec_up_red_fn != null and fp8_dec_down_sk_fn != null,
+                                fp8_dec_up_fused_fn != null,
                                 router_sh_dec_r[0] != null,
                             });
                         }
                     }
-                } else {
+                }
+                if (need_bf16_kernels) {
                     bf16_ex = try Bx.load(b.driver, sms);
                 }
                 if (C.Stream.init(b.driver, true)) |ss| {
@@ -310,14 +395,6 @@ pub fn Moe(comptime C: type) type {
                         ss_m.deinit();
                     }
                 } else |_| {}
-            }
-            errdefer {
-                if (ev_join) |*e| e.deinit();
-                if (ev_fork) |*e| e.deinit();
-                if (sh_stream) |*s| s.deinit();
-                if (fp8_fast_mod_owned) if (fp8_fast_mod) |*m| m.unload();
-                if (fp8_ex) |*f| f.unload();
-                if (bf16_ex) |*bf| bf.unload();
             }
 
             const route_fn = try hc_mod.function("qwen4_moe_route");
@@ -340,7 +417,48 @@ pub fn Moe(comptime C: type) type {
             }
 
             const pre = reader.namespace.prefix();
-            if (local_cnt > 0) {
+            if (has_local_fp8) {
+                const fp8_dir = local_fp8_dir.?;
+                const fp8_cfg_path = try std.fs.path.join(a, &.{ fp8_dir, "config.json" });
+                defer a.free(fp8_cfg_path);
+                const fp8_cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, fp8_cfg_path, a, .limited(1 << 24));
+                defer a.free(fp8_cfg_text);
+                var fp8_prob: cfg.Problem = .{};
+                var fp8_cfg = try cfg.parse(a, fp8_cfg_text, &fp8_prob);
+                defer fp8_cfg.deinit();
+                if (!fp8_cfg.is_moe or !fp8_cfg.moe_fp8 or
+                    fp8_cfg.layers != c.layers or fp8_cfg.hidden != c.hidden or
+                    fp8_cfg.num_experts != c.num_experts or fp8_cfg.topk != c.topk or
+                    fp8_cfg.moe_intermediate != c.moe_intermediate)
+                {
+                    std.log.err("qwen4_moe: secondary FP8 checkpoint geometry/quant mismatch in {s}", .{fp8_dir});
+                    return error.SecondaryCheckpointMismatch;
+                }
+                var fp8_reader = try Reader.open(a, io, fp8_dir, &fp8_cfg, &fp8_prob);
+                defer fp8_reader.close();
+
+                // Fail-closed expert_contract check: verify tokenizer.json and all 40 BF16 routers match bit-for-bit.
+                const bf16_ev = try ec.coordinatorWithSpec(a, io, dir, config_text, reader, afd.qwen4Spec(), afd.AFD_QUANT_BF16, other_mask);
+                const fp8_ev = try ec.coordinatorWithSpec(a, io, fp8_dir, fp8_cfg_text, &fp8_reader, afd.qwen4Spec(), afd.AFD_QUANT_FP8B128, other_mask);
+                if (!std.mem.eql(u8, &bf16_ev.tokenizer_sha256, &fp8_ev.tokenizer_sha256) or
+                    !std.mem.eql(u8, &bf16_ev.routers_sha256, &fp8_ev.routers_sha256))
+                {
+                    std.log.err("qwen4_moe: local BF16+FP8 expert_contract mismatch between {s} and {s}", .{ dir, fp8_dir });
+                    return error.SecondaryContractMismatch;
+                }
+                const fp8_pre = fp8_reader.namespace.prefix();
+                std.log.info(
+                    "qwen4_moe: LOCAL SINGLE-GPU BF16+FP8 SANDWICH (bf16={d}, fp8={d}, mask=0x{x}, contract=VERIFIED)",
+                    .{ local_cnt, other_cnt, local_mask },
+                );
+                for (0..c.layers) |li| {
+                    if (((local_mask >> @intCast(li)) & 1) != 0) {
+                        local_layers[li] = try loadBf16Layer(b, &(bf16_ex.?), reader, pre, li, c);
+                    } else {
+                        local_layers[li] = try loadFp8Layer(a, b, &fp8_reader, fp8_pre, li, &fp8_cfg);
+                    }
+                }
+            } else if (local_cnt > 0) {
                 std.log.info("qwen4_moe: loading {d}/{d} local {s} expert layers onto GPU (remote={d}, mask=0x{x})...", .{
                     local_cnt,
                     c.layers,
@@ -376,8 +494,10 @@ pub fn Moe(comptime C: type) type {
                     c.num_experts,
                     c.topk,
                     c.layers,
-                    quant_mode,
+                    local_quant,
+                    rq.expected_remote_quant,
                     remote_mask,
+                    proof,
                 );
                 cp.registerGlobal();
                 client_ptr = cp;
@@ -415,6 +535,7 @@ pub fn Moe(comptime C: type) type {
                 .fp8_prompt_down_res = fp8_prompt_down_res,
                 .fp8_dec_up_sk4_fn = fp8_dec_up_sk4_fn,
                 .fp8_dec_up_red_fn = fp8_dec_up_red_fn,
+                .fp8_dec_up_fused_fn = fp8_dec_up_fused_fn,
                 .fp8_dec_down_sk_fn = fp8_dec_down_sk_fn,
                 .router_sh_dec_r = router_sh_dec_r,
                 .bf16_ex = bf16_ex,
@@ -903,32 +1024,37 @@ pub fn Moe(comptime C: type) type {
                 _ = mark;
                 return y_out;
             }
-            const dec_r_idx: usize = if (rows == 1) 0 else if (rows == 2) 1 else if (rows <= 4) 2 else if (rows <= 8) 3 else 4;
-            const fused_router_sh = (local_ll != null and !gpu.in_prefill and rows <= 16 and (H & 7) == 0 and
-                self.router_sh_dec_r[dec_r_idx] != null and
+            const fused_router_sh_ok = (local_ll != null and !gpu.in_prefill and (H & 7) == 0 and
+                self.router_sh_dec_r[4] != null and
                 moe_w.gate.params.format == .bf16 and moe_w.shared_gate_proj.params.format == .bf16 and
                 moe_w.shared_up_proj.params.format == .bf16 and moe_w.shared_gate.params.format == .bf16);
             var sh_act_fused: ?Tensor = null;
-            if (fused_router_sh) {
+            if (fused_router_sh_ok) {
                 const sa = try scratch.take(rows, sh_inter, .bf16);
                 sh_act_fused = sa;
-                var a: C.Args = .{};
-                a.add(x.buffer.ptr + x.offset);
-                a.add(moe_w.gate.weight.ptr);
-                a.add(moe_w.shared_gate_proj.weight.ptr);
-                a.add(moe_w.shared_up_proj.weight.ptr);
-                a.add(moe_w.shared_gate.weight.ptr);
-                a.add(logits.buffer.ptr + logits.offset);
-                a.add(sa.buffer.ptr + sa.offset);
-                a.add(sh_gate.buffer.ptr + sh_gate.offset);
-                a.add(@as(c_int, @intCast(rows)));
-                a.add(@as(c_int, @intCast(H)));
-                a.add(@as(c_int, @intCast(E)));
-                a.add(@as(c_int, @intCast(sh_inter)));
-                try C.launch.launch(self.router_sh_dec_r[dec_r_idx].?, .{
-                    .grid = .{ .x = @intCast(E + sh_inter + 1) },
-                    .block = .{ .x = 256 },
-                }, self.backend.stream, &a);
+                var r0: usize = 0;
+                while (r0 < rows) : (r0 += 16) {
+                    const chunk = @min(@as(usize, 16), rows - r0);
+                    const dec_r_idx: usize = if (chunk == 1) 0 else if (chunk == 2) 1 else if (chunk <= 4) 2 else if (chunk <= 8) 3 else 4;
+                    const rsh_fn = self.router_sh_dec_r[dec_r_idx] orelse self.router_sh_dec_r[4].?;
+                    var a: C.Args = .{};
+                    a.add(x.buffer.ptr + x.offset + r0 * H * 2);
+                    a.add(moe_w.gate.weight.ptr);
+                    a.add(moe_w.shared_gate_proj.weight.ptr);
+                    a.add(moe_w.shared_up_proj.weight.ptr);
+                    a.add(moe_w.shared_gate.weight.ptr);
+                    a.add(logits.buffer.ptr + logits.offset + r0 * E * 2);
+                    a.add(sa.buffer.ptr + sa.offset + r0 * sh_inter * 2);
+                    a.add(sh_gate.buffer.ptr + sh_gate.offset + r0 * 2);
+                    a.add(@as(c_int, @intCast(chunk)));
+                    a.add(@as(c_int, @intCast(H)));
+                    a.add(@as(c_int, @intCast(E)));
+                    a.add(@as(c_int, @intCast(sh_inter)));
+                    try C.launch.launch(rsh_fn, .{
+                        .grid = .{ .x = @intCast(E + sh_inter + 1) },
+                        .block = .{ .x = 256 },
+                    }, self.backend.stream, &a);
+                }
             } else {
                 try gpu.project(moe_w.gate, x, logits);
             }
@@ -976,7 +1102,8 @@ pub fn Moe(comptime C: type) type {
                 var used_contig_fp8 = false;
                 var inv_rank_ptr: u64 = 0;
 
-                const use_fast_dec_fp8 = self.c.moe_fp8 and !is_prompt and
+                const layer_fp8 = (ll.layer_desc.format == .fp8g);
+                const use_fast_dec_fp8 = layer_fp8 and !is_prompt and
                     self.fp8_dec_up_sk4_fn != null and self.fp8_dec_up_red_fn != null and self.fp8_dec_down_sk_fn != null and
                     (H % 128 == 0) and (I % 128 == 0) and ((H / 128) >= 4) and ((I / 128) >= 4);
 
@@ -985,8 +1112,6 @@ pub fn Moe(comptime C: type) type {
                     const up_nb = I / 32;
                     const dn_kg = I / 32;
                     const dn_nb = H / 32;
-                    const part_up_t = try scratch.take(4 * pairs, 2 * I, .f32);
-                    const part_up_ptr = part_up_t.buffer.ptr + part_up_t.offset;
                     var items_ptr: u64 = 0;
                     var counts_ptr: u64 = 0;
                     var members_ptr: u64 = ids_t.buffer.ptr + ids_t.offset;
@@ -1012,9 +1137,9 @@ pub fn Moe(comptime C: type) type {
                         counts_ptr = plan.counts;
                         members_ptr = plan.members;
                     }
-                    // 1. All-188-SM Split-K=4x4 FP8 UP (512 CTAs at B=1, grouped deduplication at B=2..16!)
-                    {
-                        const up_grid = @min(max_it * up_nb * 4, @as(usize, 4096));
+                    if (rows >= 3 and self.fp8_dec_up_fused_fn != null) {
+                        // 0-ULP bit-identical fused UP + SwiGLU (zero part_up VRAM traffic, zero reduce launch)
+                        const up_grid = @min(max_it * up_nb, @as(usize, 4096));
                         var a: C.Args = .{};
                         a.add(in_up.x);
                         a.add(@as(c_int, @intCast(in_up.stride)));
@@ -1026,27 +1151,53 @@ pub fn Moe(comptime C: type) type {
                         a.add(items_ptr);
                         a.add(counts_ptr);
                         a.add(members_ptr);
-                        a.add(part_up_ptr);
+                        a.add(act_t.buffer.ptr + act_t.offset);
                         a.add(@as(c_int, @intCast(I)));
-                        a.add(@as(c_int, @intCast(pairs)));
+                        a.add(ll.layer_desc.limit);
                         a.add(@as(c_int, -1));
-                        try C.launch.launch(self.fp8_dec_up_sk4_fn.?, .{
+                        try C.launch.launch(self.fp8_dec_up_fused_fn.?, .{
                             .grid = .{ .x = @intCast(up_grid) },
                             .block = .{ .x = 128 },
                         }, self.backend.stream, &a);
-                    }
-                    // 2. Deterministic Split-K Reduce + exact SwiGLU
-                    {
-                        var a: C.Args = .{};
-                        a.add(part_up_ptr);
-                        a.add(act_t.buffer.ptr + act_t.offset);
-                        a.add(@as(c_int, @intCast(pairs)));
-                        a.add(@as(c_int, @intCast(I)));
-                        a.add(ll.layer_desc.limit);
-                        try C.launch.launch(self.fp8_dec_up_red_fn.?, .{
-                            .grid = .{ .x = @intCast((I + 127) / 128), .y = @intCast(pairs) },
-                            .block = .{ .x = 128 },
-                        }, self.backend.stream, &a);
+                    } else {
+                        const part_up_t = try scratch.take(4 * pairs, 2 * I, .f32);
+                        const part_up_ptr = part_up_t.buffer.ptr + part_up_t.offset;
+                        // 1. All-188-SM Split-K=4x4 FP8 UP (512 CTAs at B=1..2)
+                        {
+                            const up_grid = @min(max_it * up_nb * 4, @as(usize, 4096));
+                            var a: C.Args = .{};
+                            a.add(in_up.x);
+                            a.add(@as(c_int, @intCast(in_up.stride)));
+                            a.add(@as(c_int, @intCast(in_up.slots)));
+                            a.add(ll.layer_desc.up);
+                            a.add(ll.layer_desc.up_scale);
+                            a.add(@as(c_int, @intCast(up_kg)));
+                            a.add(@as(c_int, @intCast(up_nb)));
+                            a.add(items_ptr);
+                            a.add(counts_ptr);
+                            a.add(members_ptr);
+                            a.add(part_up_ptr);
+                            a.add(@as(c_int, @intCast(I)));
+                            a.add(@as(c_int, @intCast(pairs)));
+                            a.add(@as(c_int, -1));
+                            try C.launch.launch(self.fp8_dec_up_sk4_fn.?, .{
+                                .grid = .{ .x = @intCast(up_grid) },
+                                .block = .{ .x = 128 },
+                            }, self.backend.stream, &a);
+                        }
+                        // 2. Deterministic Split-K Reduce + exact SwiGLU
+                        {
+                            var a: C.Args = .{};
+                            a.add(part_up_ptr);
+                            a.add(act_t.buffer.ptr + act_t.offset);
+                            a.add(@as(c_int, @intCast(pairs)));
+                            a.add(@as(c_int, @intCast(I)));
+                            a.add(ll.layer_desc.limit);
+                            try C.launch.launch(self.fp8_dec_up_red_fn.?, .{
+                                .grid = .{ .x = @intCast((I + 127) / 128), .y = @intCast(pairs) },
+                                .block = .{ .x = 128 },
+                            }, self.backend.stream, &a);
+                        }
                     }
                     // 3. All-188-SM Split-K FP8 DOWN (512 CTAs at B=1, zero reduce kernel!)
                     {
@@ -1089,7 +1240,7 @@ pub fn Moe(comptime C: type) type {
                     try self.router.route(self.backend.stream, ids_t.buffer.ptr + ids_t.offset, pairs, E, tile, plan);
                     inv_rank_ptr = plan.rank;
 
-                    if (self.c.moe_fp8) {
+                    if (layer_fp8) {
                         const use_fast_fp8 = is_prompt and self.fp8_prompt_up_fn != null and self.fp8_prompt_down_fn != null and self.invert_members_fn != null and self.combine_add_shared_ranked_fn != null and ((H & 7) == 0) and ((I / 32) % 2 == 0) and ((H / 32) % 4 == 0);
                         if (use_fast_fp8) {
                             used_contig_fp8 = true;

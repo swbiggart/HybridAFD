@@ -8,6 +8,13 @@ All parsers and validators fail closed on missing or unknown schema identifiers.
 """
 from __future__ import annotations
 
+from packages.eval_contracts import (
+    EVAL_PROGRESS_SCHEMA,
+    FINALIST_DECK_SCHEMA,
+    QUANT_QUALITY_CAPTURE_SCHEMA,
+    QUANT_QUALITY_REPORT_SCHEMA,
+)
+
 ASSETS_MANIFEST_SCHEMA = "hybridafd.assets_manifest.v1"
 BASELINES_SCHEMA = "hybridafd.baselines.v1"
 BENCH_RUN_SCHEMA = "hybridafd.bench_run.v1"
@@ -30,7 +37,15 @@ TOPOLOGY_SCHEMA = "hybridafd.topology.v1"
 TUNING_SCHEMA = "hybridafd.tuning.v1"
 TUNING_SWEEP_LOG_SCHEMA = "hybridafd.tuning_sweep_log.v1"
 
+FIDELITY_PARETO_SCHEMA = "hybridafd.fidelity_pareto.v1"
+PLAN_DECISION_SCHEMA = "hybridafd.plan_decision.v1"
 ALL_SCHEMAS: dict[str, str] = {
+    "eval_progress": EVAL_PROGRESS_SCHEMA,
+    "fidelity_pareto": FIDELITY_PARETO_SCHEMA,
+    "finalist_deck": FINALIST_DECK_SCHEMA,
+    "plan_decision": PLAN_DECISION_SCHEMA,
+    "quant_quality_capture": QUANT_QUALITY_CAPTURE_SCHEMA,
+    "quant_quality_report": QUANT_QUALITY_REPORT_SCHEMA,
     "assets_manifest": ASSETS_MANIFEST_SCHEMA,
     "baselines": BASELINES_SCHEMA,
     "bench_run": BENCH_RUN_SCHEMA,
@@ -64,3 +79,13 @@ HISTORICAL_BENCHMARK_SCHEMAS: frozenset[str] = frozenset({
     BENCHMARK_SCHEMA,
     "hybridafd.benchmark.v2",
 })
+
+
+def validate_eval_progress_event(event: dict) -> list[str]:
+    """Return contract errors for a known event, without accepting extensions as data."""
+    from packages.eval_contracts.progress import validate
+
+    try:
+        return [] if validate(event) else ["unknown evaluation event"]
+    except ValueError as exc:
+        return [str(exc)]

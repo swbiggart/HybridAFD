@@ -3420,6 +3420,13 @@ kernel void q4_metal_gdn_prefill(
 // ============================================================================
 // 8. Metal 4 NAX Prefill Accelerators for QSA & Chunked WY-GDN (PR 3.0c)
 // ============================================================================
+#ifndef TF_PAGE_TOKENS
+#define TF_PAGE_TOKENS 256
+inline ulong tf_page_offset(device const uint* table, uint pos, ulong page_bytes, ulong row_bytes) {
+    return ulong(table[pos / TF_PAGE_TOKENS]) * page_bytes + ulong(pos % TF_PAGE_TOKENS) * row_bytes;
+}
+#endif
+
 #if defined(HYBRIDAFD_HAS_NAX) && HYBRIDAFD_HAS_NAX
 
 struct QsaFlashArgs {
@@ -3433,20 +3440,29 @@ struct QsaFlashArgs {
 
 // 64-thread Zero-Merge NAX GQA-Flash QSA Prefill (D=256, G = heads/kvh <= 16)
 // grid = (KVH, rows, 1), TG = (64, 1, 1) -> 2 simdgroups split D=256 into 0..127 and 128..255!
-[[max_total_threads_per_threadgroup(64)]]
-kernel void q4_metal_qsa_flash_nax(
-    const device bfloat* Q [[buffer(0)]],
-    const device bfloat* Kc [[buffer(1)]],
-    const device bfloat* Vc [[buffer(2)]],
-    const device int* IDS [[buffer(3)]],
-    const device int* NK [[buffer(4)]],
-    const device int* SPARSE [[buffer(5)]],
-    device bfloat* OUT [[buffer(6)]],
-    constant QsaFlashArgs& a [[buffer(7)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]) {
+struct QsaFlashTile {
+    bfloat tg_q[16][256];
+    float tg_s[16][32];
+    bfloat tg_p[16][32];
+    long tg_ids[32];
+    float tg_alpha[16];
+};
+
+template<bool Paged>
+inline void q4_flash_tile(
+    const device bfloat* Q,
+    const device bfloat* Kc,
+    const device bfloat* Vc,
+    const device int* IDS,
+    const device int* NK,
+    const device int* SPARSE,
+    device bfloat* OUT,
+    constant QsaFlashArgs& a,
+    uint tid,
+    uint sg,
+    uint lane,
+    uint2 tg,
+    threadgroup QsaFlashTile& tile, const device uint* pages, ulong page_bytes) {
     using namespace mpp::tensor_ops;
     constexpr uint D = 256u;
     const uint kvh = tg.x;
@@ -3456,22 +3472,17 @@ kernel void q4_metal_qsa_flash_nax(
     const uint h0 = kvh * G;
     const int n_keys = NK[r];
     const bool sparse = (SPARSE[r] != 0);
-    const device int* ids = IDS + size_t(r) * a.ids_stride;
+    const device int* ids = sparse ? IDS + size_t(r) * a.ids_stride : IDS;
     const size_t kv_stride = size_t(a.kvh) * D;
 
     const uint dh = sg; // 0 or 1
     const uint d_base = dh * 128u;
 
-    threadgroup bfloat tg_q[16][256];
-    threadgroup float tg_s[16][32];
-    threadgroup bfloat tg_p[16][32];
-    threadgroup int tg_ids[32];
-    threadgroup float tg_alpha[16];
 
     for (uint idx = tid; idx < 16u * 64u; idx += 64u) {
         const uint gh = idx >> 6;
         const uint c4 = idx & 63u;
-        threadgroup bfloat4* dst = (threadgroup bfloat4*)(&tg_q[gh][c4 * 4u]);
+        threadgroup bfloat4* dst = (threadgroup bfloat4*)(&tile.tg_q[gh][c4 * 4u]);
         if (gh < G) {
             const device bfloat4* src = (const device bfloat4*)(Q + (size_t(r) * a.heads + h0 + gh) * D);
             *dst = bfloat4(float4(src[c4]) * a.scale);
@@ -3503,14 +3514,19 @@ kernel void q4_metal_qsa_flash_nax(
     #pragma clang loop unroll(full)
     for (short i = 0; i < 16; ++i) { o0[i] = 0.0f; o1[i] = 0.0f; o2[i] = 0.0f; o3[i] = 0.0f; }
 
-    auto p_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(&tg_p[0][0], dextents<int32_t, 2>(32, 16));
+    auto p_ten = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(&tile.tg_p[0][0], dextents<int32_t, 2>(32, 16));
     float m_lo = -INFINITY, l_lo = 0.0f;
     float m_hi = -INFINITY, l_hi = 0.0f;
 
     for (int j0 = 0; j0 < n_keys; j0 += 32) {
         const int cnt = min(32, n_keys - j0);
         if (dh == 0u) {
-            tg_ids[lane] = (int(lane) < cnt) ? (sparse ? ids[j0 + int(lane)] : (j0 + int(lane))) : -1;
+            // Resolve the logical key just once per tile for both K and V.
+            // Offsets are 64-bit bfloat elements relative to this layer in page zero.
+            const int key = (int(lane) < cnt) ? (sparse ? ids[j0 + int(lane)] : (j0 + int(lane))) : -1;
+            tile.tg_ids[lane] = key < 0 ? -1L : long(Paged
+                ? tf_page_offset(pages, uint(key), page_bytes, kv_stride * 2ul) / 2ul
+                : ulong(key) * kv_stride);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3519,19 +3535,19 @@ kernel void q4_metal_qsa_flash_nax(
         #pragma clang loop unroll(full)
         for (short i = 0; i < 16; ++i) s_c[i] = 0.0f;
 
-        const int kid0 = tg_ids[uint(home.y) + 0u];
-        const int kid1 = tg_ids[uint(home.y) + 8u];
-        const int kid2 = tg_ids[uint(home.y) + 16u];
-        const int kid3 = tg_ids[uint(home.y) + 24u];
-        const device bfloat* kp0 = (kid0 >= 0) ? (Kc + size_t(kid0) * kv_stride + size_t(kvh) * D + d_base) : nullptr;
-        const device bfloat* kp1 = (kid1 >= 0) ? (Kc + size_t(kid1) * kv_stride + size_t(kvh) * D + d_base) : nullptr;
-        const device bfloat* kp2 = (kid2 >= 0) ? (Kc + size_t(kid2) * kv_stride + size_t(kvh) * D + d_base) : nullptr;
-        const device bfloat* kp3 = (kid3 >= 0) ? (Kc + size_t(kid3) * kv_stride + size_t(kvh) * D + d_base) : nullptr;
+        const long kid0 = tile.tg_ids[uint(home.y) + 0u];
+        const long kid1 = tile.tg_ids[uint(home.y) + 8u];
+        const long kid2 = tile.tg_ids[uint(home.y) + 16u];
+        const long kid3 = tile.tg_ids[uint(home.y) + 24u];
+        const device bfloat* kp0 = (kid0 >= 0) ? (Kc + size_t(kid0) + size_t(kvh) * D + d_base) : nullptr;
+        const device bfloat* kp1 = (kid1 >= 0) ? (Kc + size_t(kid1) + size_t(kvh) * D + d_base) : nullptr;
+        const device bfloat* kp2 = (kid2 >= 0) ? (Kc + size_t(kid2) + size_t(kvh) * D + d_base) : nullptr;
+        const device bfloat* kp3 = (kid3 >= 0) ? (Kc + size_t(kid3) + size_t(kvh) * D + d_base) : nullptr;
 
         for (uint k0 = 0u; k0 < 128u; k0 += 16u) {
             const uint kk = k0 + uint(home.x);
-            const bfloat4 q0 = *(const threadgroup bfloat4*)(&tg_q[uint(home.y)][d_base + kk]);
-            const bfloat4 q1 = *(const threadgroup bfloat4*)(&tg_q[uint(home.y) + 8u][d_base + kk]);
+            const bfloat4 q0 = *(const threadgroup bfloat4*)(&tile.tg_q[uint(home.y)][d_base + kk]);
+            const bfloat4 q1 = *(const threadgroup bfloat4*)(&tile.tg_q[uint(home.y) + 8u][d_base + kk]);
             const bfloat4 b0 = kp0 ? *(const device bfloat4*)(kp0 + kk) : bfloat4(bfloat(0.0f));
             const bfloat4 b1 = kp1 ? *(const device bfloat4*)(kp1 + kk) : bfloat4(bfloat(0.0f));
             const bfloat4 b2 = kp2 ? *(const device bfloat4*)(kp2 + kk) : bfloat4(bfloat(0.0f));
@@ -3549,11 +3565,11 @@ kernel void q4_metal_qsa_flash_nax(
             #pragma clang loop unroll(full)
             for (short i = 0; i < 4; ++i) {
                 const uint c0 = uint(home.x) + uint(i);
-                tg_s[uint(home.y)][c0]            = s_c[i];
-                tg_s[uint(home.y)][c0 + 16u]      = s_c[8 + i];
+                tile.tg_s[uint(home.y)][c0]            = s_c[i];
+                tile.tg_s[uint(home.y)][c0 + 16u]      = s_c[8 + i];
                 if (G > 8u) {
-                    tg_s[uint(home.y) + 8u][c0]       = s_c[4 + i];
-                    tg_s[uint(home.y) + 8u][c0 + 16u] = s_c[12 + i];
+                    tile.tg_s[uint(home.y) + 8u][c0]       = s_c[4 + i];
+                    tile.tg_s[uint(home.y) + 8u][c0 + 16u] = s_c[12 + i];
                 }
             }
         }
@@ -3564,11 +3580,11 @@ kernel void q4_metal_qsa_flash_nax(
             #pragma clang loop unroll(full)
             for (short i = 0; i < 4; ++i) {
                 const uint c0 = uint(home.x) + uint(i);
-                s_c[i]      += tg_s[uint(home.y)][c0];
-                s_c[8 + i]  += tg_s[uint(home.y)][c0 + 16u];
+                s_c[i]      += tile.tg_s[uint(home.y)][c0];
+                s_c[8 + i]  += tile.tg_s[uint(home.y)][c0 + 16u];
                 if (G > 8u) {
-                    s_c[4 + i]  += tg_s[uint(home.y) + 8u][c0];
-                    s_c[12 + i] += tg_s[uint(home.y) + 8u][c0 + 16u];
+                    s_c[4 + i]  += tile.tg_s[uint(home.y) + 8u][c0];
+                    s_c[12 + i] += tile.tg_s[uint(home.y) + 8u][c0 + 16u];
                 }
             }
             float mb_lo = -INFINITY, mb_hi = -INFINITY;
@@ -3584,7 +3600,7 @@ kernel void q4_metal_qsa_flash_nax(
             const float mn_lo = metal::max(m_lo, mb_lo);
             const float a_lo = (m_lo == -INFINITY) ? 0.0f : metal::exp2((m_lo - mn_lo) * LOG2E);
             l_lo *= a_lo;
-            if (home.x == 0) tg_alpha[uint(home.y)] = a_lo;
+            if (home.x == 0) tile.tg_alpha[uint(home.y)] = a_lo;
             float ls_lo = 0.0f;
             #pragma clang loop unroll(full)
             for (short i = 0; i < 4; ++i) {
@@ -3593,8 +3609,8 @@ kernel void q4_metal_qsa_flash_nax(
                 const float e00 = (c0 < cnt) ? metal::exp2((s_c[i] - mn_lo) * LOG2E) : 0.0f;
                 const float e01 = (c1 < cnt) ? metal::exp2((s_c[8 + i] - mn_lo) * LOG2E) : 0.0f;
                 ls_lo += e00 + e01;
-                tg_p[uint(home.y)][c0] = bfloat(e00);
-                tg_p[uint(home.y)][c1] = bfloat(e01);
+                tile.tg_p[uint(home.y)][c0] = bfloat(e00);
+                tile.tg_p[uint(home.y)][c1] = bfloat(e01);
             }
             ls_lo += simd_shuffle_xor(ls_lo, 1); ls_lo += simd_shuffle_xor(ls_lo, 8);
             l_lo += ls_lo;
@@ -3605,7 +3621,7 @@ kernel void q4_metal_qsa_flash_nax(
                 const float mn_hi = metal::max(m_hi, mb_hi);
                 const float a_hi = (m_hi == -INFINITY) ? 0.0f : metal::exp2((m_hi - mn_hi) * LOG2E);
                 l_hi *= a_hi;
-                if (home.x == 0) tg_alpha[uint(home.y) + 8u] = a_hi;
+                if (home.x == 0) tile.tg_alpha[uint(home.y) + 8u] = a_hi;
                 float ls_hi = 0.0f;
                 #pragma clang loop unroll(full)
                 for (short i = 0; i < 4; ++i) {
@@ -3614,8 +3630,8 @@ kernel void q4_metal_qsa_flash_nax(
                     const float e10 = (c0 < cnt) ? metal::exp2((s_c[4 + i] - mn_hi) * LOG2E) : 0.0f;
                     const float e11 = (c1 < cnt) ? metal::exp2((s_c[12 + i] - mn_hi) * LOG2E) : 0.0f;
                     ls_hi += e10 + e11;
-                    tg_p[uint(home.y) + 8u][c0] = bfloat(e10);
-                    tg_p[uint(home.y) + 8u][c1] = bfloat(e11);
+                    tile.tg_p[uint(home.y) + 8u][c0] = bfloat(e10);
+                    tile.tg_p[uint(home.y) + 8u][c1] = bfloat(e11);
                 }
                 ls_hi += simd_shuffle_xor(ls_hi, 1); ls_hi += simd_shuffle_xor(ls_hi, 8);
                 l_hi += ls_hi;
@@ -3624,8 +3640,8 @@ kernel void q4_metal_qsa_flash_nax(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float a_lo = tg_alpha[uint(home.y)];
-        const float a_hi = (G > 8u) ? tg_alpha[uint(home.y) + 8u] : 0.0f;
+        const float a_lo = tile.tg_alpha[uint(home.y)];
+        const float a_hi = (G > 8u) ? tile.tg_alpha[uint(home.y) + 8u] : 0.0f;
         #pragma clang loop unroll(full)
         for (short i = 0; i < 4; ++i) {
             o0[i] *= a_lo; o0[8 + i] *= a_lo;
@@ -3642,10 +3658,10 @@ kernel void q4_metal_qsa_flash_nax(
 
         for (int ks = 0; ks < 2; ++ks) {
             auto p_s = p_ten.slice<16, 16>(ks * 16, 0);
-            const int vid0 = tg_ids[ks * 16 + int(home.y)];
-            const int vid1 = tg_ids[ks * 16 + int(home.y) + 8];
-            const device bfloat* vp0 = (vid0 >= 0) ? (Vc + size_t(vid0) * kv_stride + size_t(kvh) * D + d_base) : nullptr;
-            const device bfloat* vp1 = (vid1 >= 0) ? (Vc + size_t(vid1) * kv_stride + size_t(kvh) * D + d_base) : nullptr;
+            const long vid0 = tile.tg_ids[ks * 16 + int(home.y)];
+            const long vid1 = tile.tg_ids[ks * 16 + int(home.y) + 8];
+            const device bfloat* vp0 = (vid0 >= 0) ? (Vc + size_t(vid0) + size_t(kvh) * D + d_base) : nullptr;
+            const device bfloat* vp1 = (vid1 >= 0) ? (Vc + size_t(vid1) + size_t(kvh) * D + d_base) : nullptr;
             #define Q4_DO_VTILE(BASE, OREG) \
                 { \
                     const uint c0 = (BASE) + uint(home.x); \
@@ -3669,13 +3685,13 @@ kernel void q4_metal_qsa_flash_nax(
     }
 
     if (dh == 0u && home.x == 0) {
-        tg_alpha[uint(home.y)]      = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
-        tg_alpha[uint(home.y) + 8u] = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+        tile.tg_alpha[uint(home.y)]      = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
+        tile.tg_alpha[uint(home.y) + 8u] = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float il_lo = tg_alpha[uint(home.y)];
-    const float il_hi = tg_alpha[uint(home.y) + 8u];
+    const float il_lo = tile.tg_alpha[uint(home.y)];
+    const float il_hi = tile.tg_alpha[uint(home.y) + 8u];
     const uint g_lo = uint(home.y);
     const uint g_hi = g_lo + 8u;
     if (g_lo < G) {
@@ -3704,6 +3720,44 @@ kernel void q4_metal_qsa_flash_nax(
     }
 }
 
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4_metal_qsa_flash_nax(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* Kc [[buffer(1)]],
+    const device bfloat* Vc [[buffer(2)]],
+    const device int* IDS [[buffer(3)]],
+    const device int* NK [[buffer(4)]],
+    const device int* SPARSE [[buffer(5)]],
+    device bfloat* OUT [[buffer(6)]],
+    constant QsaFlashArgs& a [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup QsaFlashTile tile;
+    q4_flash_tile<false>(Q, Kc, Vc, IDS, NK, SPARSE, OUT, a, tid, sg, lane, tg, tile, nullptr, 0ul);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4_metal_qsa_flash_nax_paged(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* Kc [[buffer(1)]],
+    const device bfloat* Vc [[buffer(2)]],
+    const device int* IDS [[buffer(3)]],
+    const device int* NK [[buffer(4)]],
+    const device int* SPARSE [[buffer(5)]],
+    device bfloat* OUT [[buffer(6)]],
+    constant QsaFlashArgs& a [[buffer(7)]],
+    const device uint* pages [[buffer(8)]],
+    constant ulong& page_bytes [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup QsaFlashTile tile;
+    q4_flash_tile<true>(Q, Kc, Vc, IDS, NK, SPARSE, OUT, a, tid, sg, lane, tg, tile, pages, page_bytes);
+}
+
 // NAX Indexer Scores (BM=64, BN=128, DI=128): 0-ULP vs scalar qwen4_idx_scores!
 struct IdxScoreArgs {
     uint rows;
@@ -3712,17 +3766,43 @@ struct IdxScoreArgs {
     uint top;
 };
 
-[[max_total_threads_per_threadgroup(128)]]
-kernel void q4_metal_idx_scores_nax(
-    const device bfloat* Q [[buffer(0)]],
-    const device bfloat* POOLED [[buffer(1)]],
-    const device int* COMPLETE [[buffer(2)]],
-    device float* SC [[buffer(3)]],
-    constant IdxScoreArgs& a [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]) {
+// Resolve four rows per fragment outside the head and K loops. Each physical
+// page packs TF_PAGE_TOKENS / ratio pooled rows, not TF_PAGE_TOKENS rows.
+inline ulong4 q4_pool_offsets(const device uint* pages, ulong page_bytes,
+                              uint per_page, uint row, uint live) {
+    ulong4 offset;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+        const uint b = row + 8u * i;
+        offset[i] = b < live
+            ? ulong(pages[b / per_page]) * (page_bytes / 2ul) + ulong(b % per_page) * 128ul
+            : ~0ul;
+    }
+    return offset;
+}
+
+template <typename RightT>
+inline void q4_load_pool_fragment(const device bfloat* base, ulong4 rows, ulong koff, thread RightT& out) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+        const bfloat4 v = rows[i] == ~0ul ? bfloat4(bfloat(0.0f))
+            : *(const device bfloat4*)(base + rows[i] + koff);
+        out[4*i] = v.x; out[4*i+1] = v.y; out[4*i+2] = v.z; out[4*i+3] = v.w;
+    }
+}
+
+template<bool Paged>
+inline void q4_index_tile(
+    const device bfloat* Q,
+    const device bfloat* POOLED,
+    const device int* COMPLETE,
+    device float* SC,
+    constant IdxScoreArgs& a,
+    uint tid,
+    uint sg,
+    uint lane,
+    uint2 tg,
+    threadgroup bfloat (*Qs)[32], const device uint* pages, ulong page_bytes, uint per_page) {
     using namespace mpp::tensor_ops;
     const uint r0 = tg.y * 64u;
     const uint b0 = tg.x * 128u;
@@ -3748,11 +3828,17 @@ kernel void q4_metal_idx_scores_nax(
     #pragma clang loop unroll(full)
     for (short i = 0; i < 16; ++i) { sum00[i] = 0.0f; sum01[i] = 0.0f; sum10[i] = 0.0f; sum11[i] = 0.0f; }
 
-    threadgroup bfloat Qs[64][32];
     const uint rx0 = tid >> 2;
     const uint cx8 = (tid & 3u) * 8u;
     const uint bn0 = b0 + sg_n * 64u + uint(home.y);
     const uint bn2 = bn0 + 32u;
+    // Rows beyond max_comp may be unmapped, even when the score stride is large.
+    const uint live = min(a.nb, uint(max_comp));
+    ulong4 row0, row2;
+    if (Paged) {
+        row0 = q4_pool_offsets(pages, page_bytes, per_page, bn0, live);
+        row2 = q4_pool_offsets(pages, page_bytes, per_page, bn2, live);
+    }
 
     for (uint h = 0u; h < a.hi; ++h) {
         auto c00 = op.template get_destination_cooperative_tensor<
@@ -3791,8 +3877,13 @@ kernel void q4_metal_idx_scores_nax(
                     a1[i] = xp1[off];
                 }
                 const ulong koff = ulong(k0 + kk + uint(home.x));
-                nax_load_b32_dev_safe(POOLED, bn0, a.nb, koff, 128ul, b_t0);
-                nax_load_b32_dev_safe(POOLED, bn2, a.nb, koff, 128ul, b_t1);
+                if (Paged) {
+                    q4_load_pool_fragment(POOLED, row0, koff, b_t0);
+                    q4_load_pool_fragment(POOLED, row2, koff, b_t1);
+                } else {
+                    nax_load_b32_dev_safe(POOLED, bn0, a.nb, koff, 128ul, b_t0);
+                    nax_load_b32_dev_safe(POOLED, bn2, a.nb, koff, 128ul, b_t1);
+                }
                 op.run(a0, b_t0, c00);
                 op.run(a0, b_t1, c01);
                 op.run(a1, b_t0, c10);
@@ -3837,6 +3928,39 @@ kernel void q4_metal_idx_scores_nax(
             }
         }
     }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q4_metal_idx_scores_nax(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* POOLED [[buffer(1)]],
+    const device int* COMPLETE [[buffer(2)]],
+    device float* SC [[buffer(3)]],
+    constant IdxScoreArgs& a [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup bfloat Qs[64][32];
+    q4_index_tile<false>(Q, POOLED, COMPLETE, SC, a, tid, sg, lane, tg, Qs, nullptr, 0ul, 1u);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q4_metal_idx_scores_nax_paged(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* POOLED [[buffer(1)]],
+    const device int* COMPLETE [[buffer(2)]],
+    device float* SC [[buffer(3)]],
+    constant IdxScoreArgs& a [[buffer(4)]],
+    const device uint* pages [[buffer(5)]],
+    constant ulong& page_bytes [[buffer(6)]],
+    constant uint& per_page [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup bfloat Qs[64][32];
+    q4_index_tile<true>(Q, POOLED, COMPLETE, SC, a, tid, sg, lane, tg, Qs, pages, page_bytes, per_page);
 }
 
 // ----------------------------------------------------------------------------
@@ -5808,13 +5932,6 @@ kernel void q4_metal_copy_u4(
 // ============================================================================
 // D26 Shared Growing Paged KV QSA Kernels (`kernels/metal/core/kv_pages.h`)
 // ============================================================================
-#ifndef TF_PAGE_TOKENS
-#define TF_PAGE_TOKENS 256
-inline ulong tf_page_offset(device const uint* table, uint pos, ulong page_bytes, ulong row_bytes) {
-    return ulong(table[pos / TF_PAGE_TOKENS]) * page_bytes + ulong(pos % TF_PAGE_TOKENS) * row_bytes;
-}
-#endif
-
 struct QsaStorePagedArgs {
     uint rows;
     uint start;

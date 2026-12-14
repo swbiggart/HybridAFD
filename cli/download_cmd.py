@@ -27,7 +27,7 @@ from cli.catalog import (
     Catalog,
     model_backbone_layers,
     model_layer_stats,
-    model_local_layer_bounds,
+    model_local_layer_bounds as model_local_layer_bounds,
     resolve_effective_local_layers,
 )
 from cli.errors import HybridAFDError
@@ -79,6 +79,11 @@ def list_repo_safetensors(repo: str) -> list[str]:
         if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors")
     )
     return files
+
+
+def needs_full_gpu_download(model: dict[str, Any]) -> bool:
+    """Estimate staging for interleaved source shards until an index is available."""
+    return model["slug"] == "deepseek-v41-flash"
 
 
 def resolve_role_shards_from_index(
@@ -136,7 +141,7 @@ def resolve_role_shards_from_index(
             else (base_coord + eff["local_moe_gib"]),
             1,
         )
-    if role == "gpu" and model["slug"] == "deepseek-v41-flash":
+    if role == "gpu" and needs_full_gpu_download(model):
         prepared_gib = base_coord + eff["local_moe_gib"] + engram_gib
         staging_gib = round(float(est_gib) + prepared_gib, 1)
     else:
@@ -271,7 +276,7 @@ def validate_drafter_weights(
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid drafter config.json in {drafter_dir}: {exc}")
+        raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid drafter config.json in {drafter_dir}: {exc}") from exc
 
     sha_actual: str | None = None
     expected_sha = (drafter_entry or {}).get("safetensors_sha256")
@@ -327,7 +332,7 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
         raise HybridAFDError(
             "ERR_WEIGHTS_MISMATCH",
             f"Invalid config.json in {weights_dir}: {exc}",
-        )
+        ) from exc
 
     safetensors = sorted(weights_dir.glob("*.safetensors"))
     if not safetensors:
@@ -347,7 +352,7 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
             try:
                 cur_idx = json.loads(idx_path.read_text(encoding="utf-8"))
             except Exception as exc:
-                raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid model.safetensors.index.json in {weights_dir}: {exc}")
+                raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid model.safetensors.index.json in {weights_dir}: {exc}") from exc
             if (cur_idx.get("metadata") or {}).get("hybridafd_filtered_shards"):
                 raise HybridAFDError(
                     "ERR_WEIGHTS_MISMATCH",
@@ -363,7 +368,7 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
                 referenced = sorted(set(wmap.values()))
                 missing_indexed = [s for s in referenced if s not in present]
             except Exception as exc:
-                raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid index {ref_idx_path.name} in {weights_dir}: {exc}")
+                raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid index {ref_idx_path.name} in {weights_dir}: {exc}") from exc
             if missing_indexed:
                 raise HybridAFDError(
                     "ERR_WEIGHTS_MISMATCH",
@@ -672,15 +677,16 @@ def run_download_cmd(
 
     # 2. Dry-run with no local index: emit index-first 2-step plan (never broken *layer* globs!)
     if dry_run and loaded_index is None:
+        # Reject invalid layer sizes even before a shard index is available.
         per_layer = float(model["per_layer_gib"])
-        mac_per_layer = float(model.get("mac_per_layer_gib") or per_layer)
+        float(model.get("mac_per_layer_gib") or per_layer)
         base_coord = float(model["base_coord_gib"])
         total_gib = float(model["total_gib"])
         engram_gib = float(model.get("engram_gib") or 0.0)
         if role == "mac":
             est_gib = round(stats["remote_moe_gib"], 1)
             staging_gib = est_gib
-        elif model["slug"] == "deepseek-v41-flash":
+        elif needs_full_gpu_download(model):
             # HF layer shards mix attention + routed experts, so GPU role pulls the full HF checkpoint
             # before slicer/prepare_dsv41_gpu.py extracts the K-layer GPU slice + 188.8 GiB Engram bins.
             est_gib = round(total_gib, 1)
@@ -719,7 +725,7 @@ def run_download_cmd(
             "index_command": index_fetch_cmd,
             "command": index_fetch_cmd,
         }
-        if model["slug"] == "deepseek-v41-flash" and role == "gpu":
+        if needs_full_gpu_download(model) and role == "gpu":
             res["prepare_commands"] = _dsv41_prepare_commands(target_dir, local_layers)
         return res
 
@@ -746,7 +752,7 @@ def run_download_cmd(
                     "ERR_DOWNLOAD_FAILED",
                     f"Failed to fetch model.safetensors.index.json or list repo files for {repo}: {exc}",
                     details={"command": index_fetch_cmd},
-                )
+                ) from exc
             plan = _resolve_unindexed_plan(model, role, local_layers, fallback_shards)
             cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, plan["include"], plan["exclude"])
             return _execute_shard_download(
@@ -778,7 +784,7 @@ def run_download_cmd(
             "index_command": index_fetch_cmd,
             "command": cli_cmd,
         }
-        if model["slug"] == "deepseek-v41-flash" and role == "gpu":
+        if needs_full_gpu_download(model) and role == "gpu":
             res_dry["prepare_commands"] = _dsv41_prepare_commands(target_dir, local_layers)
         elif model["slug"].startswith("inkling2-"):
             mask_flag = f"--local-layer-mask {local_layer_mask}" if local_layer_mask else f"--local-layers {local_layers}"
@@ -939,7 +945,7 @@ def _execute_shard_download(
     if index_filter_info and index_filter_info.get("filtered"):
         res["index_filtered"] = True
         res["index_filter"] = index_filter_info
-    if model["slug"] == "deepseek-v41-flash" and role == "gpu":
+    if needs_full_gpu_download(model) and role == "gpu":
         res["prepare_commands"] = _dsv41_prepare_commands(target_dir, int(plan["local_layers"]))
     return res
 

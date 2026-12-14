@@ -21,9 +21,9 @@ except ImportError:  # v0.1.0 export without horizon_tui
     VIEW_MODES = ("quiet", "spectrum", "delta", "layers")
 from cli.monitor_cmd import format_monitor_human, run_monitor_cmd
 from cli.plan_cmd import (
-    PROVEN_PRESETS,
+    PROVEN_PRESETS as PROVEN_PRESETS,
     _active_presets,
-    format_plan_human,
+    format_plan_human as format_plan_human,
     format_plan_interactive,
     run_plan_cmd,
 )
@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--lock", default=None, help="Path to hybridafd.lock.json (hybridafd.placement_plan.v1) for Tier-1 measured-ceiling predictions.")
     p_plan.add_argument("--vram", type=float, help="Total GPU VRAM in GiB (or per-GPU with --vram-per-gpu).")
     p_plan.add_argument("--vram-per-gpu", action="store_true", help="Treat --vram as per-GPU VRAM and multiply by --gpus.")
-    p_plan.add_argument("--gpus", type=int, default=1, choices=(1, 2), help="Number of GPUs (1 or 2; default 1).")
+    p_plan.add_argument("--gpus", type=int, default=None, choices=(1, 2), help="Number of GPUs (1 or 2; default 1).")
     p_plan.add_argument(
         "--gpu-arch",
         choices=("sm_120", "sm_121", "sm_90a", "sm_90", "sm_89", "sm_86", "sm_80"),
@@ -129,6 +129,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--min-ctx", type=int, default=None, help="Minimum usable context length floor in tokens.")
     # Opt-in BYO-eval ranking flags (require explicit --intelligence-file; zero bundled opinionated IQ scores)
     p_plan.add_argument("--intelligence-file", default=None, help="Path to user-supplied model_intelligence.v1 JSON file (opt-in BYO-eval Pareto ranking).")
+    p_plan.add_argument("--fidelity-report", metavar="PATH", help="Read a local quant quality report as a separate KL vs speed frontier.")
+    p_plan.add_argument("--speed-metric", choices=("c1_tok_s", "c8_agg_tok_s", "prefill_32k_tok_s"),
+                        help="Speed axis for --fidelity-report (default c1_tok_s).")
+    p_plan.add_argument("--finalists", metavar="PATH", help="Read a local finalist deck with paired results and reference controls.")
     p_plan.add_argument("--iq-domain", default=None, help=argparse.SUPPRESS)
     p_plan.add_argument("--workload-profile", default=None, choices=("interactive", "coding"), help=argparse.SUPPRESS)
     p_plan.add_argument("--iq-weight", type=float, default=None, help=argparse.SUPPRESS)
@@ -162,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--lock", default=None, help="Path to hybridafd.lock.json (hybridafd.placement_plan.v1) to populate model, layer cutoff, and topology.")
     p_w.add_argument("--model", default=None, help="Catalog model slug (required unless --probe-only or --lock).")
     p_w.add_argument("--weights", default=None, help="Local Mac checkpoint directory (required unless --probe-only).")
+    p_w.add_argument("--remote-quant", choices=("nvfp4",), help="Experimental GLM-5.3-Flash NVFP4 expert worker. Requires --direct-hf and the full NVFP4 checkpoint.")
     p_w.add_argument("--local-layers", type=int, default=None, help="First remote layer K (or rank-0 cutoff K0 when --rank1-local-layers is set).")
     p_w.add_argument("--local-layer-mask", default=None, help="Optional non-contiguous local GPU layer mask (hex 0x... or comma ranges like '6-17,20-23').")
     p_w.add_argument("--rank1-local-layers", type=int, default=None, help="Optional asymmetric TP=2 rank-1 cutoff K1 (Mac serves >= K1; printed serve 1-liner includes --gpus 2 --rank1-local-layers K1).")
@@ -192,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--lock", default=None, help="Path to hybridafd.lock.json (hybridafd.placement_plan.v1) to populate model, layer cutoff, offload, and topology.")
     p_s.add_argument("--model", default=None, help="Catalog model slug (required unless --lock is provided).")
     p_s.add_argument("--weights", required=True, help="Local GPU or standalone checkpoint directory.")
+    p_s.add_argument("--no-thinking", action="store_true", help="Disable thinking on the model server.")
     p_s.add_argument("--standalone", action="store_true", help="Run single-machine standalone inference (1x CUDA GPU on Linux or 1x Apple Silicon Mac on macOS; no remote worker).")
     p_s.add_argument("--local-layers", type=int, default=None, help="Local GPU backbone layer cutoff K (sets TF_AFD_LOCAL_LAYERS / AFD_LOCAL_LAYERS).")
     p_s.add_argument("--local-layer-mask", default=None, help="Optional non-contiguous local GPU layer mask (sets TF_AFD_LOCAL_LAYER_MASK).")
@@ -212,6 +218,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--dspark-min-k", type=int, default=None, help="Minimum adaptive DSpark draft length (1..dspark-block; default 1).")
     p_s.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode (sets AFD_ENGRAM_OFFLOAD=auto|rtx_ram|nvme|l14_nvme).")
     p_s.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode (auto, ram, rtx_ram, or nvme).")
+    p_s.add_argument("--remote-quant", default=None, choices=("mxfp4", "nvfp4", "fp8", "bf16", "fp8_pt"), help="Experimental mixed precision (mxfp4, nvfp4, fp8, bf16, or fp8_pt). Omit to require matching precision.")
+    p_s.add_argument("--fp8-weights", default=None, help="Secondary official FP8 checkpoint directory for single-GPU --standalone BF16+FP8 sandwiches (BF16 mask-capable model + --local-layer-mask).")
     p_s.add_argument("--token", default=None, help="Mac worker shared-secret token (or HYBRIDAFD_TOKEN).")
     p_s.add_argument("--host", default="127.0.0.1", help="HTTP API bind address (default 127.0.0.1).")
     p_s.add_argument("--port", type=int, default=DEFAULT_API_PORT, help=f"HTTP API port (default {DEFAULT_API_PORT}; auto-derives AFD_STATS_PORT=port+1).")
@@ -324,6 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_m.add_argument("--worker", action="append", default=[], help=f"Optional Metal worker target [id=]host:port (repeatable; default port {DEFAULT_WORKER_PORT}).")
     p_m.add_argument("--standalone", action="store_true", help="Explicitly monitor a single-machine standalone server (hides split-rig worker/wire panels).")
     p_m.add_argument("--replay", default=None, help="Replay a committed hybridafd.benchmark.v1 receipt JSON (zero hardware required).")
+    p_m.add_argument("--eval", default=None, metavar="PATH|-", help="Read evaluation progress JSONL from a file or stdin, without contacting a server.")
+    p_m.add_argument("--tab", default=None, choices=("tape", "gate5"), help="Monitor tab (default tape, g toggles the informational Gate 5 view).")
     p_m.add_argument("--window", type=int, default=3, choices=(1, 3, 10), help="Smoothing window in seconds (1, 3, or 10; default 3).")
     p_m.add_argument("--interval", type=float, default=0.5, help="Live poll interval in seconds (0.25–5.0; default 0.5 = 2 Hz; Mac health throttled to 1 Hz).")
     p_m.add_argument("--width", type=int, default=None, help="Override render width in columns (auto-detected; 92+ full, 72–91 tight).")

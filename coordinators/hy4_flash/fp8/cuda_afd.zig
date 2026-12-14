@@ -9,6 +9,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const common = @import("afd_common");
 const wire = common.afd_client;
+const afd3 = common.afd3_session;
 const stats_http = common.stats_http;
 const config = @import("config.zig");
 const policy = @import("afd_policy.zig");
@@ -21,12 +22,13 @@ pub const isLocalLayer = policy.isLocalLayer;
 pub const resolveEngramMode = policy.resolveEngramMode;
 
 pub var global_stats: GlobalStats = GlobalStats.initWithDefaults(.{
+    .quant_mode = wire.AFD_QUANT_FP8B128,
     .local_layers = policy.TOTAL_LAYERS,
     .port = wire.AFD_DEFAULT_PORT,
     .prefill_compress_enabled = false,
 });
 
-var active_slot: wire.Afd3SessionSlot = .{};
+var active_slot: afd3.Afd3SessionSlot = .{};
 
 const STATS_SPEC: stats_http.StatsFormatSpec = .{
     .style = .standard,
@@ -59,7 +61,7 @@ pub fn resetStats() void {
 
 /// Pinned host staging + AFD3 session for Hy4-flash remote routed LatentMoE layers `[K..41]`.
 pub const AfdState = struct {
-    sess: *wire.Afd3Session,
+    sess: *afd3.Afd3Session,
     d: *const cuda.Driver,
     hx: cuda.HostBuffer, // bf16 [max_rows, latent]
     hy: cuda.HostBuffer, // bf16 [max_rows, latent]
@@ -71,7 +73,10 @@ pub const AfdState = struct {
         if (rank != 0) return null;
         const local_mask = policy.configuredLocalMask(c.layers) orelse return null;
         const remote_mask = policy.remoteMaskFromLocal(c.layers, local_mask);
-        const sess = (try wire.Afd3Session.openFromEnv(gpa, .{
+        const sess = (try afd3.Afd3Session.openFromEnv(gpa, .{
+            .inter = c.expert_width,
+            .experts = c.experts,
+            .local_quant = wire.AFD_QUANT_FP8B128,
             .tag = "hy4-afd",
             .hidden = c.latent,
             .topk = c.top_k,
@@ -79,6 +84,7 @@ pub const AfdState = struct {
             .local_mask = local_mask,
             .remote_mask = remote_mask,
             .wts_prescaled = true, // `k.route.topk` already applies `routed_scale = 3.998`
+            .default_pingpong_min_rows = common.afd_pipeline.DEFAULT_AFD3_PINGPONG_MIN_ROWS,
         }, &global_stats)) orelse return null;
         errdefer sess.deinit(&global_stats);
 

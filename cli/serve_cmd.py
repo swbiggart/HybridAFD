@@ -22,12 +22,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from cli import expert_contract
 from cli.catalog import (
     Catalog,
     REPO_ROOT,
     model_backbone_layers,
-    model_layer_stats,
-    model_local_layer_bounds,
     resolve_effective_local_layers,
 )
 from cli.download_cmd import validate_drafter_weights, validate_local_weights
@@ -64,6 +63,90 @@ AFD_WIRE_MAGIC = 0x41464431  # "AFD1" (universal FP4/MXFP4)
 AFD_WIRE_MAGIC_AFFINE = 0x41464432  # "AFD2" (affine quantized)
 AFD_WIRE_MAGIC_EP_EXT = 0x41464433  # "AFD3" (extended EP/FP4)
 
+WIRE_MAGIC_BY_NAME: dict[str, int] = {
+    "AFD1": AFD_WIRE_MAGIC,
+    "AFD2": AFD_WIRE_MAGIC_AFFINE,
+    "AFD3": AFD_WIRE_MAGIC_EP_EXT,
+}
+CUDA_TUNING_ARCHES: tuple[str, ...] = ("sm_120", "sm_121")
+
+CAPABILITY_KEY_TYPES: dict[str, tuple[type, ...]] = {
+    "coordinator_binary": (str,),
+    "wire_magic": (str,),
+    "afd_inproc": (bool,),
+    "default_gpus": (int,),
+    "max_gpus": (int,),
+    "supports_multihost_tp2": (bool,),
+    "multihost_tp2_rank1_binary": (str,),
+    "supports_rank1_local_layers": (bool,),
+    "tp_rank_env_prefix": (str,),
+    "supports_dual_striped": (bool,),
+    "default_worker_port": (int,),
+    "stats_sidecar": (bool,),
+    "prepared_gpu_layout": (str,),
+    "cuda_tuning_quant": (str,),
+    "default_dspark_block": (int,),
+    "default_dspark_policy": (str,),
+    "engram_offload": (bool,),
+    "engram_offload_from_lock": (bool,),
+    "engram_mode_env": (str,),
+    "ple_offload": (bool,),
+    "afd_worker_env": (bool,),
+    "auto_drafter_file": (str,),
+    "drafter_dir_env": (str,),
+    "default_env": (dict,),
+    "allow_remote_mxfp8_env": (bool,),
+    "no_drafts_env": (dict,),
+}
+
+
+def validate_model_capabilities(slug: str, caps: dict[str, Any]) -> None:
+    """Fail closed on unknown capability keys or mismatched value types."""
+    for key, val in caps.items():
+        if key not in CAPABILITY_KEY_TYPES:
+            raise HybridAFDError(
+                "ERR_CONFIG_NOT_FOUND",
+                f"Unknown capability key {key!r} on model {slug!r} in models/catalog.json.",
+                fix="Remove or fix the misspelled key under models[*].capabilities.",
+            )
+        allowed = CAPABILITY_KEY_TYPES[key]
+        # bool is a subclass of int in Python; reject bool for int-only fields.
+        if allowed == (int,) and isinstance(val, bool):
+            raise HybridAFDError(
+                "ERR_CONFIG_NOT_FOUND",
+                f"Capability {key!r} on model {slug!r} must be int, not bool.",
+            )
+        if not isinstance(val, allowed):
+            raise HybridAFDError(
+                "ERR_CONFIG_NOT_FOUND",
+                f"Capability {key!r} on model {slug!r} has invalid type {type(val).__name__}.",
+            )
+        if key == "wire_magic" and val not in WIRE_MAGIC_BY_NAME:
+            raise HybridAFDError(
+                "ERR_CONFIG_NOT_FOUND",
+                f"Capability wire_magic={val!r} on model {slug!r} must be one of {sorted(WIRE_MAGIC_BY_NAME)}.",
+            )
+        if key in ("default_env", "no_drafts_env"):
+            if not all(isinstance(k, str) and isinstance(v, str) for k, v in val.items()):
+                raise HybridAFDError(
+                    "ERR_CONFIG_NOT_FOUND",
+                    f"Capability {key!r} on model {slug!r} must map str -> str.",
+                )
+
+
+def _model_caps(model: dict[str, Any]) -> dict[str, Any]:
+    """Return validated declarative `capabilities` metadata for a catalog model (empty dict if omitted)."""
+    caps = model.get("capabilities")
+    if caps is None:
+        return {}
+    if not isinstance(caps, dict):
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Model {model.get('slug', '<unknown>')!r} capabilities must be a JSON object.",
+        )
+    validate_model_capabilities(str(model.get("slug", "<unknown>")), caps)
+    return caps
+
 AFD_OP_HEALTH = 1
 AFD_OP_MOE_REQ = 2
 AFD_OP_MOE_RESP = 3
@@ -74,6 +157,7 @@ AFD_OP_WORKER_INFO = 7
 AFD_OP_HELLO = 8
 AFD_OP_BENCH_PROBE = 9
 AFD_OP_TUNING_DIGEST = 10
+AFD_OP_EXPERT_CONTRACT = 11
 AFD_OP_ERR = 0xFFFF
 
 AFD_STATUS_OK = 0
@@ -92,6 +176,25 @@ AFD_CAP_DUAL_STRIPED = 0x00000020
 AFD_CAP_BENCH_PROBE = 0x00000040
 AFD_CAP_TUNING_DIGEST = 0x00000080
 AFD_CAP_PROBE_ONLY = 0x00000100
+AFD_CAP_EXPERT_CONTRACT = 0x00000200
+
+AFD_QUANT_NAME_TO_ID = {
+    "mxfp4": 0,
+    "nvfp4": 1,
+    "fp8": 2,
+    "fp8b128": 2,
+    "bf16": 3,
+    "fp8_pt": 4,
+    "fp8-per-tensor": 4,
+    "fp8_per_tensor": 4,
+}
+AFD_QUANT_ID_TO_NAME = {
+    0: "mxfp4",
+    1: "nvfp4",
+    2: "fp8",
+    3: "bf16",
+    4: "fp8_pt",
+}
 
 AFD_MAX_BENCH_PROBE_BYTES = 4 * 1024 * 1024
 AFD_PROBE_IDLE_WINDOW_NS = 5_000_000_000
@@ -190,6 +293,12 @@ def _validate_ergo_gpu_layout(weights_dir: Path, local_layers: int) -> None:
             ),
             details={"weights_dir": str(weights_dir), "missing": missing, "local_layers": local_layers},
         )
+
+
+PREPARED_GPU_LAYOUT_VALIDATORS: dict[str, Any] = {
+    "dsv41": _validate_dsv41_gpu_layout,
+    "ergo": _validate_ergo_gpu_layout,
+}
 
 
 def _pick_nccl_comm_id(dry_run: bool) -> str:
@@ -293,12 +402,48 @@ def _run_two_rank_processes(
 
 
 def _wire_magic_for_model(model: dict[str, Any]) -> int:
+    raw_magic = _model_caps(model).get("wire_magic")
+    if isinstance(raw_magic, int) and not isinstance(raw_magic, bool):
+        return raw_magic
+    if isinstance(raw_magic, str) and raw_magic.strip():
+        key = raw_magic.strip().upper()
+        if key in WIRE_MAGIC_BY_NAME:
+            return WIRE_MAGIC_BY_NAME[key]
+        raise HybridAFDError(
+            "ERR_CONFIG_NOT_FOUND",
+            f"Unknown wire_magic capability {raw_magic!r} for model '{model.get('slug', 'unknown')}'.",
+        )
     qfam = model.get("quant_family", "mxfp4")
     if qfam == "affine8":
         return AFD_WIRE_MAGIC_AFFINE
-    if qfam in ("affine4", "fp8", "bf16") or model["slug"] == "minimax-m3-nvfp4":
+    if qfam in ("affine4", "fp8", "bf16"):
         return AFD_WIRE_MAGIC_EP_EXT
     return AFD_WIRE_MAGIC
+
+
+def _validate_worker_model(mi: dict[str, Any], model: dict[str, Any], expected: str | None, rank: int) -> None:
+    fields = ("hidden_dim", "inter_dim", "num_experts", "topk", "total_layers", "fp4_mode", "cap_flags", "wire_version")
+    if (not isinstance(mi, dict) or any(type(mi.get(k)) is not int or not 0 <= mi[k] <= 0xFFFFFFFF for k in fields)
+            or mi["wire_version"] != AFD_PROTO_VERSION or mi["cap_flags"] & AFD_CAP_PROBE_ONLY
+            or any(mi[k] == 0 for k in fields[:5]) or mi["topk"] > mi["num_experts"]):
+        raise HybridAFDError("ERR_WORKER_UNREACHABLE", f"Rank {rank} returned incomplete or invalid model information.")
+    arch = model.get("architecture") or {}
+    geometry = {
+        "hidden_dim": arch.get("moe_latent_size") or arch.get("hidden_size"),
+        "inter_dim": arch.get("moe_intermediate_size"), "num_experts": arch.get("num_experts"),
+        "topk": arch.get("num_experts_per_tok"), "total_layers": model_backbone_layers(model),
+    }
+    for key, value in geometry.items():
+        if value is not None and mi[key] != value:
+            raise HybridAFDError("ERR_WORKER_UNREACHABLE", f"Rank {rank} {key} mismatch for {model['slug']} ({mi[key]} vs {value}).")
+    if expected is not None and mi["fp4_mode"] != AFD_QUANT_NAME_TO_ID[expected]:
+        actual = AFD_QUANT_ID_TO_NAME.get(mi["fp4_mode"], "unknown")
+        fix = f"Restart the Mac worker with the matching {expected} checkpoint."
+        if expert_contract.supports_pair(model["slug"], expected, actual):
+            fix += f" To request experimental dual-quant explicitly, use --remote-quant {actual}."
+        raise HybridAFDError("ERR_WORKER_UNREACHABLE",
+                             f"Rank {rank} worker quantization mismatch ({actual} vs {expected}). Refusing silent precision change.",
+                             fix=fix, details={"expected_remote_quant": expected, "worker_quant": actual, "rank": rank})
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -332,7 +477,7 @@ def probe_worker_tcp(
             "ERR_WORKER_UNREACHABLE",
             f"Cannot connect to Mac worker at {host}:{port}: {exc}",
             details={"worker": f"{host}:{port}"},
-        )
+        ) from exc
 
     try:
         sock.settimeout(timeout_s)
@@ -343,7 +488,7 @@ def probe_worker_tcp(
         hdr = struct.pack(HDR_FMT, magic, AFD_OP_HELLO, 0, 1, len(tok_bytes))
         sock.sendall(hdr + tok_bytes)
         rmagic, rop, _rflags, _rseq, rlen = struct.unpack(HDR_FMT, _recv_exact(sock, HDR_SIZE))
-        if rmagic != magic or rop != AFD_OP_HELLO or rlen < HELLO_RESP_SIZE:
+        if rmagic != magic or rop != AFD_OP_HELLO or _rflags or _rseq != 1 or rlen != HELLO_RESP_SIZE:
             raise HybridAFDError(
                 "ERR_WORKER_UNREACHABLE",
                 f"Protocol mismatch on AFD_OP_HELLO from {host}:{port} (magic=0x{rmagic:08x}, op={rop}).",
@@ -367,9 +512,7 @@ def probe_worker_tcp(
         # 2. AFD_OP_MODEL_INFO (mandatory protocol + geometry handshake)
         sock.sendall(struct.pack(HDR_FMT, magic, AFD_OP_MODEL_INFO, 0, 2, 0))
         rmagic, rop, _rflags, _rseq, rlen = struct.unpack(HDR_FMT, _recv_exact(sock, HDR_SIZE))
-        if rmagic != magic or rop != AFD_OP_MODEL_INFO or rlen < MODEL_INFO_SIZE:
-            if rlen > 0:
-                _recv_exact(sock, rlen)
+        if rmagic != magic or rop != AFD_OP_MODEL_INFO or _rflags or _rseq != 2 or rlen != MODEL_INFO_SIZE:
             raise HybridAFDError(
                 "ERR_WORKER_UNREACHABLE",
                 f"Protocol mismatch on AFD_OP_MODEL_INFO from {host}:{port} (magic=0x{rmagic:08x}, op={rop}, len={rlen}).",
@@ -408,15 +551,21 @@ def probe_worker_tcp(
             t0 = time.perf_counter()
             sock.sendall(struct.pack(HDR_FMT, magic, AFD_OP_PING, 0, seq, 0))
             rmagic, rop, _rflags, _rseq, rlen = struct.unpack(HDR_FMT, _recv_exact(sock, HDR_SIZE))
-            if rlen > 0:
-                _recv_exact(sock, rlen)
             t1 = time.perf_counter()
-            if rmagic != magic or rop != AFD_OP_PING:
+            if rmagic != magic or rop != AFD_OP_PING or _rflags or _rseq != seq or rlen != 0:
                 raise HybridAFDError(
                     "ERR_WORKER_UNREACHABLE",
                     f"Unexpected reply to AFD_OP_PING from {host}:{port} (op={rop}).",
                 )
             rtts_ms.append((t1 - t0) * 1000.0)
+
+        if caps & AFD_CAP_EXPERT_CONTRACT and magic == AFD_WIRE_MAGIC_EP_EXT:
+            op = AFD_OP_EXPERT_CONTRACT
+            sock.sendall(struct.pack(HDR_FMT, magic, op, 0, 6, 0))
+            response = struct.unpack(HDR_FMT, _recv_exact(sock, HDR_SIZE))
+            if response != (magic, op, 0, 6, expert_contract.EVIDENCE.size):
+                raise HybridAFDError("ERR_WORKER_UNREACHABLE", "Invalid expert contract response header.")
+            model_info["expert_contract"] = expert_contract.decode(_recv_exact(sock, expert_contract.EVIDENCE.size))
 
         return {
             "reachable": True,
@@ -432,7 +581,7 @@ def probe_worker_tcp(
             "ERR_WORKER_UNREACHABLE",
             f"AFD TCP handshake with {host}:{port} failed: {exc}",
             details={"worker": f"{host}:{port}"},
-        )
+        ) from exc
     finally:
         sock.close()
 
@@ -550,15 +699,19 @@ def _collect_inherited_overrides() -> dict[str, str]:
     return out
 
 
-def resolve_coordinator_binary(model: dict[str, Any], explicit_bin: str | None = None) -> Path:
+def resolve_coordinator_binary(
+    model: dict[str, Any],
+    explicit_bin: str | None = None,
+    *,
+    rank1: bool = False,
+) -> Path:
     if explicit_bin:
         return Path(explicit_bin).expanduser()
-    if model["slug"] == "deepseek-v41-flash":
-        bin_name = "hybridafd-dsv41-server"
-    elif model["slug"] == "ergo-1.1t-mxfp4":
-        bin_name = "hybridafd-ergo-server"
+    caps = _model_caps(model)
+    if rank1:
+        bin_name = str(caps.get("multihost_tp2_rank1_binary") or "hybridafd-dsv41-rank1")
     else:
-        bin_name = "hybridafd-server"
+        bin_name = str(caps.get("coordinator_binary") or "hybridafd-server")
     repo_cand = REPO_ROOT / ".build" / "bin" / bin_name
     if repo_cand.exists():
         return repo_cand
@@ -574,7 +727,7 @@ def parse_worker_addr(raw: str, default_port: int) -> tuple[str, int]:
         try:
             port = int(port_s)
         except ValueError:
-            raise HybridAFDError("ERR_INVALID_ARGS", f"Invalid port in --worker '{raw}'.")
+            raise HybridAFDError("ERR_INVALID_ARGS", f"Invalid port in --worker '{raw}'.") from None
         return host.strip(), port
     return raw.strip(), default_port
 
@@ -600,11 +753,35 @@ def _run_standalone_serve(
 
     # Reject split-only flags when --standalone is set
     conflicts: list[str] = []
+    fp8_weights_raw = getattr(args, "fp8_weights", None)
+    local_fp8_dir: Path | None = Path(fp8_weights_raw).expanduser() if fp8_weights_raw else None
+    local_layer_mask_raw = getattr(args, "local_layer_mask", None)
+    if local_fp8_dir is not None:
+        if not (model.get("quant_family") == "bf16" and bool(model.get("supports_local_layer_mask"))):
+            raise HybridAFDError(
+                "ERR_UNSUPPORTED_MODEL",
+                f"--fp8-weights single-GPU BF16+FP8 sandwich requires a BF16 catalog model with supports_local_layer_mask=true (got {slug}).",
+            )
+        rq_raw = getattr(args, "remote_quant", None)
+        if rq_raw is not None and str(rq_raw).strip().lower() != "fp8":
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"--fp8-weights only supports --remote-quant fp8 (got {rq_raw!r}).",
+            )
+        if local_layer_mask_raw is None and getattr(args, "local_layers", None) is None:
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                "--fp8-weights requires `--local-layer-mask <ranges|hex>` (or `--local-layers <K>`) to select BF16 layers.",
+            )
+    elif local_layer_mask_raw is not None:
+        conflicts.append("--local-layer-mask (requires --fp8-weights in --standalone mode)")
+
+    # Reject split-only flags when --standalone is set
     if getattr(args, "worker", None):
         conflicts.append("--worker")
     if getattr(args, "worker_peer1", None):
         conflicts.append("--worker-peer1")
-    if getattr(args, "local_layers", None) is not None and int(args.local_layers) != backbone_layers:
+    if local_fp8_dir is None and getattr(args, "local_layers", None) is not None and int(args.local_layers) != backbone_layers:
         conflicts.append(f"--local-layers {args.local_layers} (standalone runs all {backbone_layers} layers locally)")
     if getattr(args, "rank1_local_layers", None) is not None:
         conflicts.append("--rank1-local-layers")
@@ -628,6 +805,8 @@ def _run_standalone_serve(
     ):
         if getattr(args, attr, None) is not None:
             conflicts.append(flag)
+    if local_fp8_dir is None and getattr(args, "remote_quant", None) is not None:
+        conflicts.append("--remote-quant")
     if getattr(args, "skip_worker_probe", False):
         conflicts.append("--skip-worker-probe")
     if conflicts:
@@ -799,7 +978,7 @@ def _run_standalone_serve(
             resolved_ple = "rtx_ram" if ple_offload_req in ("ram", "rtx_ram") else (ple_offload_req or "auto")
         else:
             arch = gpu.get("arch")
-            if arch not in ("sm_120", "sm_121"):
+            if arch not in CUDA_TUNING_ARCHES:
                 raise HybridAFDError(
                     "ERR_CUDA_ARCH",
                     f"Unsupported GPU compute capability '{arch}' (HybridAFD requires Blackwell sm_120 or sm_121).",
@@ -870,11 +1049,15 @@ def _run_standalone_serve(
         "--port", str(port),
         "--no-update-check",
     ]
+    if getattr(args, "no_thinking", False):
+        argv.append("--no-thinking")
+    caps = _model_caps(model)
+    auto_drafter_file = caps.get("auto_drafter_file")
     if no_drafts:
         argv.append("--no-drafts")
     elif drafter_dir:
         argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
-    elif slug.startswith("inkling2-") and (weights_dir / "mtp.safetensors").is_file():
+    elif isinstance(auto_drafter_file, str) and auto_drafter_file and (weights_dir / auto_drafter_file).is_file():
         argv.extend(["--drafter", str(weights_dir)])
     context_val = getattr(args, "context", None)
     if context_val is not None:
@@ -886,7 +1069,42 @@ def _run_standalone_serve(
     env_vars: dict[str, str] = {
         "AFD_PLE_OFFLOAD": resolved_ple,
     }
-    if not is_mac:
+    local_fp8_mask_hex: str | None = None
+    if local_fp8_dir is not None:
+        if is_mac:
+            raise HybridAFDError(
+                "ERR_UNSUPPORTED_MODEL",
+                "--fp8-weights single-GPU BF16+FP8 sandwich is only supported on Linux CUDA hosts.",
+            )
+        if not (local_fp8_dir / "config.json").is_file() and not dry_run:
+            raise HybridAFDError(
+                "ERR_WEIGHTS_MISMATCH",
+                f"--fp8-weights directory is missing config.json: {local_fp8_dir}",
+            )
+        if local_layer_mask_raw is not None:
+            from .catalog import parse_layer_mask_spec
+            try:
+                mask_indices = sorted(parse_layer_mask_spec(str(local_layer_mask_raw), backbone_layers))
+            except ValueError as exc:
+                raise HybridAFDError("ERR_INVALID_ARGS", f"Invalid --local-layer-mask: {exc}") from exc
+        else:
+            k_val = int(args.local_layers)
+            if not (1 <= k_val < backbone_layers):
+                raise HybridAFDError(
+                    "ERR_INVALID_ARGS",
+                    f"--local-layers with --fp8-weights must be in 1..{backbone_layers - 1} (got {k_val}).",
+                )
+            mask_indices = list(range(k_val))
+        if not (1 <= len(mask_indices) < backbone_layers):
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"--fp8-weights requires 1..{backbone_layers - 1} BF16 layers (got {len(mask_indices)}).",
+            )
+        local_fp8_mask_hex = hex(sum(1 << i for i in mask_indices))
+        env_vars["AFD_LOCAL_FP8_WEIGHTS_DIR"] = str(local_fp8_dir)
+        env_vars["AFD_LOCAL_LAYER_MASK"] = local_fp8_mask_hex
+        env_vars["AFD_REMOTE_QUANT"] = "fp8"
+    elif not is_mac:
         env_vars["AFD_LOCAL_LAYERS"] = str(backbone_layers)
     if no_drafts:
         env_vars["AFD_NO_MTP"] = "1"
@@ -899,12 +1117,17 @@ def _run_standalone_serve(
 
     env_unset = [
         "AFD_WORKER",
+        "TF_AFD_LOCAL_LAYER_MASK",
+        "TF_AFD_LOCAL_MASK",
         "TF_AFD_REMOTE",
-        "AFD_LOCAL_LAYER_MASK",
         "TF_AFD_LOCAL_LAYERS",
         "HYBRIDAFD_TOKEN",
         "AFD_TOKEN",
     ]
+    if local_fp8_dir is None:
+        env_unset.extend(["AFD_LOCAL_FP8_WEIGHTS_DIR", "AFD_REMOTE_QUANT", "AFD_LOCAL_LAYER_MASK"])
+    else:
+        env_unset.append("AFD_LOCAL_LAYERS")
     if not drafter_dir:
         env_unset.append("AFD_DRAFTER")
 
@@ -1035,7 +1258,7 @@ def run_serve_cmd(
             run_fn=run_fn,
         )
     slug = model["slug"]
-    layers = int(model["layers"])
+    caps = _model_caps(model)
 
     raw_local_layers = getattr(args, "local_layers", None)
     if raw_local_layers is None and lock_defaults.get("local_layers") is not None:
@@ -1052,14 +1275,13 @@ def run_serve_cmd(
     gpus_raw = getattr(args, "gpus", None)
     if gpus_raw is None and lock_defaults.get("gpus") is not None:
         gpus_raw = lock_defaults["gpus"]
+    default_gpus = int(caps.get("default_gpus", 1))
     if gpus_raw is not None:
         requested_gpus = int(gpus_raw)
     elif rank1_local_layers is not None and rank1_local_layers > local_layers:
         requested_gpus = 2
-    elif slug == "deepseek-v41-flash":
-        requested_gpus = 2
     else:
-        requested_gpus = 1
+        requested_gpus = default_gpus
 
     tp_rank_raw = getattr(args, "tp_rank", None)
     tp_rank: int | None = int(tp_rank_raw) if tp_rank_raw is not None else None
@@ -1067,23 +1289,25 @@ def run_serve_cmd(
     tp_port = int(getattr(args, "tp_port", DEFAULT_TP_PORT) or DEFAULT_TP_PORT)
     is_multihost_tp2 = tp_rank is not None
     if is_multihost_tp2:
-        if slug != "deepseek-v41-flash":
-            raise HybridAFDError("ERR_INVALID_ARGS", f"--tp-rank is currently supported for deepseek-v41-flash (got {slug}).")
+        if not bool(caps.get("supports_multihost_tp2", False)):
+            raise HybridAFDError("ERR_INVALID_ARGS", f"--tp-rank is not supported for {slug}.")
         if tp_rank not in (0, 1):
             raise HybridAFDError("ERR_INVALID_ARGS", f"--tp-rank must be 0 or 1 (got {tp_rank}).")
         if not tp_master:
             raise HybridAFDError("ERR_INVALID_ARGS", "--tp-rank requires --tp-master <rank0-ipv4>.")
         requested_gpus = 2
 
+    max_gpus = int(caps.get("max_gpus", 2))
     if requested_gpus not in (1, 2):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--gpus must be 1 or 2 (got {requested_gpus}).")
-    if slug in ("qwen35-122b-q8", "qwen4-35b-fp8", "qwen4-35b-bf16") and requested_gpus > 1:
+    if requested_gpus > max_gpus:
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
-            f"{slug} runs on 1 CUDA GPU (--gpus 1); tensor-parallel ranks are not supported for this model.",
+            f"{slug} runs on {max_gpus} CUDA GPU (--gpus {max_gpus}); tensor-parallel ranks are not supported for this model.",
+            fix=f"Re-run with --gpus {max_gpus}.",
         )
 
-    if rank1_local_layers is not None and slug != "nemotron-3-super-120b-nvfp4":
+    if rank1_local_layers is not None and not bool(caps.get("supports_rank1_local_layers", False)):
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"--rank1-local-layers is not supported for {slug}.",
@@ -1103,7 +1327,6 @@ def run_serve_cmd(
     local_layers = eff["local_layers"]
     local_layer_mask = eff["local_layer_mask"]
     stats = eff
-    backbone_layers = stats["backbone_layers"]
 
     dry_run = bool(getattr(args, "dry_run", False))
     strict = bool(getattr(args, "strict", False))
@@ -1115,7 +1338,7 @@ def run_serve_cmd(
     if not (1 <= port <= 65535):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--port must be in 1..65535 (got {port}).")
     stats_port: int | None = None
-    if slug == "deepseek-v41-flash":
+    if bool(caps.get("stats_sidecar", False)):
         explicit_stats_env = os.environ.get("AFD_STATS_PORT", "").strip()
         if explicit_stats_env:
             try:
@@ -1159,7 +1382,7 @@ def run_serve_cmd(
             skip_probe = True
         else:
             raise HybridAFDError("ERR_INVALID_ARGS", "Missing required `--worker <mac-ip:port>` argument.")
-    default_wport = 29951 if slug == "minimax-m3-nvfp4" else DEFAULT_WORKER_PORT
+    default_wport = int(caps.get("default_worker_port", DEFAULT_WORKER_PORT))
     worker_host, worker_port = parse_worker_addr(worker_raw, default_wport)
     worker_token = getattr(args, "token", None) or os.environ.get("HYBRIDAFD_TOKEN")
     if is_multihost_tp2 and not _is_loopback(str(tp_master)) and not worker_token:
@@ -1189,10 +1412,10 @@ def run_serve_cmd(
     nic1_iface = getattr(args, "nic1_iface", None)
     nic1_src_ip = getattr(args, "nic1_src_ip", None)
     if is_dual_striped:
-        if slug not in ("deepseek-v41-flash", "ergo-1.1t-mxfp4"):
+        if not bool(caps.get("supports_dual_striped", False)):
             raise HybridAFDError(
                 "ERR_INVALID_ARGS",
-                f"--link-topology {link_topology} is currently supported for deepseek-v41-flash and ergo-1.1t-mxfp4 (got {slug}).",
+                f"--link-topology {link_topology} is not supported for {slug}.",
             )
         if not worker_peer1_raw:
             raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology {link_topology} requires `--worker-peer1 <rank1-ip[:port]>`.")
@@ -1210,21 +1433,38 @@ def run_serve_cmd(
         raise HybridAFDError("ERR_INVALID_ARGS", f"--dspark-policy must be adaptive or fixed (got {dspark_policy!r}).")
     dspark_min_k_raw = getattr(args, "dspark_min_k", None)
     dspark_min_k: int | None = int(dspark_min_k_raw) if dspark_min_k_raw is not None else None
-    default_dspark_block = 8 if slug == "ergo-1.1t-mxfp4" else 7
+    cap_dspark_block = caps.get("default_dspark_block")
+    default_dspark_block = int(cap_dspark_block) if cap_dspark_block is not None else 7
+    cap_dspark_policy = caps.get("default_dspark_policy")
     eff_block = dspark_block if dspark_block is not None else default_dspark_block
     if dspark_min_k is not None and not (1 <= dspark_min_k <= eff_block):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--dspark-min-k must be in 1..{eff_block} (got {dspark_min_k}).")
+    supports_engram_offload = bool(caps.get("engram_offload", False))
     engram_offload_raw = getattr(args, "engram_offload", None)
-    if engram_offload_raw is None and slug == "deepseek-v41-flash" and lock_defaults.get("offload_mode") in ("auto", "rtx_ram", "nvme", "l14_nvme"):
+    if (
+        engram_offload_raw is None
+        and bool(caps.get("engram_offload_from_lock", False))
+        and lock_defaults.get("offload_mode") in ("auto", "rtx_ram", "nvme", "l14_nvme")
+    ):
         engram_offload_raw = lock_defaults["offload_mode"]
+    if supports_engram_offload or float(model.get("engram_gib") or 0) > 0:
+        inherited_offload = os.environ.get("AFD_ENGRAM_OFFLOAD")
+        if inherited_offload == "rtx_ram" and engram_offload_raw not in (None, "rtx_ram"):
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS", "Engram selection conflicts with AFD_ENGRAM_OFFLOAD=rtx_ram.",
+                fix="Use --engram-offload rtx_ram or unset AFD_ENGRAM_OFFLOAD and verify the disk path.",
+            )
+        if engram_offload_raw is None and inherited_offload:
+            engram_offload_raw = inherited_offload
     engram_offload: str | None = str(engram_offload_raw) if engram_offload_raw is not None else None
     if engram_offload is not None and engram_offload not in ("auto", "rtx_ram", "nvme", "l14_nvme"):
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"--engram-offload must be auto, rtx_ram, nvme, or l14_nvme (got {engram_offload!r}).",
         )
+    supports_ple_offload = bool(caps.get("ple_offload", float(model.get("ple_gib") or 0) > 0))
     ple_offload_raw = getattr(args, "ple_offload", None)
-    if ple_offload_raw is None and slug in ("qwen4-35b-fp8", "qwen4-35b-bf16") and lock_defaults.get("offload_mode") in ("auto", "rtx_ram", "nvme"):
+    if ple_offload_raw is None and supports_ple_offload and lock_defaults.get("offload_mode") in ("auto", "rtx_ram", "nvme"):
         ple_offload_raw = lock_defaults["offload_mode"]
     ple_offload: str | None = str(ple_offload_raw) if ple_offload_raw is not None else None
     if ple_offload is not None and ple_offload not in ("auto", "ram", "rtx_ram", "nvme"):
@@ -1235,18 +1475,46 @@ def run_serve_cmd(
     if ple_offload == "ram":
         ple_offload = "rtx_ram"
 
+    remote_quant_raw = getattr(args, "remote_quant", None)
+    remote_quant: str | None = str(remote_quant_raw).strip().lower() if remote_quant_raw is not None else None
+    if remote_quant == "":
+        remote_quant = None
+    if remote_quant is not None:
+        if remote_quant == "fp8b128":
+            remote_quant = "fp8"
+        elif remote_quant in ("fp8-per-tensor", "fp8_per_tensor"):
+            remote_quant = "fp8_pt"
+        if remote_quant not in ("mxfp4", "nvfp4", "fp8", "bf16", "fp8_pt"):
+            raise HybridAFDError(
+                "ERR_INVALID_ARGS",
+                f"--remote-quant must be mxfp4, nvfp4, fp8, bf16, or fp8_pt (got {remote_quant_raw!r}).",
+            )
+    _local_q_raw = str(model.get("fp4_mode") or "").strip().lower()
+    local_quant_slug: str | None = (
+        "fp8" if _local_q_raw in ("fp8", "fp8b128")
+        else ("fp8_pt" if _local_q_raw in ("fp8_pt", "fp8-per-tensor", "fp8_per_tensor")
+              else (_local_q_raw if _local_q_raw in ("bf16", "mxfp4", "nvfp4") else None))
+    )
+    dual_quant_active = bool(remote_quant is not None and local_quant_slug is not None and remote_quant != local_quant_slug)
+    if remote_quant is not None and local_quant_slug is None:
+        raise HybridAFDError("ERR_INVALID_ARGS", "This model does not define a remote expert format.")
+    if dual_quant_active:
+        if not expert_contract.supports_pair(slug, local_quant_slug, remote_quant):
+            raise HybridAFDError("ERR_INVALID_ARGS", "Unsupported experimental expert formats for this model.")
+        if skip_probe or not stats["remote_moe_layers"] or peer1_host:
+            raise HybridAFDError("ERR_INVALID_ARGS", "Experimental mixed precision requires one live worker and remote experts.")
+        if not worker_token:
+            raise HybridAFDError("ERR_AUTH_REQUIRED", "Experimental mixed precision requires an authenticated worker.")
+
     weights_raw = getattr(args, "weights", None)
     if not weights_raw:
         raise HybridAFDError("ERR_INVALID_ARGS", "Missing required `--weights <dir>` argument.")
     weights_dir = Path(weights_raw).expanduser()
-    if is_multihost_tp2 and tp_rank == 1 and not getattr(args, "binary", None):
-        binary = REPO_ROOT / ".build" / "bin" / "hybridafd-dsv41-rank1"
-        if not binary.exists():
-            alt = Path("/opt/hybridafd/bin/hybridafd-dsv41-rank1")
-            if alt.exists():
-                binary = alt
-    else:
-        binary = resolve_coordinator_binary(model, getattr(args, "binary", None))
+    binary = resolve_coordinator_binary(
+        model,
+        getattr(args, "binary", None),
+        rank1=(is_multihost_tp2 and tp_rank == 1),
+    )
 
     checks: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -1265,13 +1533,18 @@ def run_serve_cmd(
     else:
         checks.append({"check": "binary", "status": "PASS", "detail": str(binary)})
 
-    # 2. Weights check (including prepared DeepSeek-V4.1-Flash GPU layout & Engram tables)
+    # 2. Weights check (including prepared GPU layout & Engram tables when declared)
     if weights_dir.exists():
         wval = validate_local_weights(weights_dir, model, "gpu")
-        if slug == "deepseek-v41-flash":
-            _validate_dsv41_gpu_layout(weights_dir, local_layers)
-        elif slug == "ergo-1.1t-mxfp4":
-            _validate_ergo_gpu_layout(weights_dir, local_layers)
+        layout_validator_name = caps.get("prepared_gpu_layout")
+        if isinstance(layout_validator_name, str) and layout_validator_name:
+            layout_validator = PREPARED_GPU_LAYOUT_VALIDATORS.get(layout_validator_name)
+            if layout_validator is None:
+                raise HybridAFDError(
+                    "ERR_CONFIG_NOT_FOUND",
+                    f"Unknown prepared_gpu_layout capability {layout_validator_name!r} for model '{slug}'.",
+                )
+            layout_validator(weights_dir, local_layers)
         checks.append({"check": "weights", "status": "PASS", "detail": f"{wval['shard_count']} shards ({wval['total_gib']:.1f} GiB)"})
     else:
         if not dry_run:
@@ -1314,7 +1587,7 @@ def run_serve_cmd(
         warnings.append("CUDA driver not detected on this host.")
     else:
         arch = gpu.get("arch")
-        if arch not in ("sm_120", "sm_121"):
+        if arch not in CUDA_TUNING_ARCHES:
             raise HybridAFDError(
                 "ERR_CUDA_ARCH",
                 f"Unsupported GPU compute capability '{arch}' (HybridAFD requires Blackwell sm_120 or sm_121).",
@@ -1385,12 +1658,15 @@ def run_serve_cmd(
                 fix=f"Restart the Mac worker with `./hybridafd worker --model {slug} --weights <mac-weights-dir>` (without `--probe-only`).",
                 details={"worker": f"{worker_host}:{worker_port}", "probe_only": True, "cap_flags": int(mi.get("cap_flags", 0))},
             )
-        if mi.get("total_layers") and int(mi["total_layers"]) not in (layers, backbone_layers):
-            raise HybridAFDError(
-                "ERR_WORKER_UNREACHABLE",
-                f"Model layer mismatch: coordinator expects {backbone_layers} layers ({slug}), Mac worker reports {mi['total_layers']} layers.",
-                details={"expected_layers": backbone_layers, "worker_model_info": mi},
-            )
+        _validate_worker_model(mi, model, remote_quant or local_quant_slug, 0)
+        if dual_quant_active:
+            if not mi["cap_flags"] & AFD_CAP_EXPERT_CONTRACT or not mi["cap_flags"] & AFD_CAP_AUTH_REQUIRED:
+                raise HybridAFDError("ERR_WORKER_UNREACHABLE", "Experimental dual-quant requires worker checkpoint evidence.")
+            expert_contract.verify(weights_dir, slug, AFD_QUANT_NAME_TO_ID[local_quant_slug],
+                                         AFD_QUANT_NAME_TO_ID[remote_quant], stats["remote_layer_indices"],
+                                         mi.get("expert_contract"))
+            checks.append({"check": "dual_quant", "status": "PASS",
+                           "detail": f"experimental CUDA={local_quant_slug} + Mac={remote_quant}, lossless BF16 wire, checkpoint verified"})
         if float(worker_probe.get("rtt_ms", 0.0)) > 1.0:
             msg = f"Mac worker TCP RTT is {worker_probe['rtt_ms']:.2f} ms (> 1.0 ms); check direct 10GbE / switch hops."
             warnings.append(msg)
@@ -1415,6 +1691,10 @@ def run_serve_cmd(
                     fix=f"Restart Rank 1 Mac worker with `./hybridafd worker --model {slug} --weights <mac-weights-dir> --ep-world 2 --ep-rank 1`.",
                     details={"worker": f"{peer1_host}:{peer1_port}", "probe_only": True, "cap_flags": int(mi1.get("cap_flags", 0))},
                 )
+            _validate_worker_model(mi1, model, remote_quant or local_quant_slug, 1)
+            for key in ("hidden_dim", "inter_dim", "num_experts", "topk", "total_layers", "fp4_mode"):
+                if mi[key] != mi1[key]:
+                    raise HybridAFDError("ERR_WORKER_UNREACHABLE", f"Mac worker ranks disagree on {key}.")
             if mi1 and (int(mi1.get("cap_flags", 0)) & AFD_CAP_DUAL_STRIPED) == 0:
                 raise HybridAFDError(
                     "ERR_WORKER_UNREACHABLE",
@@ -1472,11 +1752,14 @@ def run_serve_cmd(
             "--port", str(port),
             "--no-update-check",
         ]
+        if getattr(args, "no_thinking", False):
+            argv.append("--no-thinking")
+        auto_drafter_file = caps.get("auto_drafter_file")
         if no_drafts:
             argv.append("--no-drafts")
         elif drafter_dir:
             argv.extend(["--drafter", str(Path(drafter_dir).expanduser())])
-        elif slug.startswith("inkling2-") and (weights_dir / "mtp.safetensors").is_file():
+        elif isinstance(auto_drafter_file, str) and auto_drafter_file and (weights_dir / auto_drafter_file).is_file():
             argv.extend(["--drafter", str(weights_dir)])
         context_val = getattr(args, "context", None)
         if context_val is None and lock_defaults.get("context") is not None:
@@ -1501,17 +1784,17 @@ def run_serve_cmd(
         env_vars["HYBRIDAFD_ALLOW_UNAUTHENTICATED_LAN"] = "1"
         env_vars["HYBRIDAFD_UNSAFE_NO_AUTH"] = "1"
 
-    # C7 + PR 1.3 Rule 3: Wire shipped CUDA tuning table (sm_120 / sm_121) for DS41 and Qwen4 unless overridden
-    if slug in ("deepseek-v41-flash", "qwen4-35b-bf16", "qwen4-35b-fp8") and not os.environ.get("HYBRIDAFD_TUNING_JSON"):
+    # C7 + PR 1.3 Rule 3: Wire shipped CUDA tuning table (sm_120 / sm_121) when declared unless overridden
+    cuda_tuning_quant = caps.get("cuda_tuning_quant")
+    if isinstance(cuda_tuning_quant, str) and cuda_tuning_quant and not os.environ.get("HYBRIDAFD_TUNING_JSON"):
         detected_arch = gpu.get("arch") if gpu.get("driver_ok") else None
-        if detected_arch not in ("sm_120", "sm_121"):
-            import platform as _plat
-            detected_arch = "sm_121" if _plat.machine().lower() in ("aarch64", "arm64") else "sm_120"
-        tuning_cand = REPO_ROOT / "tuning" / f"{detected_arch}_mxfp4.json"
+        if detected_arch not in CUDA_TUNING_ARCHES:
+            detected_arch = "sm_121" if _platform.machine().lower() in ("aarch64", "arm64") else "sm_120"
+        tuning_cand = REPO_ROOT / "tuning" / f"{detected_arch}_{cuda_tuning_quant}.json"
         if tuning_cand.is_file():
             env_vars["HYBRIDAFD_TUNING_JSON"] = str(tuning_cand)
 
-    is_afd_inproc = slug in ("deepseek-v41-flash", "ergo-1.1t-mxfp4")
+    is_afd_inproc = bool(caps.get("afd_inproc", False))
     multi_rank = (not is_afd_inproc) and requested_gpus == 2
     rank0_env_extra: dict[str, str] = {}
     rank1_env_extra: dict[str, str] = {}
@@ -1525,14 +1808,15 @@ def run_serve_cmd(
             "AFD_TP_SIZE": str(requested_gpus),
             "AFD_LINK_TOPOLOGY": engine_topology,
             "AFD_DSPARK_BLOCK": str(dspark_block if dspark_block is not None else default_dspark_block),
-            "AFD_DSPARK_POLICY": dspark_policy or "adaptive",
+            "AFD_DSPARK_POLICY": dspark_policy or str(cap_dspark_policy or "adaptive"),
             "AFD_STATS_PORT": str(stats_port if stats_port is not None else default_stats_port(port)),
             "AFD_STATS_BIND_LAN": "1" if (not _is_loopback(host) and bool(api_key)) else "0",
         })
-        if slug == "deepseek-v41-flash":
+        if supports_engram_offload:
             env_vars["AFD_ENGRAM_OFFLOAD"] = engram_offload or "auto"
-        if slug == "ergo-1.1t-mxfp4" and drafter_dir:
-            env_vars["ERGO_DSPARK_DIR"] = str(Path(drafter_dir).expanduser())
+        drafter_dir_env = caps.get("drafter_dir_env")
+        if isinstance(drafter_dir_env, str) and drafter_dir_env and drafter_dir:
+            env_vars[drafter_dir_env] = str(Path(drafter_dir).expanduser())
         if no_drafts:
             env_vars["AFD_NO_MTP"] = "1"
             env_vars["TF_AFD_NO_MTP"] = "1"
@@ -1574,37 +1858,34 @@ def run_serve_cmd(
             env_vars["TF_AFD_RANK1_LOCAL_LAYERS"] = str(rank1_local_layers)
         if no_drafts:
             env_vars["TF_AFD_NO_MTP"] = "1"
-        if slug == "minimax-m3-nvfp4":
-            env_vars["TF_MINIMAX_HOST_SNAPS"] = os.environ.get("TF_MINIMAX_HOST_SNAPS", "1")
-        if slug.startswith("inkling2-"):
-            env_vars["TF_INKLING2_HOST_SNAPS"] = os.environ.get("TF_INKLING2_HOST_SNAPS", "1")
-            if local_layer_mask or local_layers == 0:
-                env_vars["TF_AFD_ALLOW_REMOTE_MXFP8"] = os.environ.get("TF_AFD_ALLOW_REMOTE_MXFP8", "1")
-        if slug in ("qwen4-35b-fp8", "qwen4-35b-bf16"):
+            no_drafts_env = caps.get("no_drafts_env")
+            if isinstance(no_drafts_env, dict):
+                for k, v in no_drafts_env.items():
+                    env_vars[str(k)] = str(v)
+        default_env = caps.get("default_env")
+        if isinstance(default_env, dict):
+            for k, v in default_env.items():
+                env_vars[str(k)] = os.environ.get(str(k), str(v))
+        if bool(caps.get("allow_remote_mxfp8_env", False)) and (local_layer_mask or local_layers == 0):
+            env_vars["TF_AFD_ALLOW_REMOTE_MXFP8"] = os.environ.get("TF_AFD_ALLOW_REMOTE_MXFP8", "1")
+        if bool(caps.get("afd_worker_env", False)):
             env_vars["AFD_WORKER"] = f"{worker_host}:{worker_port}"
             env_vars["AFD_LOCAL_LAYERS"] = str(local_layers)
+            if local_layer_mask:
+                env_vars["AFD_LOCAL_LAYER_MASK"] = hex(sum(1 << i for i in stats["local_layer_indices"]))
+        if supports_ple_offload:
             env_vars["AFD_PLE_OFFLOAD"] = ple_offload or "auto"
-            if no_drafts:
-                env_vars["AFD_NO_MTP"] = "1"
-        if slug == "hy4-flash-fp8":
+        if remote_quant is not None:
+            env_vars["AFD_REMOTE_QUANT"] = remote_quant
+        if supports_engram_offload:
             env_vars["AFD_ENGRAM_OFFLOAD"] = engram_offload or "auto"
-            if engram_offload in ("rtx_ram", "nvme", "l14_nvme"):
-                env_vars["TF_HY4_ENGRAM_MODE"] = "resident" if engram_offload == "rtx_ram" else "nvme"
-            if no_drafts:
-                env_vars["TF_HY4_DFLY"] = "0"
-        if slug == "glm-5.3-flash-fp8":
-            env_vars["TF_GLM_HOST_CACHE"] = os.environ.get("TF_GLM_HOST_CACHE", "1")
-            env_vars["TF_KV_PAGES"] = os.environ.get("TF_KV_PAGES", "on")
+            engram_mode_env = caps.get("engram_mode_env")
+            if isinstance(engram_mode_env, str) and engram_mode_env and engram_offload in ("rtx_ram", "nvme", "l14_nvme"):
+                env_vars[engram_mode_env] = "resident" if engram_offload == "rtx_ram" else "nvme"
         if multi_rank:
-            if slug in ("hy4-flash-fp8", "glm-5.3-flash-fp8"):
-                raise HybridAFDError(
-                    "ERR_INVALID_ARGS",
-                    f"{slug} HybridAFD split mode currently supports single-GPU (--gpus 1) only.",
-                    fix="Re-run with --gpus 1 (or without --gpus 2).",
-                )
             nccl_id = _pick_nccl_comm_id(dry_run)
             dev0, dev1 = _resolve_tp2_devices()
-            rank_prefix = "TF_MINIMAX" if slug == "minimax-m3-nvfp4" else "TF_NEMOTRON"
+            rank_prefix = str(caps.get("tp_rank_env_prefix") or "TF_NEMOTRON")
             env_vars[f"{rank_prefix}_WORLD"] = "2"
             env_vars["NCCL_COMM_ID"] = nccl_id
             rank0_env_extra = {f"{rank_prefix}_RANK": "0", "CUDA_VISIBLE_DEVICES": dev0}
@@ -1627,15 +1908,27 @@ def run_serve_cmd(
     def _redact_env(d: dict[str, str]) -> dict[str, str]:
         return {k: ("<redacted>" if ("TOKEN" in k or "API_KEY" in k) else v) for k, v in d.items()}
 
-    split_env_unset = ["AFD_LOCAL_LAYER_MASK"]
+    if getattr(args, "fp8_weights", None):
+        raise HybridAFDError(
+            "ERR_INVALID_ARGS",
+            "`--fp8-weights` is only supported with `--standalone` (for split mode, pass the FP8 checkpoint to `./hybridafd worker` on Mac).",
+        )
+    split_env_unset = [k for k in ("AFD_LOCAL_LAYER_MASK", "TF_AFD_LOCAL_LAYER_MASK", "TF_AFD_LOCAL_MASK", "AFD_FP8_WIRE", "AFD_LOCAL_FP8_WEIGHTS_DIR")
+                       if k not in env_vars]
     if not getattr(args, "drafter", None):
         split_env_unset.append("AFD_DRAFTER")
+    if remote_quant is None:
+        split_env_unset.append("AFD_REMOTE_QUANT")
 
     payload: dict[str, Any] = {
         "ok": True,
         "mode": "dry_run" if dry_run else "running",
         "execution_topology": "split",
         "model": slug,
+        "remote_quant": remote_quant or local_quant_slug,
+        "dual_quant": dual_quant_active,
+        "experimental": dual_quant_active,
+        "local_quant": local_quant_slug,
         "gpus": requested_gpus,
         "multi_rank": multi_rank,
         "local_layers": local_layers,
@@ -1651,9 +1944,9 @@ def run_serve_cmd(
         "tp_master": tp_master,
         "link_topology": link_topology,
         "engine_link_topology": engine_topology,
-        "dspark_block": dspark_block if dspark_block is not None else (7 if slug == "deepseek-v41-flash" else None),
-        "dspark_policy": dspark_policy if dspark_policy is not None else ("adaptive" if slug == "deepseek-v41-flash" else None),
-        "engram_offload": engram_offload or ("auto" if float(model.get("engram_gib") or 0.0) > 0.0 else None),
+        "dspark_block": dspark_block if dspark_block is not None else (int(cap_dspark_block) if cap_dspark_block is not None else None),
+        "dspark_policy": dspark_policy if dspark_policy is not None else (str(cap_dspark_policy) if cap_dspark_policy is not None else None),
+        "engram_offload": engram_offload or ("auto" if (supports_engram_offload or float(model.get("engram_gib") or 0.0) > 0.0) else None),
         "wire_format": "bf16 (lossless)",
         "auth": "api_key (env: HYBRIDAFD_API_KEY)" if api_key else ("loopback" if _is_loopback(host) else "none (unsafe)"),
         "worker_probe": worker_probe,
@@ -1731,12 +2024,13 @@ def format_serve_human(payload: dict[str, Any]) -> str:
         f"  API    : {payload['listen']} (auth={payload['auth']})",
         f"  Worker : {payload['worker']} (TCP-only, wire={payload['wire_format']})",
     ]
-    if payload.get("model") == "deepseek-v41-flash":
-        sp = payload.get("stats_port") or default_stats_port(DEFAULT_API_PORT)
+    if payload.get("stats_port"):
+        sp = payload["stats_port"]
         env_p = payload.get("env") if isinstance(payload.get("env"), dict) else {}
         s_host = "0.0.0.0" if env_p.get("AFD_STATS_BIND_LAN") == "1" else "127.0.0.1"
+        model_slug = payload.get("model") or "model"
         lines.append(
-            f"  Stats  : http://{s_host}:{sp}/afd_stats (DeepSeek telemetry sidecar; `./hybridafd monitor --model deepseek-v41-flash`)"
+            f"  Stats  : http://{s_host}:{sp}/afd_stats (telemetry sidecar; `./hybridafd monitor --model {model_slug}`)"
         )
     for c in payload.get("checks", []):
         lines.append(f"  [{c['status']:4s}] {c['check']}: {c['detail']}")

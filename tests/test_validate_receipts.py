@@ -214,6 +214,19 @@ def _base_valid_standalone() -> dict:
 
 
 class TestValidateReceipts(unittest.TestCase):
+    def test_worker_quant_must_be_canonical_and_consistent(self):
+        receipt = _base_valid_receipt()
+        model = receipt["topology"]["model"] = dict(quant_family="bf16", remote_quant_family="fp8")
+        self.assertTrue(vr.validate_receipt_data(receipt, now_utc=FIXED_NOW)["ok"])
+        for invalid in (None, 123, "fp8-b128", "fp8junk", "unknown"):
+            model["remote_quant_family"] = invalid
+            result = vr.validate_receipt_data(receipt, now_utc=FIXED_NOW)
+            self.assertTrue(any("remote_quant_family" in err for err in result["hard_fails"]))
+        model["remote_quant_family"] = "fp8"
+        receipt["provenance"] = {"remote_quant_family": "bf16"}
+        self.assertFalse(vr.validate_receipt_data(receipt, now_utc=FIXED_NOW)["ok"])
+
+
     def test_valid_synthetic_receipt_passes(self) -> None:
         res = vr.validate_receipt_data(_base_valid_receipt(), name="ok.json")
         self.assertTrue(res["ok"], res["hard_fails"])
@@ -911,6 +924,7 @@ class TestValidateReceipts(unittest.TestCase):
             (root / "models").mkdir(parents=True)
             (root / "benchmarks" / "receipts").mkdir(parents=True)
             (root / "cli").symlink_to(REPO_ROOT / "cli")
+            (root / "packages").symlink_to(REPO_ROOT / "packages")
             (root / "tools").symlink_to(REPO_ROOT / "tools")
             (root / "bench" / "validate_receipts.py").write_text(
                 (REPO_ROOT / "bench" / "validate_receipts.py").read_text(encoding="utf-8"),
@@ -997,8 +1011,7 @@ class TestValidateReceipts(unittest.TestCase):
                 "--json",
             ],
             cwd=str(REPO_ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             check=False,
         )
@@ -1214,7 +1227,7 @@ class TestValidateReceipts(unittest.TestCase):
         #     and fails anchor_registry_mismatch if tampered to self-attest anchor=true).
         q4_rel = "benchmarks/archive/receipts/qwen4_35b_bf16_1x6000_m5ultra_1m.json"
         if (REPO_ROOT / q4_rel).is_file():
-            q4_data = json.loads((REPO_ROOT / q4_rel).read_text(encoding="utf-8"))
+            q4_data = vr.unpack(json.loads((REPO_ROOT / q4_rel).read_text(encoding="utf-8")))
             q4_fixed_now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
             res_q4 = vr.validate_receipt_data(q4_data, rel_path=q4_rel, repo_root=REPO_ROOT, now_utc=q4_fixed_now)
             self.assertFalse(res_q4["anchor"], "Qwen4 hybrid receipt MUST resolve as non-anchor per D7")
@@ -1619,8 +1632,7 @@ class TestValidateReceipts(unittest.TestCase):
             )
             proc_perf = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "bench" / "validate_receipts.py"), "--check-fingerprints", "--json", str(p_split)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=False,
             )
@@ -1633,8 +1645,7 @@ class TestValidateReceipts(unittest.TestCase):
             (root / "metal" / "kernels" / "mxfp4_moe.metal").write_text("// mxfp4 v2\n", encoding="utf-8")
             proc_num = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "bench" / "validate_receipts.py"), "--check-fingerprints", "--json", str(p_split)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=False,
             )
@@ -1651,8 +1662,7 @@ class TestValidateReceipts(unittest.TestCase):
             p_leg.write_text(json.dumps(rec_leg), encoding="utf-8")
             proc_leg = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "bench" / "validate_receipts.py"), "--check-fingerprints", "--json", str(p_leg)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=False,
             )
@@ -1666,6 +1676,7 @@ class TestValidateReceipts(unittest.TestCase):
             (root / "metal" / "kernels" / "mxfp4_moe.metal").write_text("// mxfp4\n", encoding="utf-8")
             (root / "bench").mkdir(parents=True, exist_ok=True)
             (root / "cli").symlink_to(REPO_ROOT / "cli")
+            (root / "packages").symlink_to(REPO_ROOT / "packages")
             (root / "tools").symlink_to(REPO_ROOT / "tools")
             (root / "bench" / "validate_receipts.py").write_text(
                 (REPO_ROOT / "bench" / "validate_receipts.py").read_text(encoding="utf-8"),
@@ -1991,6 +2002,258 @@ class TestValidateReceipts(unittest.TestCase):
         res_dram = vr.validate_receipt_data(sb_stale_dram, now_utc=FIXED_NOW)
         self.assertFalse(res_dram["ok"])
         self.assertIn("gate5_roofline", res_dram["failing_gates"])
+
+    def test_telemetry_v2_and_concurrency_stats_validation(self) -> None:
+        rec = _base_valid_receipt()
+        rec["metrics"]["breakdown"]["afd_stats"] = {
+            "telemetry_version": 2,
+            "schedule_family": "staggered_2mb_cabi",
+            "us_coord_shared_expert": 12000,
+            "us_recv_blocked": 45000,
+            "window_calls": 10,
+            "window_rows": 50,
+        }
+        rec["metrics"]["concurrency_stats"] = {
+            "c1": {"telemetry_version": 2, "schedule_family": "staggered_2mb_cabi", "window_calls": 10},
+            "c4": {"telemetry_version": 2, "schedule_family": "staggered_2mb_cabi", "window_calls": 20},
+        }
+        res_ok = vr.validate_receipt_data(rec, now_utc=FIXED_NOW)
+        self.assertTrue(res_ok["ok"], res_ok["hard_fails"])
+
+        # telemetry_version >= 2 without valid schedule_family fails closed
+        rec_bad_sf = copy.deepcopy(rec)
+        rec_bad_sf["metrics"]["breakdown"]["afd_stats"]["schedule_family"] = "unknown_sched"
+        res_bad_sf = vr.validate_receipt_data(rec_bad_sf, now_utc=FIXED_NOW)
+        self.assertFalse(res_bad_sf["ok"])
+        self.assertIn("telemetry_v2", res_bad_sf["failing_gates"])
+
+        # Bad concurrency_stats key or negative timer fails closed
+        rec_bad_cs = copy.deepcopy(rec)
+        rec_bad_cs["metrics"]["concurrency_stats"]["c4"]["us_recv_blocked"] = -5
+        res_bad_cs = vr.validate_receipt_data(rec_bad_cs, now_utc=FIXED_NOW)
+        self.assertFalse(res_bad_cs["ok"])
+        self.assertIn("telemetry_v2", res_bad_cs["failing_gates"])
+
+        # Empty concurrency_stats, non-bool is_decode_delta, negative decode_rpc_calls & nested row_buckets fail closed
+        rec_empty_cs = copy.deepcopy(rec)
+        rec_empty_cs["metrics"]["concurrency_stats"] = {}
+        self.assertIn("telemetry_v2", vr.validate_receipt_data(rec_empty_cs, now_utc=FIXED_NOW)["failing_gates"])
+
+        rec_bad_flag = copy.deepcopy(rec)
+        rec_bad_flag["metrics"]["concurrency_stats"]["c1"]["is_decode_delta"] = "yes"
+        self.assertIn("telemetry_v2", vr.validate_receipt_data(rec_bad_flag, now_utc=FIXED_NOW)["failing_gates"])
+
+        rec_bad_bucket = copy.deepcopy(rec)
+        rec_bad_bucket["metrics"]["concurrency_stats"]["c4"]["decode_rpc_calls"] = -1
+        rec_bad_bucket["metrics"]["concurrency_stats"]["c4"]["row_buckets"] = {
+            "b1": {"calls": 2, "net_us": -3.0, "mac_gpu_us": 1.0, "mac_wall_us": 2.0}
+        }
+        res_bad_b = vr.validate_receipt_data(rec_bad_bucket, now_utc=FIXED_NOW)
+        self.assertFalse(res_bad_b["ok"])
+        self.assertTrue(any("decode_rpc_calls" in f for f in res_bad_b["hard_fails"]))
+        self.assertTrue(any("row_buckets.b1.net_us" in f for f in res_bad_b["hard_fails"]))
+
+    def test_standalone_remote_quant_requires_cuda_and_valid_strict_subset_mask(self) -> None:
+        from cli.receipt_evidence import loads as load_receipt_json
+
+        base_gpu = load_receipt_json(
+            (Path(__file__).resolve().parents[1] / "benchmarks/baselines/standalone_rtx6000_96g_qwen4_fp8.json").read_text(encoding="utf-8")
+        )
+        base_gpu["quant_family"] = "bf16"
+        base_gpu["model"]["slug"] = "qwen4-35b-bf16"
+        base_gpu["model"]["quant_family"] = "bf16"
+        base_gpu["model"]["remote_quant_family"] = "fp8"
+        base_gpu["model"]["local_layer_mask"] = "0xff"
+        base_gpu["provenance"]["quant_family"] = "bf16"
+        base_gpu["provenance"]["remote_quant_family"] = "fp8"
+
+        # Valid standalone CUDA BF16+FP8 sandwich passes provenance remote_quant check (catalog resolves 40 layers)
+        res_ok = vr.validate_receipt_data(base_gpu, mode="standalone", now_utc=FIXED_NOW)
+        self.assertFalse(any("standalone runs cannot have a different remote_quant_family" in f for f in res_ok["hard_fails"]), res_ok["hard_fails"])
+
+        # Missing mask, full mask (0xffffffffff), empty mask (0x0), and garbage mask all fail closed
+        for bad_mask in (None, "", "0x0", "0xffffffffff", "garbage"):
+            bad = copy.deepcopy(base_gpu)
+            if bad_mask is None:
+                bad["model"].pop("local_layer_mask", None)
+            else:
+                bad["model"]["local_layer_mask"] = bad_mask
+            res_bad = vr.validate_receipt_data(bad, mode="standalone", now_utc=FIXED_NOW)
+            self.assertTrue(
+                any("standalone runs cannot have a different remote_quant_family" in f for f in res_bad["hard_fails"]),
+                f"expected fail for mask={bad_mask!r}, got {res_bad['hard_fails']}",
+            )
+
+        # Forged self-asserted layer count disagreeing with catalog (e.g. model.layers=100 + full 40-layer mask) fails closed
+        forged = copy.deepcopy(base_gpu)
+        forged["model"]["layers"] = 100
+        forged["model"]["local_layer_mask"] = "0xffffffffff"
+        res_forged = vr.validate_receipt_data(forged, mode="standalone", now_utc=FIXED_NOW)
+        self.assertTrue(
+            any("standalone runs cannot have a different remote_quant_family" in f for f in res_forged["hard_fails"]),
+            res_forged["hard_fails"],
+        )
+
+        # Standalone Mac rig MUST fail closed even if a spoofed config.execution_topology="standalone_cuda" is injected
+        base_mac = load_receipt_json(
+            (Path(__file__).resolve().parents[1] / "benchmarks/baselines/standalone_m5ultra_512g_qwen4_bf16.json").read_text(encoding="utf-8")
+        )
+        base_mac["model"]["remote_quant_family"] = "fp8"
+        base_mac["model"]["local_layer_mask"] = "0xff"
+        base_mac["provenance"]["remote_quant_family"] = "fp8"
+        base_mac["config"] = {"execution_topology": "standalone_cuda", "local_layer_mask": "0xff", "total_layers": 40}
+        res_mac = vr.validate_receipt_data(base_mac, mode="standalone", now_utc=FIXED_NOW)
+        self.assertTrue(
+            any("standalone runs cannot have a different remote_quant_family" in f for f in res_mac["hard_fails"]),
+            res_mac["hard_fails"],
+        )
+
+    def test_optional_metrics_fidelity_validation_and_scrub(self) -> None:
+        # 1. Valid full KL + Stage 2 fidelity passes cleanly (sibling to metrics.parity)
+        rec = _base_valid_receipt()
+        rec["metrics"]["fidelity"] = {
+            "kl": {
+                "mean_kl": 0.0164,
+                "delta_pct": -20.4,
+                "top1_agreement_pct": 95.37,
+                "reference_label": "100% BF16 Hybrid (K=32)",
+                "vocab_size": 248000,
+                "tokens_evaluated": 4096,
+                "method": "248K FP64 full-vocab KL",
+            },
+            "stage2": {
+                "thinking_mode": "off",
+                "reference_label": "100% BF16 Hybrid (K=32)",
+                "min_holm_p": 1.0,
+                "benchmarks": {
+                    "ifeval": {"passed": 425, "n": 541, "pct": 78.56, "delta_vs_ref_pp": -0.74, "mcnemar_p": 1.0, "holm_p": 1.0},
+                    "gsm8k": {"passed": 233, "n": 250, "pct": 93.20, "delta_vs_ref_pp": 0.80, "mcnemar_p": 1.0, "holm_p": 1.0},
+                    "humaneval_plus": {"passed": 146, "n": 164, "pct": 89.02, "delta_vs_ref_pp": -1.22, "mcnemar_p": 1.0, "holm_p": 1.0},
+                    "mbpp_plus": {"passed": 285, "n": 378, "pct": 75.40, "delta_vs_ref_pp": -1.32, "mcnemar_p": 1.0, "holm_p": 1.0},
+                },
+            },
+        }
+        res_ok = vr.validate_receipt_data(rec, now_utc=FIXED_NOW)
+        self.assertTrue(res_ok["ok"], res_ok["hard_fails"])
+
+        # 2. KL-only and BF16-reference (null delta/mcnemar_p) modes pass cleanly
+        rec_kl_only = copy.deepcopy(rec)
+        del rec_kl_only["metrics"]["fidelity"]["stage2"]
+        self.assertTrue(vr.validate_receipt_data(rec_kl_only, now_utc=FIXED_NOW)["ok"])
+
+        rec_ref = copy.deepcopy(rec)
+        rec_ref["metrics"]["fidelity"]["kl"]["mean_kl"] = 0.0
+        rec_ref["metrics"]["fidelity"]["kl"]["delta_pct"] = None
+        rec_ref["metrics"]["fidelity"]["kl"]["is_reference"] = True
+        for b in rec_ref["metrics"]["fidelity"]["stage2"]["benchmarks"].values():
+            b["delta_vs_ref_pp"] = None
+            b["mcnemar_p"] = None
+            b["holm_p"] = None
+        rec_ref["metrics"]["fidelity"]["stage2"]["min_holm_p"] = None
+        self.assertTrue(vr.validate_receipt_data(rec_ref, now_utc=FIXED_NOW)["ok"])
+
+        # 2b. Reference arm with non-zero KL or non-zero delta_pct fails closed
+        rec_bad_ref = copy.deepcopy(rec_ref)
+        rec_bad_ref["metrics"]["fidelity"]["kl"]["mean_kl"] = 0.01
+        self.assertIn("fidelity", vr.validate_receipt_data(rec_bad_ref, now_utc=FIXED_NOW)["failing_gates"])
+
+        # 3. Unknown keys inside metrics.fidelity fail closed (and never trigger _scan_parity)
+        rec_unknown = copy.deepcopy(rec)
+        rec_unknown["metrics"]["fidelity"]["exact_match_note"] = False
+        res_unk = vr.validate_receipt_data(rec_unknown, now_utc=FIXED_NOW)
+        self.assertIn("fidelity", res_unk["failing_gates"])
+        self.assertNotIn("parity", res_unk["failing_gates"])
+
+        # 3b. Statistical consistency checks (min_holm_p, holm_p >= mcnemar_p, delta_vs_ref_pp, Wilson CI, ci_low..ci_high, verdict)
+        r_mhp = copy.deepcopy(rec)
+        r_mhp["metrics"]["fidelity"]["stage2"]["min_holm_p"] = 1.0
+        r_mhp["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["holm_p"] = 0.001
+        self.assertIn("fidelity", vr.validate_receipt_data(r_mhp, now_utc=FIXED_NOW)["failing_gates"])
+
+        # B3 regression: min_holm_p declared while rows only carry raw mcnemar_p (no holm_p) fails closed
+        r_raw_mhp = copy.deepcopy(rec)
+        r_raw_mhp["metrics"]["fidelity"]["stage2"]["min_holm_p"] = 0.8
+        for b in r_raw_mhp["metrics"]["fidelity"]["stage2"]["benchmarks"].values():
+            b.pop("holm_p", None)
+        r_raw_mhp["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["mcnemar_p"] = 0.01
+        self.assertIn("fidelity", vr.validate_receipt_data(r_raw_mhp, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_hm_lt_mc = copy.deepcopy(rec)
+        r_hm_lt_mc["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["mcnemar_p"] = 0.5
+        r_hm_lt_mc["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["holm_p"] = 0.2
+        r_hm_lt_mc["metrics"]["fidelity"]["stage2"]["min_holm_p"] = 0.2
+        self.assertIn("fidelity", vr.validate_receipt_data(r_hm_lt_mc, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_dv_ref = copy.deepcopy(rec)
+        r_dv_ref["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["ref_pct"] = 90.0
+        r_dv_ref["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["delta_vs_ref_pp"] = 0.80
+        self.assertIn("fidelity", vr.validate_receipt_data(r_dv_ref, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_bad_ci = copy.deepcopy(rec)
+        r_bad_ci["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["ci95_half_pp"] = 0.01
+        self.assertIn("fidelity", vr.validate_receipt_data(r_bad_ci, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_bad_bounds = copy.deepcopy(rec)
+        r_bad_bounds["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["ci_low"] = 95.0
+        r_bad_bounds["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["ci_high"] = 99.0
+        self.assertIn("fidelity", vr.validate_receipt_data(r_bad_bounds, now_utc=FIXED_NOW)["failing_gates"])
+
+        # 3c. Dict-key scrub catches disallowed terms in benchmark keys and _knapsack_ / third-party refs
+        r_key_knap = copy.deepcopy(rec)
+        r_key_knap["metrics"]["fidelity"]["stage2"]["benchmarks"]["knapsack_suite"] = (
+            r_key_knap["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]
+        )
+        self.assertIn("fidelity", vr.validate_receipt_data(r_key_knap, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_ext = copy.deepcopy(rec)
+        r_ext["metrics"]["fidelity"]["kl"]["method"] = "tes" + "sera kl"
+        self.assertIn("fidelity", vr.validate_receipt_data(r_ext, now_utc=FIXED_NOW)["failing_gates"])
+
+        # 4. Negative or non-finite mean_kl rejected
+        for bad_kl in (-0.001, float("nan"), float("inf"), True, "0.01"):
+            r_bad = copy.deepcopy(rec)
+            r_bad["metrics"]["fidelity"]["kl"]["mean_kl"] = bad_kl
+            res = vr.validate_receipt_data(r_bad, now_utc=FIXED_NOW)
+            self.assertFalse(res["ok"], f"expected fail for mean_kl={bad_kl!r}")
+            self.assertIn("fidelity", res["failing_gates"])
+
+        # 5. Invalid stage2 thinking_mode rejected
+        for bad_tm in ("budget:1024", "auto", True, None):
+            r_bad = copy.deepcopy(rec)
+            r_bad["metrics"]["fidelity"]["stage2"]["thinking_mode"] = bad_tm
+            res = vr.validate_receipt_data(r_bad, now_utc=FIXED_NOW)
+            self.assertFalse(res["ok"], f"expected fail for thinking_mode={bad_tm!r}")
+            self.assertIn("fidelity", res["failing_gates"])
+
+        # 6. Bounds & exact pct consistency (abs(pct - 100*passed/n) <= 0.15) enforced
+        r_over = copy.deepcopy(rec)
+        r_over["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["passed"] = 251
+        self.assertIn("fidelity", vr.validate_receipt_data(r_over, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_neg = copy.deepcopy(rec)
+        r_neg["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["passed"] = -1
+        self.assertIn("fidelity", vr.validate_receipt_data(r_neg, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_pct_drift = copy.deepcopy(rec)
+        r_pct_drift["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["pct"] = 93.40
+        self.assertIn("fidelity", vr.validate_receipt_data(r_pct_drift, now_utc=FIXED_NOW)["failing_gates"])
+
+        r_bad_p = copy.deepcopy(rec)
+        r_bad_p["metrics"]["fidelity"]["stage2"]["benchmarks"]["gsm8k"]["mcnemar_p"] = 1.2
+        self.assertIn("fidelity", vr.validate_receipt_data(r_bad_p, now_utc=FIXED_NOW)["failing_gates"])
+
+        # 7. Privacy & disallowed copy scrub on metrics.fidelity string fields
+        r_priv = copy.deepcopy(rec)
+        r_priv["metrics"]["fidelity"]["kl"]["reference_label"] = "host at /Users/dev/ref"
+        res_priv = vr.validate_receipt_data(r_priv, now_utc=FIXED_NOW)
+        self.assertFalse(res_priv["ok"])
+        self.assertIn("privacy_hygiene", res_priv["failing_gates"])
+
+        r_knap = copy.deepcopy(rec)
+        r_knap["metrics"]["fidelity"]["kl"]["reference_label"] = "BF16+FP8 Knapsack K=20"
+        res_knap = vr.validate_receipt_data(r_knap, now_utc=FIXED_NOW)
+        self.assertFalse(res_knap["ok"])
+        self.assertIn("fidelity", res_knap["failing_gates"])
 
 
 if __name__ == "__main__":

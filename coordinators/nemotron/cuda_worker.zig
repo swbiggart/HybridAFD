@@ -335,11 +335,15 @@ fn loadLayers(gpa: std.mem.Allocator, io: std.Io, ops: kern.Ops, dir: []const u8
         if (kind != Kind.moe) continue;
         const pre = try std.fmt.bufPrint(&pb, "{s}backbone.layers.{d}.mixer.", .{ c.prefix(), i });
         const afd_mod = @import("cuda_afd.zig");
-        t.* = if (afd_mod.isRank1FullLayer(i)) try latent.tablesFull(&L, &ck, try std.fmt.bufPrint(&nm, "blocks.{d}.moe", .{i}), pre, c) else try latent.tables(&L, &ck, try std.fmt.bufPrint(&nm, "blocks.{d}.moe", .{i}), pre, c, afd_mod.isLocalLayer(i));
+        t.* = if (afd_mod.isRank1FullLayer(i))
+            try latent.tablesFull(&L, &ck, try std.fmt.bufPrint(&nm, "blocks.{d}.moe", .{i}), pre, c)
+        else
+            try latent.tables(&L, &ck, try std.fmt.bufPrint(&nm, "blocks.{d}.moe", .{i}), pre, c, afd_mod.isLocalLayer(i), false);
     }
     const mtp_pre = try std.fmt.bufPrint(&pb, "{s}mtp.layers.1.mixer.", .{c.prefix()});
     var gate: [160]u8 = undefined;
-    if (!@import("cuda_afd.zig").envBool("TF_AFD_NO_MTP", false) and ck.has(try std.fmt.bufPrint(&gate, "{s}gate.weight", .{mtp_pre}))) out.mtp = try latent.tables(&L, &ck, "mtp.moe", mtp_pre, c, true);
+    if (!@import("cuda_afd.zig").envBool("TF_AFD_NO_MTP", false) and ck.has(try std.fmt.bufPrint(&gate, "{s}gate.weight", .{mtp_pre})))
+        out.mtp = try latent.tables(&L, &ck, "mtp.moe", mtp_pre, c, true, true);
     try src.flush();
     try ops.s.synchronize();
     return out;
@@ -354,6 +358,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: 
     defer load_cache.deinit();
     if (c.rank == 0 or c.latent == 0) return error.NotAnExpertRank;
     try latent.checkHeld(c);
+    try @import("cuda_afd.zig").validateEnv(c);
     c.ck = try @import("cuda_latent_ck.zig").wanted(ctx, c, precision);
     try cuda.tp_watch.start(io, c.rank, c.world); // rank 0's line before NCCL: either rank's failure stops both
     var stream = try cuda.Stream.init(ctx.d, true);
@@ -367,6 +372,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: 
     var k = try kern.Kernels.load(gpa, io, ctx, null);
     defer k.deinit();
     try k.loadModelopt(ctx);
+    if (c.local_quant == .bf16) try k.loadBf16Experts(ctx);
     try k.loadLatent();
     if (c.ck) try k.loadCk(ctx);
     var g = try cuda.tp_group.Group.open(ctx.d, c.rank, c.world);

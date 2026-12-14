@@ -414,7 +414,7 @@ struct ErgoRankCtx {
     uint16_t* d_dense_mid = nullptr;   // [PREFILL_CHUNK, dense_inter_local] BF16
     uint16_t* d_shared_mid = nullptr;  // [PREFILL_CHUNK, shared_inter_local] BF16
     uint16_t* d_routed_bf16 = nullptr; // [PREFILL_CHUNK, H] BF16
-    float*    d_bf16_sk = nullptr;     // [8, 32, 512] F32 for router split-K decode
+    float*    d_bf16_sk = nullptr;     // [8, ERGO_MAX_DEC_ROWS, 512] F32 for router split-K decode
 
     // Router & Local MoE scratch
     float*    d_gate_logits = nullptr; // [PREFILL_CHUNK, E] F32
@@ -659,8 +659,9 @@ public:
 
     // Telemetry counters
     std::atomic<uint64_t> st_window_calls{0}, st_window_rows{0}, st_pingpong_calls{0};
+    std::atomic<uint64_t> st_window_row_buckets[AFD_WINDOW_ROW_BUCKETS]{{0}, {0}, {0}, {0}, {0}};
     std::atomic<uint64_t> st_prefill_calls{0}, st_dspark_calls{0};
-    std::atomic<uint64_t> st_us_l0_to_k{0}, st_us_upper_total{0}, st_us_rtx_upper_only{0};
+    std::atomic<uint64_t> st_us_l0_to_k{0}, st_us_upper_total{0}, st_us_rtx_upper_only{0}, st_us_coord_shared_expert{0};
     std::atomic<uint64_t> st_us_lm_head{0}, st_us_dspark{0};
     std::atomic<uint64_t> st_us_pf_lower{0}, st_us_pf_upper_rtx{0}, st_us_pf_mac_rpc{0};
     std::atomic<uint64_t> st_us_overlap_saved{0};
@@ -987,7 +988,7 @@ public:
                 c.prefill_compress == 1u,
                 H_DIM, TOPK,
                 c.prefill_compress == 2u,
-                &dcfg);
+                &dcfg, MOE_INTER, EXPERTS, NUM_LAYERS, AFD_QUANT_MXFP4);
             has_remote_mac = true;
         }
 
@@ -1409,7 +1410,7 @@ public:
             ctx.d_dense_mid   = ctx.dev_alloc<uint16_t>((size_t)ERGO_PREFILL_CHUNK * DENSE_INTER_L);
             ctx.d_shared_mid  = ctx.dev_alloc<uint16_t>((size_t)ERGO_PREFILL_CHUNK * SHARED_INTER_L);
             ctx.d_routed_bf16 = ctx.dev_alloc<uint16_t>((size_t)ERGO_PREFILL_CHUNK * H_DIM);
-            ctx.d_bf16_sk     = ctx.dev_alloc<float>(8u * 32u * 512u);
+            ctx.d_bf16_sk     = ctx.dev_alloc<float>(8u * ERGO_MAX_DEC_ROWS * 512u);
 
             ctx.d_gate_logits = ctx.dev_alloc<float>((size_t)ERGO_PREFILL_CHUNK * EXPERTS);
             ctx.d_picks       = ctx.dev_alloc<uint32_t>((size_t)ERGO_PREFILL_CHUNK * TOPK);
@@ -1600,6 +1601,17 @@ public:
     }
 
     // Attention sublayer: QKV -> QK-norm + (optional RoPE) + KV scatter -> Attention -> WO -> AllReduce -> ErgoResidual+ffn_norm
+    // Verification can span more than 32 rows with a drafter. A large
+    // verification window must still use the single-row reduction order.
+    static void project(bool is_prefill, cudaStream_t st, const uint16_t* x, const uint16_t* w,
+                        uint16_t* bf16, float* f32, int rows, int n, int k, float* scratch) {
+        if (is_prefill) {
+            sm120::launch_bf16_linear(st, x, w, bf16, f32, rows, n, k, rows > 32, scratch);
+        } else {
+            sm120::launch_bf16_decode(st, x, w, bf16, f32, rows, n, k, scratch);
+        }
+    }
+
     void run_attention_sublayer(
             int r, uint32_t l, uint32_t R, bool is_prefill,
             uint32_t pf_slot, uint32_t pf_start_pos, uint32_t max_pos_hint,
@@ -1611,8 +1623,8 @@ public:
         const uint32_t qkv_dim = (HQ_LOCAL + 2u * HKV_LOCAL) * HEAD_DIM;
 
         // 1. QKV projection
-        sm120::launch_bf16_linear(st, d_attn_in, lw.wqkv, ctx.d_qkv, nullptr,
-                                       (int)R, (int)qkv_dim, (int)H_DIM, R > 32u, nullptr);
+        project(is_prefill, st, d_attn_in, lw.wqkv, ctx.d_qkv, nullptr,
+                (int)R, (int)qkv_dim, (int)H_DIM, nullptr);
 
         // 2. QK RMSNorm + optional GPT-J RoPE + KV scatter
         if (lw.is_local_attn) {
@@ -1653,11 +1665,7 @@ public:
                     ctx.d_q, ctx.d_k_swa_ptrs[lw.loc_idx], ctx.d_v_swa_ptrs[lw.loc_idx],
                     d_pos, d_row_slot, ctx.d_o, R, HQ_LOCAL, HKV_LOCAL, LOCAL_WINDOW, scale);
             } else {
-                uint32_t num_splits = 1u;
-                if (max_pos_hint >= 1024u) {
-                    num_splits = std::min<uint32_t>(k_ergo::MAX_KV_SPLITS, (max_pos_hint + 511u) / 512u);
-                    if (R >= 16u) num_splits = std::min<uint32_t>(num_splits, 16u);
-                }
+                const uint32_t num_splits = k_ergo::kv_splits_at(max_pos_hint);
                 k_ergo::ergo_attn_decode_global_split_kernel<<<dim3(num_splits, HKV_LOCAL, R), 128, 0, st>>>(
                     ctx.d_q, ctx.d_k_glob_ptrs[lw.glob_idx], ctx.d_v_glob_ptrs[lw.glob_idx],
                     d_pos, d_row_slot, ctx.d_attn_part_o, ctx.d_attn_part_m, ctx.d_attn_part_l,
@@ -1666,14 +1674,14 @@ public:
                 if (num_splits > 1u) {
                     k_ergo::ergo_attn_decode_global_reduce_kernel<<<dim3(HQ_LOCAL, R), 128, 0, st>>>(
                         ctx.d_attn_part_o, ctx.d_attn_part_m, ctx.d_attn_part_l,
-                        ctx.d_o, R, HQ_LOCAL, num_splits);
+                        ctx.d_o, R, HQ_LOCAL, num_splits, d_pos);
                 }
             }
         }
 
         // 4. WO projection (FP32 partial) -> NCCL AllReduce -> post_attention_norm + ErgoResidual + ffn_norm
-        sm120::launch_bf16_linear(st, ctx.d_o, lw.wo, nullptr, ctx.d_ar_single,
-                                       (int)R, (int)H_DIM, (int)(HQ_LOCAL * HEAD_DIM), R > 32u, nullptr);
+        project(is_prefill, st, ctx.d_o, lw.wo, nullptr, ctx.d_ar_single,
+                (int)R, (int)H_DIM, (int)(HQ_LOCAL * HEAD_DIM), nullptr);
         allreduce_f32(r, ctx.d_ar_single, (size_t)R * H_DIM);
         k_ergo::ergo_residual_norm_kernel<false, true, true><<<R, 256, 0, st>>>(
             ctx.d_ar_single, nullptr, nullptr, nullptr,
@@ -1682,18 +1690,18 @@ public:
     }
 
     // L0 Dense ReLU^2 FFN sublayer
-    void run_dense_ffn_sublayer(int r, uint32_t l, uint32_t R, float* d_res_io, const uint16_t* d_ffn_in, uint16_t* d_next_in) {
+    void run_dense_ffn_sublayer(int r, uint32_t l, uint32_t R, bool is_prefill, float* d_res_io, const uint16_t* d_ffn_in, uint16_t* d_next_in) {
         auto& ctx = rc[r];
         auto st = ctx.stream;
         const auto& lw = ctx.layers[l];
         const float* next_w = (l + 1u < NUM_LAYERS) ? ctx.layers[l + 1u].attn_norm : ctx.final_norm;
 
-        sm120::launch_bf16_linear(st, d_ffn_in, lw.dense_up, ctx.d_dense_mid, nullptr,
-                                       (int)R, (int)DENSE_INTER_L, (int)H_DIM, R > 32u, nullptr);
+        project(is_prefill, st, d_ffn_in, lw.dense_up, ctx.d_dense_mid, nullptr,
+                (int)R, (int)DENSE_INTER_L, (int)H_DIM, nullptr);
         const size_t n_mid = (size_t)R * DENSE_INTER_L;
         k_ergo::ergo_relu2_bf16_kernel<<<(n_mid + 255u) / 256u, 256, 0, st>>>(ctx.d_dense_mid, n_mid);
-        sm120::launch_bf16_linear(st, ctx.d_dense_mid, lw.dense_down, nullptr, ctx.d_ar_single,
-                                       (int)R, (int)H_DIM, (int)DENSE_INTER_L, R > 32u, nullptr);
+        project(is_prefill, st, ctx.d_dense_mid, lw.dense_down, nullptr, ctx.d_ar_single,
+                (int)R, (int)H_DIM, (int)DENSE_INTER_L, nullptr);
         allreduce_f32(r, ctx.d_ar_single, (size_t)R * H_DIM);
         k_ergo::ergo_residual_norm_kernel<false, true, true><<<R, 256, 0, st>>>(
             ctx.d_ar_single, nullptr, nullptr, nullptr,
@@ -1702,32 +1710,32 @@ public:
     }
 
     // Router sublayer: scale_out = ROUTED_SCALE for local layers, 1.0f for remote layers
-    void run_router(int r, uint32_t l, uint32_t R, const uint16_t* d_ffn_in,
+    void run_router(int r, uint32_t l, uint32_t R, bool is_prefill, const uint16_t* d_ffn_in,
                     uint32_t* d_picks_out, float* d_wts_out, float scale_out) {
         auto& ctx = rc[r];
         auto st = ctx.stream;
         const auto& lw = ctx.layers[l];
-        sm120::launch_bf16_linear(st, d_ffn_in, lw.gate_w, nullptr, ctx.d_gate_logits,
-                                       (int)R, (int)EXPERTS, (int)H_DIM, R > 32u, ctx.d_bf16_sk);
+        project(is_prefill, st, d_ffn_in, lw.gate_w, nullptr, ctx.d_gate_logits,
+                (int)R, (int)EXPERTS, (int)H_DIM, ctx.d_bf16_sk);
         k_ergo::ergo_router_top8_kernel<<<R, 256, 0, st>>>(
             ctx.d_gate_logits, lw.router_bias, d_picks_out, d_wts_out, R, EXPERTS, TOPK, scale_out);
     }
 
     // Shared Expert partial -> writes FP32 partial into d_shared_out [R, H]
-    void run_shared_expert_partial(int r, uint32_t l, uint32_t R, const uint16_t* d_ffn_in, float* d_shared_out) {
+    void run_shared_expert_partial(int r, uint32_t l, uint32_t R, bool is_prefill, const uint16_t* d_ffn_in, float* d_shared_out) {
         auto& ctx = rc[r];
         auto st = ctx.stream;
         const auto& lw = ctx.layers[l];
-        sm120::launch_bf16_linear(st, d_ffn_in, lw.shared_up, ctx.d_shared_mid, nullptr,
-                                       (int)R, (int)SHARED_INTER_L, (int)H_DIM, R > 32u, nullptr);
+        project(is_prefill, st, d_ffn_in, lw.shared_up, ctx.d_shared_mid, nullptr,
+                (int)R, (int)SHARED_INTER_L, (int)H_DIM, nullptr);
         const size_t n_mid = (size_t)R * SHARED_INTER_L;
         k_ergo::ergo_relu2_bf16_kernel<<<(n_mid + 255u) / 256u, 256, 0, st>>>(ctx.d_shared_mid, n_mid);
-        sm120::launch_bf16_linear(st, ctx.d_shared_mid, lw.shared_down, nullptr, d_shared_out,
-                                       (int)R, (int)H_DIM, (int)SHARED_INTER_L, R > 32u, nullptr);
+        project(is_prefill, st, ctx.d_shared_mid, lw.shared_down, nullptr, d_shared_out,
+                (int)R, (int)H_DIM, (int)SHARED_INTER_L, nullptr);
     }
 
     // Local MoE sublayer (L1..L_{K-1}) with EP=TP_WORLD + single fused AllReduce for routed + shared!
-    void run_local_moe_sublayer(int r, uint32_t l, uint32_t R, float* d_res_io, const uint16_t* d_ffn_in, uint16_t* d_next_in) {
+    void run_local_moe_sublayer(int r, uint32_t l, uint32_t R, bool is_prefill, float* d_res_io, const uint16_t* d_ffn_in, uint16_t* d_next_in) {
         auto& ctx = rc[r];
         auto st = ctx.stream;
         const auto& lw = ctx.layers[l];
@@ -1735,10 +1743,10 @@ public:
         const float* next_w = (l + 1u < NUM_LAYERS) ? ctx.layers[l + 1u].attn_norm : ctx.final_norm;
 
         // 1. Router (with ROUTED_SCALE = sqrt(8))
-        run_router(r, l, R, d_ffn_in, ctx.d_picks, ctx.d_wts, ROUTED_SCALE);
+        run_router(r, l, R, is_prefill, d_ffn_in, ctx.d_picks, ctx.d_wts, ROUTED_SCALE);
 
         // 2. Plan local experts [e_start .. e_start + E_LOCAL)
-        const bool use_prefill_tc = (R > 32u);
+        const bool use_prefill_tc = is_prefill && R > 32u;
         k_ergo::ergo_moe_plan_kernel<<<1, 256, 0, st>>>(
             ctx.d_picks, R, TOPK, e_start, E_LOCAL,
             ctx.d_off, ctx.d_erow, ctx.d_row_k_to_loc,
@@ -1778,7 +1786,7 @@ public:
             d_routed_part, R, H_DIM, TOPK, e_start, RMS_EPS);
 
         // 5. Shared expert partial into second half of d_ar_dual
-        run_shared_expert_partial(r, l, R, d_ffn_in, d_shared_part);
+        run_shared_expert_partial(r, l, R, is_prefill, d_ffn_in, d_shared_part);
 
         // 6. Single fused NCCL AllReduce for BOTH routed + shared!
         allreduce_f32(r, ctx.d_ar_dual, (size_t)2u * R * H_DIM);
@@ -1796,7 +1804,7 @@ public:
         run_both([&](int r) {
             auto& ctx = rc[r];
             const uint16_t* xin = (r == 0) ? d_x_r0 : d_x_r1;
-            if (R <= 8u) {
+            if (!gather_gpu0 || R <= 8u) {
                 k_afd::dispatch_bf16_lm_head_decode(
                     ctx.stream, xin, ctx.head_w_local, ctx.d_logits_local,
                     R, VOCAB_LOCAL, H_DIM, VOCAB_LOCAL);
@@ -2062,9 +2070,9 @@ public:
                     run_attention_sublayer(r, l, cn, true, slot_id, c0, c0 + cn, nullptr, nullptr,
                                            ctx.d_res, ctx.d_x, ctx.d_x);
                     if (!spec.is_moe_layer(l)) {
-                        run_dense_ffn_sublayer(r, l, cn, ctx.d_res, ctx.d_x, ctx.d_x);
+                        run_dense_ffn_sublayer(r, l, cn, true, ctx.d_res, ctx.d_x, ctx.d_x);
                     } else {
-                        run_local_moe_sublayer(r, l, cn, ctx.d_res, ctx.d_x, ctx.d_x);
+                        run_local_moe_sublayer(r, l, cn, true, ctx.d_res, ctx.d_x, ctx.d_x);
                     }
                 }
                 CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
@@ -2087,7 +2095,7 @@ public:
                         }
                         run_attention_sublayer(r, l, cn, true, slot_id, c0, c0 + cn, nullptr, nullptr,
                                                ctx.d_res, ctx.d_x, ctx.d_x);
-                        run_router(r, l, cn, ctx.d_x, ctx.d_picks, ctx.d_wts, 1.0f);
+                        run_router(r, l, cn, true, ctx.d_x, ctx.d_picks, ctx.d_wts, 1.0f);
                         if (r == 0) {
                             CUDA_CHECK(cudaMemcpyAsync(h_wire_ids[0], ctx.d_picks, (size_t)cn * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
                             CUDA_CHECK(cudaMemcpyAsync(h_wire_wts[0], ctx.d_wts,   (size_t)cn * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
@@ -2105,7 +2113,7 @@ public:
 
                     uint64_t t_sh0 = afd_now_ns();
                     run_both([&](int r) {
-                        run_shared_expert_partial(r, l, cn, rc[r].d_x, rc[r].d_ar_single);
+                        run_shared_expert_partial(r, l, cn, true, rc[r].d_x, rc[r].d_ar_single);
                         allreduce_f32(r, rc[r].d_ar_single, (size_t)cn * H_DIM);
                         CUDA_CHECK(cudaStreamSynchronize(rc[r].stream));
                     });
@@ -2153,7 +2161,7 @@ public:
                         }
                         run_attention_sublayer(r, l, n_b, true, slot_id, c0 + o_b, c0 + o_b + n_b, nullptr, nullptr,
                                                res_b, x_b, x_b);
-                        run_router(r, l, n_b, x_b, ctx.d_picks, ctx.d_wts, 1.0f);
+                        run_router(r, l, n_b, true, x_b, ctx.d_picks, ctx.d_wts, 1.0f);
                         if (r == 0) {
                             CUDA_CHECK(cudaMemcpyAsync(h_wire_ids[b], ctx.d_picks, (size_t)n_b * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
                             CUDA_CHECK(cudaMemcpyAsync(h_wire_wts[b], ctx.d_wts,   (size_t)n_b * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
@@ -2167,9 +2175,9 @@ public:
                 auto pf_enqueue_both_shared = [&](uint32_t l) {
                     run_both([&](int r) {
                         auto& ctx = rc[r];
-                        run_shared_expert_partial(r, l, m_cnt[0], ctx.d_x, ctx.d_ar_dual);
+                        run_shared_expert_partial(r, l, m_cnt[0], true, ctx.d_x, ctx.d_ar_dual);
                         allreduce_f32(r, ctx.d_ar_dual, (size_t)m_cnt[0] * H_DIM);
-                        run_shared_expert_partial(r, l, m_cnt[1], ctx.d_x + (size_t)m_off[1] * H_DIM,
+                        run_shared_expert_partial(r, l, m_cnt[1], true, ctx.d_x + (size_t)m_off[1] * H_DIM,
                                                   ctx.d_ar_dual + (size_t)m_off[1] * H_DIM);
                         allreduce_f32(r, ctx.d_ar_dual + (size_t)m_off[1] * H_DIM, (size_t)m_cnt[1] * H_DIM);
                     });
@@ -2324,6 +2332,7 @@ public:
         flush_pending_mac_reset_stats();
         st_window_calls.fetch_add(1, std::memory_order_relaxed);
         st_window_rows.fetch_add(total_rows, std::memory_order_relaxed);
+        st_window_row_buckets[afd_window_row_bucket(total_rows)].fetch_add(1, std::memory_order_relaxed);
 
         // Flatten segment metadata
         std::vector<uint32_t> h_ids(total_rows);
@@ -2360,9 +2369,9 @@ public:
                 run_attention_sublayer(r, l, total_rows, false, 0, 0, max_pos, ctx.d_pos, ctx.d_row_slot,
                                        ctx.d_res, ctx.d_x, ctx.d_x);
                 if (!spec.is_moe_layer(l)) {
-                    run_dense_ffn_sublayer(r, l, total_rows, ctx.d_res, ctx.d_x, ctx.d_x);
+                    run_dense_ffn_sublayer(r, l, total_rows, false, ctx.d_res, ctx.d_x, ctx.d_x);
                 } else {
-                    run_local_moe_sublayer(r, l, total_rows, ctx.d_res, ctx.d_x, ctx.d_x);
+                    run_local_moe_sublayer(r, l, total_rows, false, ctx.d_res, ctx.d_x, ctx.d_x);
                 }
             }
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
@@ -2388,7 +2397,7 @@ public:
                     }
                     run_attention_sublayer(r, l, total_rows, false, 0, 0, max_pos, ctx.d_pos, ctx.d_row_slot,
                                            ctx.d_res, ctx.d_x, ctx.d_x);
-                    run_router(r, l, total_rows, ctx.d_x, ctx.d_picks, ctx.d_wts, 1.0f);
+                    run_router(r, l, total_rows, false, ctx.d_x, ctx.d_picks, ctx.d_wts, 1.0f);
                     if (r == 0) {
                         CUDA_CHECK(cudaMemcpyAsync(h_wire_ids[0], ctx.d_picks, (size_t)total_rows * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
                         CUDA_CHECK(cudaMemcpyAsync(h_wire_wts[0], ctx.d_wts,   (size_t)total_rows * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
@@ -2406,10 +2415,12 @@ public:
 
                 uint64_t t_sh0 = afd_now_ns();
                 run_both([&](int r) {
-                    run_shared_expert_partial(r, l, total_rows, rc[r].d_x, rc[r].d_ar_single);
+                    run_shared_expert_partial(r, l, total_rows, false, rc[r].d_x, rc[r].d_ar_single);
                     allreduce_f32(r, rc[r].d_ar_single, (size_t)total_rows * H_DIM);
+                    // Diagnostic replay of the asynchronous 0.3 boundary. Shared timing measures enqueue only.
                 });
                 uint64_t us_sh = (afd_now_ns() - t_sh0) / 1000ULL;
+                st_us_coord_shared_expert.fetch_add(us_sh, std::memory_order_relaxed);
 
                 if (has_remote_mac) {
                     mac.recv_moe(pend, h_wire_y[0]);
@@ -2478,7 +2489,7 @@ public:
                     }
                     run_attention_sublayer(r, l, mb_cnt[b], false, 0, 0, max_pos, ctx.mb[b].d_pos, ctx.mb[b].d_row_slot,
                                            ctx.mb[b].d_res, ctx.mb[b].d_x, ctx.mb[b].d_ffn_in);
-                    run_router(r, l, mb_cnt[b], ctx.mb[b].d_ffn_in, ctx.mb[b].d_picks, ctx.mb[b].d_wts, 1.0f);
+                    run_router(r, l, mb_cnt[b], false, ctx.mb[b].d_ffn_in, ctx.mb[b].d_picks, ctx.mb[b].d_wts, 1.0f);
                     if (r == 0) {
                         CUDA_CHECK(cudaMemcpyAsync(h_wire_ids[b], ctx.mb[b].d_picks, (size_t)mb_cnt[b] * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
                         CUDA_CHECK(cudaMemcpyAsync(h_wire_wts[b], ctx.mb[b].d_wts,   (size_t)mb_cnt[b] * TOPK * 4, cudaMemcpyDeviceToHost, ctx.stream));
@@ -2491,10 +2502,11 @@ public:
             auto enqueue_both_shared = [&](uint32_t l) {
                 run_both([&](int r) {
                     auto& ctx = rc[r];
-                    run_shared_expert_partial(r, l, mb_cnt[0], ctx.mb[0].d_ffn_in, ctx.mb[0].d_shared_f32);
+                    run_shared_expert_partial(r, l, mb_cnt[0], false, ctx.mb[0].d_ffn_in, ctx.mb[0].d_shared_f32);
                     allreduce_f32(r, ctx.mb[0].d_shared_f32, (size_t)mb_cnt[0] * H_DIM);
-                    run_shared_expert_partial(r, l, mb_cnt[1], ctx.mb[1].d_ffn_in, ctx.mb[1].d_shared_f32);
+                    run_shared_expert_partial(r, l, mb_cnt[1], false, ctx.mb[1].d_ffn_in, ctx.mb[1].d_shared_f32);
                     allreduce_f32(r, ctx.mb[1].d_shared_f32, (size_t)mb_cnt[1] * H_DIM);
+                    // Diagnostic replay of the asynchronous 0.3 boundary. Shared timing measures enqueue only.
                 });
             };
             auto enqueue_mb_finalize = [&](uint32_t l, int b) {
@@ -2518,9 +2530,12 @@ public:
                 st_us_rtx_upper_only.fetch_add((afd_now_ns() - t_s0) / 1000ULL, std::memory_order_relaxed);
                 uint64_t t_ov0 = afd_now_ns();
                 pend[1] = launch_mb_attn_send(K, 1);
-                enqueue_both_shared(K);
                 uint64_t us_ov = (afd_now_ns() - t_ov0) / 1000ULL;
-                st_us_overlap_saved.fetch_add(us_ov, std::memory_order_relaxed);
+                uint64_t t_sh_k = afd_now_ns();
+                enqueue_both_shared(K);
+                uint64_t us_sh_k = (afd_now_ns() - t_sh_k) / 1000ULL;
+                st_us_coord_shared_expert.fetch_add(us_sh_k, std::memory_order_relaxed);
+                st_us_overlap_saved.fetch_add(us_ov + us_sh_k, std::memory_order_relaxed);
                 st_us_rtx_upper_only.fetch_add(us_ov, std::memory_order_relaxed);
             }
 
@@ -2544,11 +2559,16 @@ public:
                 if (l + 1u < NUM_LAYERS) {
                     pend[0] = next_p0;
                     pend[1] = launch_mb_attn_send(l + 1u, 1);
-                    enqueue_both_shared(l + 1u);
                 }
                 uint64_t us_m1 = (afd_now_ns() - t_ov_m1) / 1000ULL;
                 st_us_rtx_upper_only.fetch_add(us_m1, std::memory_order_relaxed);
-                if (l + 1u < NUM_LAYERS) st_us_overlap_saved.fetch_add(us_m1, std::memory_order_relaxed);
+                if (l + 1u < NUM_LAYERS) {
+                    uint64_t t_sh_n = afd_now_ns();
+                    enqueue_both_shared(l + 1u);
+                    uint64_t us_sh_n = (afd_now_ns() - t_sh_n) / 1000ULL;
+                    st_us_coord_shared_expert.fetch_add(us_sh_n, std::memory_order_relaxed);
+                    st_us_overlap_saved.fetch_add(us_m1 + us_sh_n, std::memory_order_relaxed);
+                }
             }
 
             // Rejoin mb[0] + mb[1] into d_x and upper taps
@@ -2936,15 +2956,20 @@ public:
 
         out->window_calls         = st_window_calls.load(std::memory_order_relaxed);
         out->window_rows          = st_window_rows.load(std::memory_order_relaxed);
+        for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+            out->window_row_buckets[b] = st_window_row_buckets[b].load(std::memory_order_relaxed);
+        }
         out->pingpong_calls       = st_pingpong_calls.load(std::memory_order_relaxed);
         out->prefill_calls        = st_prefill_calls.load(std::memory_order_relaxed);
         out->dspark_calls         = st_dspark_calls.load(std::memory_order_relaxed);
         out->us_l0_to_k           = st_us_l0_to_k.load(std::memory_order_relaxed);
         out->us_upper_total       = st_us_upper_total.load(std::memory_order_relaxed);
         out->us_rtx_upper_only    = st_us_rtx_upper_only.load(std::memory_order_relaxed);
+        out->us_coord_shared_expert = st_us_coord_shared_expert.load(std::memory_order_relaxed);
         out->us_mac_gpu           = mac.total_mac_gpu_us.load(std::memory_order_relaxed);
         out->us_mac_wall          = mac.total_mac_wall_us.load(std::memory_order_relaxed);
         out->us_wire_rtt          = mac.total_wire_rtt_us.load(std::memory_order_relaxed);
+        out->us_recv_blocked      = mac.total_recv_blocked_us.load(std::memory_order_relaxed);
         out->us_lm_head           = st_us_lm_head.load(std::memory_order_relaxed);
         out->us_dspark            = st_us_dspark.load(std::memory_order_relaxed);
         out->us_prefill_lower     = st_us_pf_lower.load(std::memory_order_relaxed);
@@ -2962,12 +2987,16 @@ public:
     void reset_stats() {
         st_window_calls.store(0, std::memory_order_relaxed);
         st_window_rows.store(0, std::memory_order_relaxed);
+        for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+            st_window_row_buckets[b].store(0, std::memory_order_relaxed);
+        }
         st_pingpong_calls.store(0, std::memory_order_relaxed);
         st_prefill_calls.store(0, std::memory_order_relaxed);
         st_dspark_calls.store(0, std::memory_order_relaxed);
         st_us_l0_to_k.store(0, std::memory_order_relaxed);
         st_us_upper_total.store(0, std::memory_order_relaxed);
         st_us_rtx_upper_only.store(0, std::memory_order_relaxed);
+        st_us_coord_shared_expert.store(0, std::memory_order_relaxed);
         st_us_lm_head.store(0, std::memory_order_relaxed);
         st_us_dspark.store(0, std::memory_order_relaxed);
         st_us_pf_lower.store(0, std::memory_order_relaxed);
@@ -2980,6 +3009,7 @@ public:
             mac.total_mac_gpu_us.store(0, std::memory_order_relaxed);
             mac.total_mac_wall_us.store(0, std::memory_order_relaxed);
             mac.total_wire_rtt_us.store(0, std::memory_order_relaxed);
+            mac.total_recv_blocked_us.store(0, std::memory_order_relaxed);
             mac.total_tx_bytes.store(0, std::memory_order_relaxed);
             mac.total_rx_bytes.store(0, std::memory_order_relaxed);
             mac.total_fp8_wire_calls.store(0, std::memory_order_relaxed);

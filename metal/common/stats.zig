@@ -5,6 +5,38 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// Metal 4 timestamp counters use device ticks. A zero entry is invalidated
+/// or unwritten. Never substitute feedback from a previous decode.
+pub fn decodeTimestampUs(start: u64, end: u64, frequency: u64) !u32 {
+    if (start == 0 or end <= start or frequency == 0) return error.InvalidDecodeTimestamp;
+    const us = @as(f64, @floatFromInt(end - start)) * 1_000_000.0 / @as(f64, @floatFromInt(frequency));
+    if (us >= 60_000_000.0) return error.InvalidDecodeTimestamp;
+    return @max(@as(u32, 1), @as(u32, @intFromFloat(us + 0.5)));
+}
+
+/// A start stamp from before a gate release cannot belong to this request.
+/// Include tick rounding and the independent host/device clock tolerance.
+pub fn checkDecodeInterval(us: u32, host_ns: u64) !void {
+    const host_us = host_ns / 1000;
+    if (us == 0 or us > host_us + host_us / 20 + 2) return error.DecodeTimestampOutsideRequest;
+}
+
+test "decode span cannot include a prior command or queue gate" {
+    try checkDecodeInterval(288, 350_000);
+    try checkDecodeInterval(107, 100_000);
+    try std.testing.expectError(error.DecodeTimestampOutsideRequest, checkDecodeInterval(108, 100_000));
+    try std.testing.expectError(error.DecodeTimestampOutsideRequest, checkDecodeInterval(400, 350_000));
+    try std.testing.expectError(error.DecodeTimestampOutsideRequest, checkDecodeInterval(0, 350_000));
+}
+
+test "decode GPU counters use only the current interval" {
+    const base = std.math.maxInt(u64) - 10_000;
+    try std.testing.expectEqual(@as(u32, 151), try decodeTimestampUs(base, base + 3612, 24_000_000));
+    try std.testing.expectEqual(@as(u32, 1), try decodeTimestampUs(1, 2, 24_000_000));
+    for ([_][3]u64{ .{ 0, 5, 1 }, .{ 1, 1, 1 }, .{ 2, 1, 1 }, .{ 1, 2, 0 }, .{ 1, 61, 1 } }) |v|
+        try std.testing.expectError(error.InvalidDecodeTimestamp, decodeTimestampUs(v[0], v[1], v[2]));
+}
+
 pub const RUsageV4 = extern struct {
     uuid: [16]u8,
     user_time: u64,
@@ -56,6 +88,71 @@ pub fn readPhys() PhysFootprint {
     var info: RUsageV4 = undefined;
     if (proc_pid_rusage(getpid(), 4, &info) != 0) return .{ .cur = 0, .peak = 0 };
     return .{ .cur = info.phys_footprint, .peak = info.lifetime_max_phys_footprint };
+}
+
+/// Worker limits are in bytes. A custom cap and the simulated Studio flag
+/// both enable enforcement, but only the latter identifies the simulated tier.
+pub const WorkerLimits = struct {
+    const gib: u64 = 1 << 30;
+    active: bool,
+    metal: u64,
+    physical: u64,
+
+    pub fn init(sim256: bool, value: ?[]const u8, ram_gib: f64, wired_mb: i64) !WorkerLimits {
+        var metal: u64 = 215 * gib;
+        if (value) |s| {
+            if (s.len == 0 or !std.ascii.isDigit(s[0]) or !std.ascii.isDigit(s[s.len - 1])) return error.InvalidMetalLimit;
+            for (s) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return error.InvalidMetalLimit;
+            const limit = std.fmt.parseFloat(f64, s) catch return error.InvalidMetalLimit;
+            if (!std.math.isFinite(limit) or limit < 1 or limit > 440) return error.InvalidMetalLimit;
+            metal = @intFromFloat(limit * gib);
+        }
+        if (!sim256 and value == null) return .{ .active = false, .metal = metal, .physical = 220 * gib };
+        if (wired_mb != 0 or !std.math.isFinite(ram_gib) or ram_gib <= 0) return error.InvalidMacMemoryProfile;
+        if (metal > 215 * gib) {
+            // mac_512gb is a native profile. Never extend the 256 GB simulation,
+            // grant this budget on a smaller device, or assume a failed sysctl succeeded.
+            if (sim256 or ram_gib < 512) return error.InvalidMacMemoryProfile;
+            return .{ .active = true, .metal = metal, .physical = metal };
+        }
+        // Only the historical 256 GB tier has a separate 5 GiB process allowance.
+        const physical = if (metal == 215 * gib) 220 * gib else metal;
+        if (ram_gib * gib < @as(f64, @floatFromInt(physical))) return error.InvalidMacMemoryProfile;
+        return .{ .active = true, .metal = metal, .physical = physical };
+    }
+
+    pub fn checkPhysical(limit: u64, phys: PhysFootprint) !void {
+        if (phys.cur == 0 or phys.peak == 0) return error.MissingPhysicalFootprint;
+        if (@max(phys.cur, phys.peak) > limit) return error.WorkerPhysicalCapExceeded;
+    }
+};
+
+test "worker physical cap follows explicit native 512 GB profile only" {
+    const L = WorkerLimits;
+    const base = try L.init(false, null, 512, 0);
+    try std.testing.expect(!base.active);
+    const sim = try L.init(true, null, 512, 0);
+    try std.testing.expect(sim.active and sim.metal == 215 * L.gib and sim.physical == 220 * L.gib);
+    const small = try L.init(false, "37.4", 48, 0);
+    try std.testing.expect(small.active and small.metal == 40157944217);
+    try std.testing.expectEqual(small.metal, small.physical);
+    const dual = try L.init(false, "78", 512, 0);
+    try std.testing.expectEqual(@as(u64, 78) * L.gib, dual.physical);
+    try std.testing.expectError(error.WorkerPhysicalCapExceeded, L.checkPhysical(dual.physical, .{ .cur = 1, .peak = 78 * L.gib + 1 }));
+    try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(false, "78", 48, 0));
+    try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(true, null, 128, 0));
+    try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(false, "37.4", 48, -1));
+    try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(false, "78", 96, 8192));
+    const native = try L.init(false, "440", 512, 0);
+    try std.testing.expect(native.active and native.metal == 440 * L.gib and native.physical == native.metal);
+    for ([_]f64{ 0, 256, 511, std.math.nan(f64) }) |ram| try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(false, "440", ram, 0));
+    for ([_]i64{ -1, 1, 8192 }) |mb| try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(false, "440", 512, mb));
+    try std.testing.expectError(error.InvalidMacMemoryProfile, L.init(true, "440", 512, 0));
+    for ([_][]const u8{ "", "0", "-1", "440.01", "37G", "1.2.3", "1e3", "nan", "inf" }) |bad|
+        try std.testing.expectError(error.InvalidMetalLimit, L.init(false, bad, 512, 0));
+    try L.checkPhysical(native.physical, .{ .cur = 223 * L.gib, .peak = native.physical });
+    try std.testing.expectError(error.WorkerPhysicalCapExceeded, L.checkPhysical(sim.physical, .{ .cur = 1, .peak = sim.physical + 1 }));
+    try std.testing.expectError(error.MissingPhysicalFootprint, L.checkPhysical(sim.physical, .{ .cur = 0, .peak = 0 }));
 }
 
 pub fn nowNs() u64 {

@@ -37,48 +37,101 @@ pub fn runRemote(
 ) !void {
     if (rows == 0) return;
     if (rows > st.max_rows) return error.AfdRowsExceedBuffer;
+    const afd_pipe = afd_mod.pipeline;
     const client = st.client;
-    const x_bytes = rows * hidden * 2;
-    const pick_bytes = rows * topk * 4;
-    const wts_bytes = rows * topk * 4;
-
-    try d.check(d.api.cuMemcpyDtoHAsync_v2(st.hx.bytes.ptr, x_dev, x_bytes, s.handle), "inkling2 afd DtoH x");
-    try d.check(d.api.cuMemcpyDtoHAsync_v2(st.hpick.bytes.ptr, pick_dev, pick_bytes, s.handle), "inkling2 afd DtoH pick");
-    try d.check(d.api.cuMemcpyDtoHAsync_v2(st.hwts.bytes.ptr, wts_dev, wts_bytes, s.handle), "inkling2 afd DtoH wts");
-    try s.synchronize();
-
     const ids_ptr: [*]const i32 = @ptrCast(@alignCast(st.hpick.bytes.ptr));
     const wts_ptr: [*]const f32 = @ptrCast(@alignCast(st.hwts.bytes.ptr));
     const x_ptr: [*]const u16 = @ptrCast(@alignCast(st.hx.bytes.ptr));
     const y_ptr: [*]u16 = @ptrCast(@alignCast(st.hy.bytes.ptr));
+
+    const pipe_cfg = client.pipelineConfig();
+    var pipe = afd_pipe.TwoLanePipeline(afd_mod.PendingRpc).init(client.pingpong);
 
     const max_chunk: usize = 2048;
     var off: usize = 0;
     while (off < rows) {
         const chunk = @min(max_chunk, rows - off);
         const is_pf = (rows > window_rows) or (chunk > 128);
-        const can_pp = client.pingpong and chunk >= client.pingpong_min_rows and
-            (!is_pf or !client.fp8_wire or chunk >= 2 * afd_mod.AFD_FP8_WIRE_MIN_ROWS);
-        if (can_pp) {
-            const half = chunk / 2;
-            const rem = chunk - half;
-            const t_pp0 = afd_mod.nowNs();
-            const p0 = try client.sendMoe(0, layer_id, @intCast(half), ids_ptr + off * topk, wts_ptr + off * topk, x_ptr + off * hidden, is_pf);
-            const p1 = try client.sendMoe(1, layer_id, @intCast(rem), ids_ptr + (off + half) * topk, wts_ptr + (off + half) * topk, x_ptr + (off + half) * hidden, is_pf);
-            const m0 = try client.recvMoe(p0, y_ptr + off * hidden);
-            const m1 = try client.recvMoe(p1, y_ptr + (off + half) * hidden);
-            const pp_wall_us = (afd_mod.nowNs() - t_pp0) / 1000;
-            const serial_est_us: u64 = @as(u64, m0.mac_wall_us) + @as(u64, m1.mac_wall_us) + 480;
-            if (serial_est_us > pp_wall_us) {
-                _ = afd_mod.global_stats.total_overlap_saved_us.fetchAdd(serial_est_us - pp_wall_us, .monotonic);
+        const can_pp = pipe_cfg.canInterleave(chunk, is_pf, client.fp8_wire);
+        const ranges = afd_pipe.splitRows(chunk, pipe_cfg.min_rows, can_pp);
+
+        const Hooks = struct {
+            drv: *const cuda.Driver,
+            stream: cuda.Stream,
+            st_ptr: *afd_mod.State,
+            client_ptr: *afd_mod.Client,
+            hidden_dim: usize,
+            k_top: usize,
+            chunk_off: usize,
+            is_prefill: bool,
+            x_d: u64,
+            pick_d: u64,
+            wts_d: u64,
+            out_d: u64,
+            i_ptr: [*]const i32,
+            w_ptr: [*]const f32,
+            x_p: [*]const u16,
+            y_p: [*]u16,
+
+            pub fn gpuPrepLane(hk: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                const abs_row = hk.chunk_off + lane.row0;
+                const x_off_b = abs_row * hk.hidden_dim * 2;
+                const x_b = lane.rows * hk.hidden_dim * 2;
+                const pick_off_b = abs_row * hk.k_top * 4;
+                const pick_b = lane.rows * hk.k_top * 4;
+                try hk.drv.check(hk.drv.api.cuMemcpyDtoHAsync_v2(hk.st_ptr.hx.bytes.ptr + x_off_b, hk.x_d + x_off_b, x_b, hk.stream.handle), "inkling2 afd DtoH x");
+                try hk.drv.check(hk.drv.api.cuMemcpyDtoHAsync_v2(hk.st_ptr.hpick.bytes.ptr + pick_off_b, hk.pick_d + pick_off_b, pick_b, hk.stream.handle), "inkling2 afd DtoH pick");
+                try hk.drv.check(hk.drv.api.cuMemcpyDtoHAsync_v2(hk.st_ptr.hwts.bytes.ptr + pick_off_b, hk.wts_d + pick_off_b, pick_b, hk.stream.handle), "inkling2 afd DtoH wts");
+                try hk.stream.synchronize();
             }
-            _ = afd_mod.global_stats.pingpong_calls.fetchAdd(1, .monotonic);
-        } else {
-            const p0 = try client.sendMoe(0, layer_id, @intCast(chunk), ids_ptr + off * topk, wts_ptr + off * topk, x_ptr + off * hidden, is_pf);
-            _ = try client.recvMoe(p0, y_ptr + off * hidden);
-        }
+
+            pub fn sendMoe(hk: *@This(), lid: usize, lane: afd_pipe.LaneRange) !afd_mod.PendingRpc {
+                const abs_row = hk.chunk_off + lane.row0;
+                return hk.client_ptr.sendMoe(
+                    lane.lane,
+                    @intCast(lid),
+                    @intCast(lane.rows),
+                    hk.i_ptr + abs_row * hk.k_top,
+                    hk.w_ptr + abs_row * hk.k_top,
+                    hk.x_p + abs_row * hk.hidden_dim,
+                    hk.is_prefill,
+                );
+            }
+
+            pub fn gpuShared(_: *@This(), _: usize, _: afd_pipe.LaneRange) !void {}
+
+            pub fn recvMoe(hk: *@This(), _: usize, lane: afd_pipe.LaneRange, tok: afd_mod.PendingRpc) !void {
+                const abs_row = hk.chunk_off + lane.row0;
+                _ = try hk.client_ptr.recvMoe(tok, hk.y_p + abs_row * hk.hidden_dim);
+            }
+
+            pub fn gpuFinishLane(hk: *@This(), _: usize, lane: afd_pipe.LaneRange) !void {
+                const abs_row = hk.chunk_off + lane.row0;
+                const y_off_b = abs_row * hk.hidden_dim * 2;
+                const y_b = lane.rows * hk.hidden_dim * 2;
+                try hk.drv.check(hk.drv.api.cuMemcpyHtoDAsync_v2(hk.out_d + y_off_b, hk.st_ptr.hy.bytes.ptr + y_off_b, y_b, hk.stream.handle), "inkling2 afd HtoD y");
+            }
+        };
+
+        var hooks: Hooks = .{
+            .drv = d,
+            .stream = s,
+            .st_ptr = st,
+            .client_ptr = client,
+            .hidden_dim = hidden,
+            .k_top = topk,
+            .chunk_off = off,
+            .is_prefill = is_pf,
+            .x_d = x_dev,
+            .pick_d = pick_dev,
+            .wts_d = wts_dev,
+            .out_d = out_dev,
+            .i_ptr = ids_ptr,
+            .w_ptr = wts_ptr,
+            .x_p = x_ptr,
+            .y_p = y_ptr,
+        };
+        _ = try pipe.stepLayerTwoLane(layer_id, ranges, &hooks, &afd_mod.global_stats);
         off += chunk;
     }
-
-    try d.check(d.api.cuMemcpyHtoDAsync_v2(out_dev, st.hy.bytes.ptr, x_bytes, s.handle), "inkling2 afd HtoD y");
 }

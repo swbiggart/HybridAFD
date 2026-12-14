@@ -31,6 +31,7 @@ pub const AFD_OP_WORKER_INFO: u16 = 7;
 pub const AFD_OP_HELLO: u16 = 8;
 pub const AFD_OP_BENCH_PROBE: u16 = 9;
 pub const AFD_OP_TUNING_DIGEST: u16 = 10;
+pub const AFD_OP_EXPERT_CONTRACT: u16 = 11;
 pub const AFD_OP_ERR: u16 = 0xFFFF;
 
 pub const AFD_FLAG_PREFILL: u16 = 0x0002;
@@ -44,7 +45,14 @@ pub const AFD_CAP_AUTH_REQUIRED: u32 = 0x00000010;
 pub const AFD_CAP_DUAL_STRIPED: u32 = 0x00000020;
 pub const AFD_CAP_BENCH_PROBE: u32 = 0x00000040;
 pub const AFD_CAP_TUNING_DIGEST: u32 = 0x00000080;
+pub const AFD_CAP_EXPERT_CONTRACT: u32 = 1 << 9;
 pub const AFD_CAP_PROBE_ONLY: u32 = 0x00000100;
+
+pub const AFD_QUANT_MXFP4: u32 = 0;
+pub const AFD_QUANT_NVFP4: u32 = 1;
+pub const AFD_QUANT_FP8B128: u32 = 2;
+pub const AFD_QUANT_BF16: u32 = 3;
+pub const AFD_QUANT_FP8_PER_TENSOR: u32 = 4;
 
 pub const WireHdr = extern struct {
     magic: u32 align(1),
@@ -83,6 +91,21 @@ pub const ModelInfoResp = extern struct {
     fp4_mode: u32 align(1),
     cap_flags: u32 align(1),
     wire_version: u32 align(1),
+};
+
+pub const ExpertContractResp = extern struct {
+    version: u32 align(1),
+    architecture: u32 align(1),
+    quant: u32 align(1),
+    format_revision: u32 align(1),
+    vocabulary: u32 align(1),
+    required_flags: u32 align(1),
+    routed_scale_bits: u32 align(1),
+    routing_revision: u32 align(1),
+    mask_lo: u64 align(1),
+    mask_hi: u64 align(1),
+    tokenizer_sha256: [32]u8,
+    routers_sha256: [32]u8,
 };
 
 pub const BenchProbeReq = extern struct {
@@ -161,6 +184,10 @@ test "wire header and struct sizes match proto/afd_protocol.h" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(MoeReqMeta));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(MoeRespMeta));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ModelInfoResp));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(ExpertContractResp));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(ExpertContractResp, "tokenizer_sha256"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(ExpertContractResp, "routers_sha256"));
+    try std.testing.expectEqual(@as(u32, 1 << 9), AFD_CAP_EXPERT_CONTRACT);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(BenchProbeReq));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(BenchProbeResp));
 }
@@ -168,6 +195,7 @@ test "wire header and struct sizes match proto/afd_protocol.h" {
 test "bench probe and tuning digest constants match proto/afd_protocol.h" {
     try std.testing.expectEqual(@as(u32, 4), AFD_STATUS_BUSY);
     try std.testing.expectEqual(@as(u16, 9), AFD_OP_BENCH_PROBE);
+    try std.testing.expectEqual(@as(u16, 11), AFD_OP_EXPERT_CONTRACT);
     try std.testing.expectEqual(@as(u16, 10), AFD_OP_TUNING_DIGEST);
     try std.testing.expectEqual(@as(u32, 0x00000040), AFD_CAP_BENCH_PROBE);
     try std.testing.expectEqual(@as(u32, 0x00000080), AFD_CAP_TUNING_DIGEST);
@@ -204,6 +232,13 @@ test "ReleaseFast bounds checks reject invalid layer, mb, batch, fp8 decode, and
     try std.testing.expectError(error.Fp8WireForbiddenForDualStriped, validateMoeRequest(20, 40, 0, 64, AFD_FLAG_DUAL_STRIPED | AFD_FLAG_PREFILL | AFD_FLAG_FP8_WIRE, &valid_ids, 384));
 }
 
+/// Validates explicit opt-in dual-quant worker handshake policy (no silent precision downgrades).
+pub fn validateWorkerQuantHandshake(local_quant: u32, explicit_remote_quant: ?u32, worker_quant: u32) !bool {
+    const expected = explicit_remote_quant orelse local_quant;
+    if (worker_quant != expected) return error.WorkerQuantMismatch;
+    return expected != local_quant;
+}
+
 test "dual_10gbe_striped and single_10gbe topology access gating" {
     // single_10gbe: Rank 0 / 1-Mac accepts unflagged, rejects AFD_FLAG_DUAL_STRIPED
     try validateTopologyAccess(1, 0, false, 0);
@@ -222,4 +257,17 @@ test "dual_10gbe_striped and single_10gbe topology access gating" {
     try std.testing.expectError(error.DualStripedRequiresEp2, validateTopologyAccess(1, 0, true, AFD_FLAG_DUAL_STRIPED));
     try std.testing.expectEqual(@as(u32, 0x20), AFD_CAP_DUAL_STRIPED);
     try std.testing.expectEqual(@as(u16, 0x80), AFD_FLAG_PARTIAL_ALL_ZERO);
+}
+
+test "explicit opt-in dual-quant handshake fails closed on silent downgrade" {
+    // Homogeneous default: identical quant passes with dual_quant=false
+    try std.testing.expectEqual(false, try validateWorkerQuantHandshake(AFD_QUANT_BF16, null, AFD_QUANT_BF16));
+    try std.testing.expectEqual(false, try validateWorkerQuantHandshake(AFD_QUANT_FP8B128, null, AFD_QUANT_FP8B128));
+    // Without explicit opt-in, CUDA BF16 + Mac FP8 MUST fail closed (no silent precision downgrade)
+    try std.testing.expectError(error.WorkerQuantMismatch, validateWorkerQuantHandshake(AFD_QUANT_BF16, null, AFD_QUANT_FP8B128));
+    // With explicit opt-in (AFD_REMOTE_QUANT=fp8), exact match succeeds with dual_quant=true
+    try std.testing.expectEqual(true, try validateWorkerQuantHandshake(AFD_QUANT_BF16, AFD_QUANT_FP8B128, AFD_QUANT_FP8B128));
+    // With explicit opt-in, wrong worker quant still fails closed
+    try std.testing.expectError(error.WorkerQuantMismatch, validateWorkerQuantHandshake(AFD_QUANT_BF16, AFD_QUANT_FP8B128, AFD_QUANT_BF16));
+    try std.testing.expectError(error.WorkerQuantMismatch, validateWorkerQuantHandshake(AFD_QUANT_BF16, AFD_QUANT_FP8B128, AFD_QUANT_MXFP4));
 }

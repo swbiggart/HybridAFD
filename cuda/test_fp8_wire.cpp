@@ -74,6 +74,11 @@ static void test_protocol_contract() {
     assert(sizeof(AfdHealthResp) == 144);
 
     assert(sizeof(AfdModelInfoResp) == 32);
+    assert(sizeof(AfdExpertContractResp) == 112);
+    assert(offsetof(AfdExpertContractResp, mask_lo) == 32);
+    assert(offsetof(AfdExpertContractResp, tokenizer_sha256) == 48);
+    assert(offsetof(AfdExpertContractResp, routers_sha256) == 80);
+    assert(AFD_OP_EXPERT_CONTRACT == 11 && AFD_CAP_EXPERT_CONTRACT == (1u << 9));
     assert(offsetof(AfdModelInfoResp, hidden_dim) == 0);
     assert(offsetof(AfdModelInfoResp, inter_dim) == 4);
     assert(offsetof(AfdModelInfoResp, num_experts) == 8);
@@ -532,9 +537,20 @@ static void test_dual_10gbe_loopback_roundtrip() {
         }
 
         // Case 2: Only Rank 0 owns active experts (Rank 1 returns AFD_FLAG_PARTIAL_ALL_ZERO!)
+        // Simulate overlapped peer CUDA work (15 ms) between send_moe and recv_moe to verify
+        // total_recv_blocked_us stays uncensored and strictly below total_wire_rtt_us!
+        static_assert(sizeof(AfdHealthInfo) == 432, "AfdHealthInfo ABI size mismatch");
         std::fill(ids.begin(), ids.end(), 12u);
+        const uint64_t rtt_before = cli.total_wire_rtt_us.load(std::memory_order_relaxed);
+        const uint64_t blk_before = cli.total_recv_blocked_us.load(std::memory_order_relaxed);
         auto p2 = cli.send_moe(1, 21, R, ids.data(), wts.data(), x.data(), false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         auto rm2 = cli.recv_moe(p2, y.data());
+        const uint64_t rtt_delta = cli.total_wire_rtt_us.load(std::memory_order_relaxed) - rtt_before;
+        const uint64_t blk_delta = cli.total_recv_blocked_us.load(std::memory_order_relaxed) - blk_before;
+        assert(rtt_delta >= 12000u);
+        assert(blk_delta <= rtt_delta);
+        assert(blk_delta < rtt_delta - 5000u);
         assert(rm2.status == 0);
         for (size_t i = 0; i < y.size(); ++i) {
             float xv = afd_fp8_wire::bf16_to_f32(x[i]);
@@ -542,6 +558,7 @@ static void test_dual_10gbe_loopback_roundtrip() {
         }
 
         cli.reset_stats();
+        assert(cli.total_recv_blocked_us.load(std::memory_order_relaxed) == 0u);
         assert(cli.health().status == AFD_STATUS_OK);
         stop_flag.store(true, std::memory_order_relaxed);
         cli.disconnect();
@@ -635,8 +652,50 @@ static void test_wire_version_mismatch_fails_closed() {
     printf("[PASS] wire_version_mismatch_fails_closed (HELLO v2 + MODEL_INFO v99 rejected)\n");
 }
 
+static void test_window_row_buckets_contract() {
+    static_assert(AFD_WINDOW_ROW_BUCKETS == 5u, "Expected 5 window_row_buckets");
+    static_assert(sizeof(AfdHealthInfo) == 432, "AfdHealthInfo ABI size mismatch");
+    // Boundary checks splitting cleanly at <4 (serial) vs >=4 (staggered 2-MB ping-pong)
+    assert(afd_window_row_bucket(0u) == 0u);
+    assert(afd_window_row_bucket(1u) == 0u);
+    assert(afd_window_row_bucket(2u) == 1u);
+    assert(afd_window_row_bucket(3u) == 1u);
+    assert(afd_window_row_bucket(4u) == 2u);
+    assert(afd_window_row_bucket(7u) == 2u);
+    assert(afd_window_row_bucket(8u) == 3u);
+    assert(afd_window_row_bucket(15u) == 3u);
+    assert(afd_window_row_bucket(16u) == 4u);
+    assert(afd_window_row_bucket(128u) == 4u);
+
+    // Verify C++17 direct-list-init zeroing, relaxed increment, export, and reset.
+    std::atomic<uint64_t> st_buckets[AFD_WINDOW_ROW_BUCKETS]{{0}, {0}, {0}, {0}, {0}};
+    for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+        assert(st_buckets[b].load(std::memory_order_relaxed) == 0u);
+    }
+    const uint32_t sample_rows[] = { 1u, 2u, 3u, 4u, 6u, 7u, 8u, 15u, 16u, 32u };
+    for (uint32_t r : sample_rows) {
+        st_buckets[afd_window_row_bucket(r)].fetch_add(1u, std::memory_order_relaxed);
+    }
+    AfdHealthInfo hi{};
+    for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+        hi.window_row_buckets[b] = st_buckets[b].load(std::memory_order_relaxed);
+    }
+    assert(hi.window_row_buckets[0] == 1u); // b1: {1}
+    assert(hi.window_row_buckets[1] == 2u); // b2_3: {2, 3}
+    assert(hi.window_row_buckets[2] == 3u); // b4_7: {4, 6, 7}
+    assert(hi.window_row_buckets[3] == 2u); // b8_15: {8, 15}
+    assert(hi.window_row_buckets[4] == 2u); // b16p: {16, 32}
+
+    for (uint32_t b = 0; b < AFD_WINDOW_ROW_BUCKETS; ++b) {
+        st_buckets[b].store(0u, std::memory_order_relaxed);
+        assert(st_buckets[b].load(std::memory_order_relaxed) == 0u);
+    }
+    printf("[PASS] window_row_buckets_contract (sizeof(AfdHealthInfo)==432, 5-bucket boundaries, C++17 atomics)\n");
+}
+
 int main() {
     test_protocol_contract();
+    test_window_row_buckets_contract();
     test_fp8_e4m3_codec_exhaustive();
     test_row_roundtrip_accuracy();
     test_nemotron_h_model_spec();

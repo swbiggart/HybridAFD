@@ -86,7 +86,7 @@ pub const AfdState = struct {
 
     pub fn initIfEnabled(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const cfg.Config, rank: usize, max_r: usize) !?*AfdState {
         if (rank != 0) return null;
-        const client = (try afd_mod.Client.initFromEnv(gpa, c.layers, c.hidden, c.topk)) orelse return null;
+        const client = (try afd_mod.Client.initFromEnv(gpa, c.layers, c.hidden, c.topk, c.moe_intermediate, c.experts)) orelse return null;
         errdefer client.deinit();
         const st = try gpa.create(AfdState);
         errdefer gpa.destroy(st);

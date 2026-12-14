@@ -4,6 +4,27 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const core = @import("core");
+
+// The reduction order for a prompt token must not depend on the width of
+// the pass that happens to contain it, including after a prefix-cache hit.
+fn splitAttentionRows(start: usize, rows: usize, first_plan: usize) usize {
+    return @min(rows, first_plan -| start);
+}
+
+test "paged prefill keeps its reduction order across every prefix boundary" {
+    const width = 128;
+    for ([_]usize{ 1, 127, 128, 129, 255, 256, 4097 }) |n| {
+        const cold = splitAttentionRows(0, n, width);
+        try std.testing.expectEqual(@min(n, width), cold);
+        for (0..n + 1) |cut| {
+            const prefix = splitAttentionRows(0, cut, width);
+            const rest = splitAttentionRows(cut, n - cut, width);
+            try std.testing.expectEqual(cold, prefix + rest);
+            try std.testing.expect(rest == 0 or cut + rest == cold);
+        }
+    }
+}
+
 pub fn Gpu(comptime M: type) type {
     const B = @import("metal_storage.zig").Backend(M);
     const Model = @import("model.zig").Model(B);
@@ -503,19 +524,64 @@ pub fn Gpu(comptime M: type) type {
                 try g.note(layer, "linear_attn", "recurrent", recurrent, 1, recurrent.len / 4, .f32, r);
             };
         }
+        // The first plan uses split attention at every prompt length.
+        const qsa_plan_rows = @typeInfo(@FieldType(@import("attention_plan.zig").Plan, "positions")).array.len;
+
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
             const k = &g.attention.?;
+            var pages: ?Moe.QsaPages = null;
+            var split_rows: usize = 0;
             if (comptime @hasDecl(@TypeOf(state.*), "isPaged")) {
                 if (state.isPaged()) {
-                    try g.indexedPaged(scratch, w, state, layer, x, y);
-                    return;
+                    const geom = k.geometry;
+                    const m = if (g.moe) |*mv| mv else return error.Qwen4PagedMetalKernelsUnavailable;
+                    split_rows = splitAttentionRows(state.base_pos, x.rows, qsa_plan_rows);
+                    if (split_rows == x.rows or !m.use_nax or !g.in_prefill or g.trace != null or geom.kv == 0 or
+                        geom.heads % geom.kv != 0 or geom.heads / geom.kv > 16 or
+                        geom.index_dim != 128 or g.c.head_dim != 256)
+                    {
+                        return g.indexedPaged(scratch, w, state, layer, x, y);
+                    }
+                    const tokens = state.kvPageTokens();
+                    if (tokens != @import("state.zig").default_page_tokens or geom.ratio == 0 or
+                        tokens % geom.ratio != 0) return error.UnsupportedPagedIndexRatio;
+                    if (state.base_pos > state.layout.capacity or x.rows > state.layout.capacity - state.base_pos)
+                        return error.Qwen4AttentionGeometry;
+                    const lo = state.kvLayerOffsets(layer);
+                    if (!lo.valid) return error.Qwen4AttentionGeometry;
+                    // A pass straddling the boundary writes the prefix into the
+                    // same retained pages before the first NAX tile reads it.
+                    // indexedPaged rewinds its scratch before returning.
+                    if (split_rows != 0) {
+                        try g.indexedPaged(scratch, w, state, layer, try x.subRows(0, split_rows), try y.subRows(0, split_rows));
+                    }
+                    pages = .{
+                        .backing = state.kvBacking(),
+                        .layers = lo,
+                        .table = state.kvTableBuffer(),
+                        .table_off = state.kvTableByteOffset(),
+                        .page_bytes = state.kvPageBytes(),
+                        .pool_rows = @intCast(tokens / geom.ratio),
+                    };
                 }
             }
             const l = state.layout.layers[layer];
-            const kv_key = stateView(Attention.View, try state.kv(l.key));
-            const kv_val = stateView(Attention.View, try state.kv(l.value));
-            const kv_idx = stateView(Attention.View, try state.kv(l.index));
-            const kv_pool = stateView(Attention.View, try state.kv(l.pooled));
+            const kv_key: Attention.View = if (pages) |pg|
+                .{ .buffer = pg.backing, .offset = pg.layers.key_off, .len = pg.layers.key_bytes }
+            else
+                stateView(Attention.View, try state.kv(l.key));
+            const kv_val: Attention.View = if (pages) |pg|
+                .{ .buffer = pg.backing, .offset = pg.layers.value_off, .len = pg.layers.value_bytes }
+            else
+                stateView(Attention.View, try state.kv(l.value));
+            const kv_idx: Attention.View = if (pages) |pg|
+                .{ .buffer = pg.backing, .offset = pg.layers.index_off, .len = pg.layers.index_bytes }
+            else
+                stateView(Attention.View, try state.kv(l.index));
+            const kv_pool: Attention.View = if (pages) |pg|
+                .{ .buffer = pg.backing, .offset = pg.layers.pooled_off, .len = pg.layers.pooled_bytes }
+            else
+                stateView(Attention.View, try state.kv(l.pooled));
             if (g.moe) |*m| {
                 if (m.use_nax and g.in_prefill and g.trace == null) {
                     const geom = k.geometry;
@@ -526,7 +592,7 @@ pub fn Gpu(comptime M: type) type {
                     var ends: [1024]i32 = undefined;
                     var keys: [1024]i32 = undefined;
                     var sparse: [1024]i32 = undefined;
-                    var r: usize = 0;
+                    var r = split_rows;
                     while (r < x.rows) {
                         const rem = x.rows - r;
                         const start = state.base_pos + r;
@@ -587,38 +653,80 @@ pub fn Gpu(comptime M: type) type {
                         e.dispatchGroups(M.Size.of(1, geom.heads + geom.kv + geom.index_heads, n), M.Size.of(256, 1, 1));
                         e.barrier();
                         // 2. Zero-blit KV + Index cache store
-                        m.qsaStoreKv(
-                            e,
-                            vx.buffer,
-                            vx.offset,
-                            k_buf.buffer,
-                            k_buf.offset,
-                            kv_key.buffer,
-                            kv_key.offset,
-                            kv_val.buffer,
-                            kv_val.offset,
-                            kv_idx.buffer,
-                            kv_idx.offset,
-                            n,
-                            start,
-                            geom.projectionWidth(),
-                            geom.heads,
-                            geom.kv,
-                            geom.index_heads,
-                            geom.index_dim,
-                        );
-                        // 3. Optional qwen4_idx_pool (always run so kv_pool is populated for >8K tokens!)
-                        if (pool_count > 0) {
-                            e.setPipeline(k.pipes[1]);
-                            e.setBuffer(kv_idx.buffer, kv_idx.offset, 0);
-                            const first: i32 = @intCast(first_pool);
-                            e.setBytes(std.mem.asBytes(&first), 1);
-                            e.setBuffer(w.ikn.buffer, 0, 2);
-                            e.setBytes(std.mem.asBytes(&g.c.eps), 3);
-                            e.setBuffer(g.rope.?, 0, 4);
-                            e.setBuffer(kv_pool.buffer, kv_pool.offset + first_pool * geom.index_dim * 2, 5);
-                            e.dispatchGroups(M.Size.of(1, pool_count, 1), M.Size.of(128, 1, 1));
-                            e.barrier();
+                        if (pages) |pg| {
+                            m.qsaStoreKvPaged(
+                                e,
+                                vx.buffer,
+                                vx.offset,
+                                k_buf.buffer,
+                                k_buf.offset,
+                                pg.backing,
+                                kv_key.offset,
+                                kv_val.offset,
+                                kv_idx.offset,
+                                pg.table,
+                                pg.table_off,
+                                pg.page_bytes,
+                                n,
+                                start,
+                                geom.projectionWidth(),
+                                geom.heads,
+                                geom.kv,
+                                geom.index_heads,
+                                geom.index_dim,
+                            );
+                            // Fill even dense prefixes. Later sparse queries need every completed pool row.
+                            m.qsaIdxPoolPaged(
+                                e,
+                                pg.backing,
+                                kv_idx.offset,
+                                kv_pool.offset,
+                                w.ikn.buffer,
+                                g.rope.?,
+                                pg.table,
+                                pg.table_off,
+                                pg.page_bytes,
+                                first_pool,
+                                pool_count,
+                                geom.index_dim,
+                                geom.ratio,
+                                geom.rotary,
+                                g.c.eps,
+                            );
+                        } else {
+                            m.qsaStoreKv(
+                                e,
+                                vx.buffer,
+                                vx.offset,
+                                k_buf.buffer,
+                                k_buf.offset,
+                                kv_key.buffer,
+                                kv_key.offset,
+                                kv_val.buffer,
+                                kv_val.offset,
+                                kv_idx.buffer,
+                                kv_idx.offset,
+                                n,
+                                start,
+                                geom.projectionWidth(),
+                                geom.heads,
+                                geom.kv,
+                                geom.index_heads,
+                                geom.index_dim,
+                            );
+                            // 3. Optional qwen4_idx_pool (always run so kv_pool is populated for >8K tokens!)
+                            if (pool_count > 0) {
+                                e.setPipeline(k.pipes[1]);
+                                e.setBuffer(kv_idx.buffer, kv_idx.offset, 0);
+                                const first: i32 = @intCast(first_pool);
+                                e.setBytes(std.mem.asBytes(&first), 1);
+                                e.setBuffer(w.ikn.buffer, 0, 2);
+                                e.setBytes(std.mem.asBytes(&g.c.eps), 3);
+                                e.setBuffer(g.rope.?, 0, 4);
+                                e.setBuffer(kv_pool.buffer, kv_pool.offset + first_pool * geom.index_dim * 2, 5);
+                                e.dispatchGroups(M.Size.of(1, pool_count, 1), M.Size.of(128, 1, 1));
+                                e.barrier();
+                            }
                         }
                         // 4 & 5. Indexer scores + top-k selection (bit-exact skip when all rows are dense, i.e. blocks <= top!)
                         if (any_sparse) {
@@ -636,6 +744,7 @@ pub fn Gpu(comptime M: type) type {
                                 score_stride,
                                 geom.index_heads,
                                 geom.top,
+                                pages,
                             );
                             e.setPipeline(k.pipes[3]);
                             e.setBuffer(sc_buf.buffer, sc_buf.offset, 0);
@@ -666,6 +775,7 @@ pub fn Gpu(comptime M: type) type {
                             geom.kv,
                             idw,
                             0.0625,
+                            pages,
                         );
                         // 7. Output gate
                         m.outputGatePf(e, out_buf.buffer, out_buf.offset, sub_x, sub_y, g.rounding == .hf, 256);
@@ -780,6 +890,7 @@ pub fn Gpu(comptime M: type) type {
                                 z.score_stride,
                                 geom.index_heads,
                                 geom.top,
+                                null,
                             );
                         } else {
                             const active_blocks = if (g.trace != null or max_complete == 0) z.score_stride else @min(z.score_stride, max_complete);
@@ -826,6 +937,7 @@ pub fn Gpu(comptime M: type) type {
                             geom.kv,
                             try geom.ids(),
                             0.0625,
+                            null,
                         );
                         g.prof.addLaunch(3 + idx_launches + @as(u64, @intFromBool(plan.pool_count > 0)));
                     } else {
@@ -912,9 +1024,9 @@ pub fn Gpu(comptime M: type) type {
             const parts = @import("metal_attention_source.zig").parts;
             var r: usize = 0;
             while (r < x.rows) {
-                const n = @min(@as(usize, 128), x.rows - r);
-                const sub_x = if (x.rows <= 128) x else try x.subRows(r, n);
-                const sub_y = if (x.rows <= 128) y else try y.subRows(r, n);
+                const n = @min(qsa_plan_rows, x.rows - r);
+                const sub_x = if (x.rows <= qsa_plan_rows) x else try x.subRows(r, n);
+                const sub_y = if (x.rows <= qsa_plan_rows) y else try y.subRows(r, n);
                 const p: @import("cuda_attention.zig").Call = .{ .rows = n, .start = state.base_pos + r, .capacity = state.layout.capacity, .eps = g.c.eps };
                 const z = try @import("metal_attention.zig").sizes(geom, p);
                 const plan = try @import("attention_plan.zig").Plan.init(geom, p);

@@ -567,13 +567,14 @@ class TestStandaloneServeSafetyAndPleResolver(unittest.TestCase):
                 ("Linux", {"gpu_probe_fn": spark_probe}),
             ):
                 res = run_serve_cmd(
-                    self._base_args(w, dry_run=True, no_drafts=True),
+                    self._base_args(w, dry_run=True, no_drafts=True, no_thinking=True),
                     platform_fn=lambda p=plat: p,
                     **kwargs,
                 )
                 self.assertEqual(res["env"].get("AFD_NO_MTP"), "1")
                 self.assertEqual(res["env"].get("TF_AFD_NO_MTP"), "1")
                 self.assertIn("--no-drafts", res["command"])
+                self.assertIn("--no-thinking", res["command"])
                 self.assertIn("AFD_DRAFTER", res["env_unset"])
 
                 with self.assertRaises(HybridAFDError) as conflict:

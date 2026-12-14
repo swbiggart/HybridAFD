@@ -253,7 +253,8 @@ pub const Plan = struct {
             if (c.is_moe) {
                 const moe_cols = c.topk * (c.moe_intermediate + c.hidden) + c.hidden * 4 + c.num_experts + c.topk * 8;
                 // Account for Split-K FP8 decode partial buffer `part_up` (4 * rows * topk * 2 * I * f32).
-                const part_up_bytes: usize = if (c.moe_fp8)
+                const needs_fp8_part = c.moe_fp8 or (@import("cuda_afd.zig").envLocalFp8WeightsDir() != null);
+                const part_up_bytes: usize = if (needs_fp8_part)
                     try std.math.mul(usize, try std.math.mul(usize, rows, c.topk), try std.math.mul(usize, c.moe_intermediate, 32))
                 else
                     0;

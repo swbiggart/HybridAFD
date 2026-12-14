@@ -853,7 +853,7 @@ pub const Backend = struct {
 
     fn statsLoop(b: *Backend) void {
         var req_buf: [4096]u8 = undefined;
-        var body_buf: [4096]u8 = undefined;
+        var body_buf: [8192]u8 = undefined;
         var wt: WorkerTelemetry = .{};
         defer wt.closeFd();
         const require_key = if (std.c.getenv("HYBRIDAFD_API_KEY")) |p| std.mem.span(p).len > 0 else false;
@@ -900,125 +900,59 @@ pub const Backend = struct {
                 stats_http.writeJsonResponse(cfd, "403 Forbidden", "", "{\"error\":\"forbidden_origin\"}\n");
                 continue;
             }
-            const body: []const u8 = if (std.mem.eql(u8, path, "/afd_reset_stats")) blk: {
-                if (!is_post) {
-                    stats_http.writeJsonResponse(cfd, "405 Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method_not_allowed\"}\n");
+            const body: []const u8 = switch (stats_http.routeAfdPath(path)) {
+                .reset_stats => blk: {
+                    if (!is_post) {
+                        stats_http.writeJsonResponse(cfd, "405 Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method_not_allowed\"}\n");
+                        continue;
+                    }
+                    c.afd_reset_stats(b.eng);
+                    b.dspark_proposals_ctr.store(0, .monotonic);
+                    b.dspark_sum_k_ctr.store(0, .monotonic);
+                    b.dspark_rounds_ctr.store(0, .monotonic);
+                    b.dspark_sum_acc_ctr.store(0, .monotonic);
+                    break :blk "{\"ok\":true}\n";
+                },
+                .config => blk: {
+                    if (!is_post) {
+                        stats_http.writeJsonResponse(cfd, "405 Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method_not_allowed\"}\n");
+                        continue;
+                    }
+                    const pp = stats_http.parseQueryInt(parsed.query, "pingpong=");
+                    const ipp = stats_http.parseQueryInt(parsed.query, "intra_pingpong=");
+                    _ = c.afd_set_runtime_opts(b.eng, 0, pp, ipp);
+                    break :blk "{\"ok\":true}\n";
+                },
+                .stats => blk: {
+                    var hi: c.AfdHealthInfo = std.mem.zeroes(c.AfdHealthInfo);
+                    _ = c.afd_health(b.eng, &hi);
+                    wt.poll(b.opt.peer_host, b.opt.peer_port);
+                    const drafter_active = b.opt.drafts and b.opt.dspark_block > 0;
+                    const topo_str: []const u8 = if (b.opt.link_topology == c.AFD_LINK_DUAL_10GBE_STRIPED) "dual_10gbe_striped" else "single_10gbe";
+                    var wi_buf: [512]u8 = undefined;
+                    const worker_info_json = wt.formatJson(&wi_buf, hi.mac_phys_peak_bytes);
+                    break :blk stats_http.formatCAbiStatsJson(&body_buf, &hi, .{
+                        .model_type = "deepseek_v41",
+                        .model_name = "deepseek-v41-flash",
+                        .total_layers = b.dims.layers,
+                        .link_topology = topo_str,
+                        .schedule_family = stats_http.SCHEDULE_FAMILY_STAGGERED_CABI,
+                        .fp8_env_on = fp8_env_on,
+                        .drafter_label = "dspark",
+                        .dspark_block = if (drafter_active) b.opt.dspark_block else 0,
+                        .dspark_policy = b.opt.dspark_policy.name(),
+                        .dspark_proposals = b.dspark_proposals_ctr.load(.monotonic),
+                        .dspark_sum_k = b.dspark_sum_k_ctr.load(.monotonic),
+                        .dspark_last_k = b.dspark_last_k_ctr.load(.monotonic),
+                        .dspark_rounds = b.dspark_rounds_ctr.load(.monotonic),
+                        .dspark_sum_acc = b.dspark_sum_acc_ctr.load(.monotonic),
+                        .worker_info_json = worker_info_json,
+                    });
+                },
+                .not_found => {
+                    stats_http.writeJsonResponse(cfd, "404 Not Found", "", "{\"error\":\"not_found\"}\n");
                     continue;
-                }
-                c.afd_reset_stats(b.eng);
-                b.dspark_proposals_ctr.store(0, .monotonic);
-                b.dspark_sum_k_ctr.store(0, .monotonic);
-                b.dspark_rounds_ctr.store(0, .monotonic);
-                b.dspark_sum_acc_ctr.store(0, .monotonic);
-                break :blk "{\"ok\":true}\n";
-            } else if (std.mem.eql(u8, path, "/afd_config")) blk: {
-                if (!is_post) {
-                    stats_http.writeJsonResponse(cfd, "405 Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method_not_allowed\"}\n");
-                    continue;
-                }
-                const pp = stats_http.parseQueryInt(parsed.query, "pingpong=");
-                const ipp = stats_http.parseQueryInt(parsed.query, "intra_pingpong=");
-                _ = c.afd_set_runtime_opts(b.eng, 0, pp, ipp);
-                break :blk "{\"ok\":true}\n";
-            } else if (std.mem.eql(u8, path, "/afd_stats") or std.mem.eql(u8, path, "/health")) blk: {
-                var hi: c.AfdHealthInfo = std.mem.zeroes(c.AfdHealthInfo);
-                _ = c.afd_health(b.eng, &hi);
-                const wdiv: f64 = if (hi.window_calls > 0) @floatFromInt(hi.window_calls) else 1.0;
-                const avg_rtt: f64 = @as(f64, @floatFromInt(hi.us_wire_rtt)) / wdiv;
-                const avg_gpu: f64 = @as(f64, @floatFromInt(hi.us_mac_gpu)) / wdiv;
-                const fp8_on = fp8_env_on or (hi.fp8_wire_calls > 0);
-                const p1 = std.fmt.bufPrint(
-                    &body_buf,
-                    "{{" ++
-                        "\"ok\":{d},\"stats_schema\":1,\"model\":\"deepseek-v41-flash\",\"total_layers\":{d},\"local_layers\":{d},\"max_slots\":{d},\"max_context\":{d}," ++
-                        "\"transport\":{d},\"pingpong\":{d},\"intra_pingpong\":{d},\"active_snapshots\":{d}," ++
-                        "\"gpu_alloc_bytes\":[{d},{d}],\"gpu_vram_used_bytes\":[{d},{d}]," ++
-                        "\"gpu_vram_peak_bytes\":[{d},{d}],\"gpu_vram_total_bytes\":[{d},{d}]," ++
-                        "\"host_rss_bytes\":{d},\"host_hwm_bytes\":{d},\"engram_bytes\":{d},\"snapshot_bytes\":{d}," ++
-                        "\"mac_worker_pid\":{d},\"mac_start_layer\":{d},\"mac_simulate_256gb\":{d},",
-                    .{
-                        hi.ok,                      b.dims.layers,             hi.local_layers,           hi.max_slots,
-                        hi.max_context,             hi.transport,              hi.pingpong,               hi.intra_pingpong,
-                        hi.active_snapshots,        hi.gpu_alloc_bytes[0],     hi.gpu_alloc_bytes[1],     hi.gpu_vram_used_bytes[0],
-                        hi.gpu_vram_used_bytes[1],  hi.gpu_vram_peak_bytes[0], hi.gpu_vram_peak_bytes[1], hi.gpu_vram_total_bytes[0],
-                        hi.gpu_vram_total_bytes[1], hi.host_rss_bytes,         hi.host_hwm_bytes,         hi.engram_bytes,
-                        hi.snapshot_bytes,          hi.mac_worker_pid,         hi.mac_start_layer,        hi.mac_simulate_256gb,
-                    },
-                ) catch break :blk "{\"ok\":0}\n";
-                const dp_props = b.dspark_proposals_ctr.load(.monotonic);
-                const dp_sum_k = b.dspark_sum_k_ctr.load(.monotonic);
-                const dp_last_k = b.dspark_last_k_ctr.load(.monotonic);
-                const dp_rounds = b.dspark_rounds_ctr.load(.monotonic);
-                const dp_sum_acc = b.dspark_sum_acc_ctr.load(.monotonic);
-                const dp_avg_k: f64 = if (dp_props > 0) @as(f64, @floatFromInt(dp_sum_k)) / @as(f64, @floatFromInt(dp_props)) else @floatFromInt(dp_last_k);
-                const dp_avg_acc: f64 = if (dp_rounds > 0) @as(f64, @floatFromInt(dp_sum_acc)) / @as(f64, @floatFromInt(dp_rounds)) else 0.0;
-                const topo_str: []const u8 = if (b.opt.link_topology == c.AFD_LINK_DUAL_10GBE_STRIPED) "dual_10gbe_striped" else "single_10gbe";
-                const p2 = std.fmt.bufPrint(
-                    body_buf[p1.len..],
-                    "\"mac_metal_active_bytes\":{d},\"mac_metal_peak_bytes\":{d},\"mac_metal_limit_bytes\":{d}," ++
-                        "\"mac_phys_cur_bytes\":{d},\"mac_phys_peak_bytes\":{d}," ++
-                        "\"mac_reserve_overflows\":{d},\"mac_max_mid_pass_growth\":{d}," ++
-                        "\"window_calls\":{d},\"window_rows\":{d},\"pingpong_calls\":{d}," ++
-                        "\"prefill_calls\":{d},\"dspark_calls\":{d}," ++
-                        "\"us_engram\":{d},\"us_l0_to_k\":{d},\"us_upper_total\":{d},\"us_rtx_upper_only\":{d}," ++
-                        "\"us_mac_gpu\":{d},\"us_mac_wall\":{d},\"us_wire_rtt\":{d},\"us_lm_head\":{d},\"us_dspark\":{d}," ++
-                        "\"avg_decode_wire_rtt_us\":{d:.1},\"avg_decode_mac_gpu_us\":{d:.1}," ++
-                        "\"us_prefill_lower\":{d},\"us_prefill_upper_rtx\":{d},\"us_prefill_mac_rpc\":{d}," ++
-                        "\"wire_bytes_tx\":{d},\"wire_bytes_rx\":{d}," ++
-                        "\"fp8_wire_enabled\":{},\"fp8_wire_calls\":{d},\"us_overlap_saved\":{d},\"overlap_hidden_ratio\":{d:.4},",
-                    .{
-                        hi.mac_metal_active_bytes,  hi.mac_metal_peak_bytes, hi.mac_metal_limit_bytes,
-                        hi.mac_phys_cur_bytes,      hi.mac_phys_peak_bytes,  hi.mac_reserve_overflows,
-                        hi.mac_max_mid_pass_growth, hi.window_calls,         hi.window_rows,
-                        hi.pingpong_calls,          hi.prefill_calls,        hi.dspark_calls,
-                        hi.us_engram,               hi.us_l0_to_k,           hi.us_upper_total,
-                        hi.us_rtx_upper_only,       hi.us_mac_gpu,           hi.us_mac_wall,
-                        hi.us_wire_rtt,             hi.us_lm_head,           hi.us_dspark,
-                        avg_rtt,                    avg_gpu,                 hi.us_prefill_lower,
-                        hi.us_prefill_upper_rtx,    hi.us_prefill_mac_rpc,   hi.wire_bytes_tx,
-                        hi.wire_bytes_rx,           fp8_on,                  hi.fp8_wire_calls,
-                        hi.us_overlap_saved,        hi.overlap_hidden_ratio,
-                    },
-                ) catch break :blk "{\"ok\":0}\n";
-                wt.poll(b.opt.peer_host, b.opt.peer_port);
-                const drafter_active = b.opt.drafts and b.opt.dspark_block > 0;
-                const drafter_mode_str: []const u8 = if (drafter_active) "dspark" else "none";
-                var acc_rate_buf: [32]u8 = undefined;
-                const acc_rate_json: []const u8 = if (drafter_active and dp_rounds > 0 and dp_sum_k > 0)
-                    (std.fmt.bufPrint(&acc_rate_buf, "{d:.4}", .{std.math.clamp(@as(f64, @floatFromInt(dp_sum_acc)) / @as(f64, @floatFromInt(dp_sum_k)), 0.0, 1.0)}) catch "null")
-                else
-                    "null";
-                const mac_wired_gib: f64 = if (wt.mac_wired_gib_x1000 >= 0)
-                    @as(f64, @floatFromInt(wt.mac_wired_gib_x1000)) / 1000.0
-                else
-                    @as(f64, @floatFromInt(hi.mac_phys_peak_bytes)) / (1024.0 * 1024.0 * 1024.0);
-                var wi_buf: [256]u8 = undefined;
-                const worker_info_json = stats_http.formatWorkerInfoJson(
-                    &wi_buf,
-                    mac_wired_gib,
-                    wt.swap_used_mb_x100,
-                    wt.low_power_mode,
-                    wt.wired_limit_mb,
-                    wt.tuning_sha_buf[0..wt.tuning_sha_len],
-                );
-                const p3 = std.fmt.bufPrint(
-                    body_buf[p1.len + p2.len ..],
-                    "\"link_topology\":\"{s}\",\"dspark_block\":{d},\"dspark_policy\":\"{s}\"," ++
-                        "\"dspark_avg_target_k\":{d:.2},\"dspark_last_target_k\":{d},\"dspark_avg_accepted\":{d:.2}," ++
-                        "\"gpu_power_w\":null,\"gpu_throttle_reasons\":null," ++
-                        "\"drafter_mode\":\"{s}\",\"drafter_accept_rate\":{s}," ++
-                        "\"worker_info\":{s}" ++
-                        "}}\n",
-                    .{
-                        topo_str,         if (drafter_active) b.opt.dspark_block else 0, b.opt.dspark_policy.name(),
-                        dp_avg_k,         dp_last_k,                                     dp_avg_acc,
-                        drafter_mode_str, acc_rate_json,                                 worker_info_json,
-                    },
-                ) catch break :blk "{\"ok\":0}\n";
-                break :blk body_buf[0 .. p1.len + p2.len + p3.len];
-            } else {
-                stats_http.writeJsonResponse(cfd, "404 Not Found", "", "{\"error\":\"not_found\"}\n");
-                continue;
+                },
             };
             stats_http.writeJsonResponse(cfd, "200 OK", "", body);
         }

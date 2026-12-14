@@ -142,29 +142,20 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.p = try P.open(a, io, o);
             const platform = h.p.?;
             var room = try platform.room(a, io);
-            if (comptime E.Gpu.kind == .metal) {
-                if (std.c.getenv("TF_AFD_METAL_LIMIT_GIB")) |raw| {
-                    if (std.fmt.parseFloat(f64, std.mem.span(raw))) |gib| {
-                        if (std.math.isFinite(gib) and gib > 0) {
-                            const cap_bytes: u64 = @intFromFloat(gib * 1073741824.0);
-                            if (cap_bytes < room) {
-                                std.log.info("qwen4_metal: enforcing TF_AFD_METAL_LIMIT_GIB={d:.2} GiB cap (physical room={d:.2} GiB)", .{ gib, @as(f64, @floatFromInt(room)) / 1073741824.0 });
-                                room = cap_bytes;
-                            }
-                        }
-                    } else |_| {}
-                }
-            } else if (comptime E.Gpu.kind == .cuda) {
-                if (std.c.getenv("AFD_SIM_VRAM_GIB")) |raw| {
-                    if (std.fmt.parseFloat(f64, std.mem.span(raw))) |gib| {
-                        if (std.math.isFinite(gib) and gib > 0) {
-                            const cap_bytes: u64 = @intFromFloat(gib * 1073741824.0);
-                            if (cap_bytes < room) {
-                                std.log.info("qwen4_cuda: enforcing AFD_SIM_VRAM_GIB={d:.2} GiB cap (physical room={d:.2} GiB)", .{ gib, @as(f64, @floatFromInt(room)) / 1073741824.0 });
-                                room = cap_bytes;
-                            }
-                        }
-                    } else |_| {}
+            if (comptime E.Gpu.kind == .metal or E.Gpu.kind == .cuda) {
+                const var_name = if (comptime E.Gpu.kind == .metal) "TF_AFD_METAL_LIMIT_GIB" else "AFD_SIM_VRAM_GIB";
+                if (std.c.getenv(var_name)) |raw| {
+                    const text_limit = std.mem.span(raw);
+                    if (text_limit.len == 0 or !std.ascii.isDigit(text_limit[0]) or !std.ascii.isDigit(text_limit[text_limit.len - 1])) return error.InvalidMemoryLimit;
+                    for (text_limit) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return error.InvalidMemoryLimit;
+                    const gib = std.fmt.parseFloat(f64, text_limit) catch return error.InvalidMemoryLimit;
+                    if (!std.math.isFinite(gib) or gib <= 0 or gib >= 0x1p34) return error.InvalidMemoryLimit;
+                    const cap_bytes: u64 = @intFromFloat(gib * 1073741824.0);
+                    if (cap_bytes == 0) return error.InvalidMemoryLimit;
+                    if (cap_bytes < room) {
+                        std.log.info("qwen4_{s}: enforcing {s}={d:.2} GiB cap (physical room={d:.2} GiB)", .{ @tagName(E.Gpu.kind), var_name, gib, @as(f64, @floatFromInt(room)) / 1073741824.0 });
+                        room = cap_bytes;
+                    }
                 }
             }
             const host_cache = comptime A.Snap.host_backed;
@@ -236,6 +227,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             else
                 0;
             const qwen4_afd = @import("cuda_afd.zig");
+            if (comptime E.Gpu.kind == .cuda) _ = qwen4_afd.sampleGpuVramPeak();
             qwen4_afd.global_stats.active_drafter.store(effective_drafter, .release);
             qwen4_afd.global_stats.draft_tokens_proposed.store(0, .release);
             qwen4_afd.global_stats.draft_tokens_accepted.store(0, .release);
@@ -264,6 +256,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
+            // A CUDA background restore can block a newly arrived request
+            // before its first yield point. Use the lane host's interruptible
+            // quiet window, as the other CUDA families do. Keep the existing
+            // chunk boundaries and the Metal cache policy.
+            if (cache > 0 and E.Gpu.kind == .cuda) h.host.warm_quiet = 150 * std.time.ns_per_ms;
             try h.host.start();
             h.started = true;
             return .{ .engine = h.host.engine(), .ctx = h, .close = close, .halt = halt };

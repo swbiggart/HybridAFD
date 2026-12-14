@@ -31,6 +31,7 @@ import json
 import os
 import math
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+from cli.receipt_evidence import unpack  # noqa: E402
 from cli.schemas import BENCHMARK_SCHEMA, STANDALONE_BASELINE_SCHEMA  # noqa: E402
 from tools.affected_benchmarks import (  # noqa: E402
     check_receipt_fingerprint_consistency,
@@ -66,6 +68,7 @@ NON_WAIVABLE_CHECKS = frozenset({
     "kernel_fingerprint",
     "numerics_fingerprint",
     "kernel_fingerprint_perf_drift",
+    "fidelity",
 })
 
 PERFORMANCE_WAIVER_CHECKS = frozenset({
@@ -95,6 +98,8 @@ KNOWN_WAIVER_CHECKS = PERFORMANCE_WAIVER_CHECKS
 
 HARD_DVFS_DROOP_MAX = 1.35
 HARD_WIRE_COALESCE_MAX = 2.5
+WORKER_INVESTIGATE_US = 180.0
+WORKER_ADVISORY_US = 110.0
 HARD_LIVE_DRAM_EFF_MIN_PCT = 30.0
 SOFT_DRAM_EFF_MIN_PCT = 50.0
 HARD_TIER1_DECODE_UTIL_MIN_PCT = 40.0
@@ -121,6 +126,33 @@ PRIVACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("lan_hostname", re.compile(r"\b[a-zA-Z0-9_-]+\.lan\b", re.IGNORECASE)),
     ("home_path", re.compile(r"(?:/Users/|/home/|/srv/)")),
 ]
+
+FIDELITY_COPY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("knapsack_term", re.compile(r"knapsack", re.IGNORECASE)),
+    ("disallowed_marketing_slang", re.compile(r"\bbe" + r"ast[\s_-]*mode\b", re.IGNORECASE)),
+    ("hype_tier_copy", re.compile(r"\b(?:flagship|halo)\b|\b(?:consumer|pro)[\s_-]+tier\b", re.IGNORECASE)),
+    ("lab_repo_name", re.compile(r"HybridAFD" + r"-lab")),
+    ("external_engine_ref", re.compile(r"tes" + r"sera", re.IGNORECASE)),
+]
+
+FIDELITY_TOP_KEYS = frozenset({"kl", "stage2"})
+FIDELITY_KL_KEYS = frozenset({
+    "mean_kl", "delta_pct", "top1_agreement_pct", "top1_pct",
+    "comparison_kl", "comparison_label", "vocab_size", "tokens_evaluated",
+    "reference_label", "method", "is_reference",
+})
+FIDELITY_STAGE2_KEYS = frozenset({
+    "thinking_mode", "reference_label", "suite", "min_holm_p", "verdict",
+    "is_reference", "benchmarks",
+})
+FIDELITY_BENCH_KEYS = frozenset({
+    "passed", "n", "pct", "ref_pct", "delta_vs_ref_pp",
+    "mcnemar_p", "holm_p", "mcnemar_holm_p",
+    "ci95_half_pp", "wilson_ci95_pp", "ci_low", "ci_high", "pass_at_1", "verdict",
+})
+FIDELITY_VERDICTS = frozenset({
+    "non_inferior", "no_sig_degradation", "inconclusive", "degraded", "reference",
+})
 
 PARITY_KEY_RX = re.compile(r"(?:^|_)exact(?:_|$)|_parity$|_matched$|_enforced$")
 PARITY_RATIO_ALLOWED_RX = re.compile(r"_on_vs_off_exact$")
@@ -426,6 +458,300 @@ def _scan_parity(obj: Any, path: str, hard_fails: list[str]) -> None:
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
             _scan_parity(v, f"{path}[{i}]", hard_fails)
+
+
+def _wilson_half_pp(passed: int, n_total: int) -> float:
+    if n_total <= 0:
+        return 0.0
+    z = 1.959963984540054
+    p = max(0.0, min(1.0, float(passed) / float(n_total)))
+    z2 = z * z
+    denom = 1.0 + z2 / float(n_total)
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * float(n_total))) / float(n_total))) / denom
+    return half * 100.0
+
+
+def _scrub_fidelity_text(text: str, path: str, hard_fails: list[str]) -> None:
+    for label, rx in PRIVACY_PATTERNS:
+        m = rx.search(text)
+        if m:
+            hard_fails.append(f"privacy_hygiene ({label}): {path} contains forbidden literal {m.group(0)!r}")
+    for label, rx in FIDELITY_COPY_PATTERNS:
+        m = rx.search(text)
+        if m:
+            hard_fails.append(f"fidelity: {path} contains disallowed copy ({label}): {m.group(0)!r}")
+
+
+def _scrub_fidelity_strings(obj: Any, path: str, hard_fails: list[str]) -> None:
+    """Apply privacy and public-copy hygiene scrub to all dict keys and string values inside metrics.fidelity."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                _scrub_fidelity_text(k, f"{path}.<key:{k}>", hard_fails)
+            _scrub_fidelity_strings(v, f"{path}.{k}", hard_fails)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _scrub_fidelity_strings(v, f"{path}[{i}]", hard_fails)
+    elif isinstance(obj, str):
+        _scrub_fidelity_text(obj, path, hard_fails)
+
+
+def _validate_fidelity(raw_fidelity: Any, hard_fails: list[str]) -> None:
+    """Validate optional metrics.fidelity (sibling to metrics.parity; never touches _scan_parity)."""
+    if raw_fidelity is None:
+        return
+    if not isinstance(raw_fidelity, dict) or not raw_fidelity:
+        hard_fails.append(
+            f"fidelity: metrics.fidelity must be a non-empty object (got {type(raw_fidelity).__name__})"
+        )
+        return
+
+    _scrub_fidelity_strings(raw_fidelity, "metrics.fidelity", hard_fails)
+
+    unknown_top = sorted(set(raw_fidelity.keys()) - FIDELITY_TOP_KEYS)
+    if unknown_top:
+        hard_fails.append(f"fidelity: metrics.fidelity contains unknown keys: {unknown_top}")
+
+    has_kl = "kl" in raw_fidelity and raw_fidelity.get("kl") is not None
+    has_stage2 = "stage2" in raw_fidelity and raw_fidelity.get("stage2") is not None
+    if not has_kl and not has_stage2:
+        hard_fails.append("fidelity: metrics.fidelity must define at least 'kl' or 'stage2'")
+        return
+
+    if has_kl:
+        kl = raw_fidelity["kl"]
+        if not isinstance(kl, dict):
+            hard_fails.append(f"fidelity: metrics.fidelity.kl must be an object (got {type(kl).__name__})")
+        else:
+            unknown_kl = sorted(set(kl.keys()) - FIDELITY_KL_KEYS)
+            if unknown_kl:
+                hard_fails.append(f"fidelity: metrics.fidelity.kl contains unknown keys: {unknown_kl}")
+            mk = _f(kl.get("mean_kl"))
+            if mk is None or mk < 0.0 or mk > 50.0:
+                hard_fails.append(
+                    f"fidelity: metrics.fidelity.kl.mean_kl must be a finite number in [0.0, 50.0] (got {kl.get('mean_kl')!r})"
+                )
+            dp_val: float | None = None
+            if "delta_pct" in kl and kl.get("delta_pct") is not None:
+                dp_val = _f(kl.get("delta_pct"))
+                if dp_val is None or dp_val < -100.0:
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.kl.delta_pct must be a finite number >= -100.0 (got {kl.get('delta_pct')!r})"
+                    )
+            for pct_k in ("top1_agreement_pct", "top1_pct"):
+                if pct_k in kl and kl.get(pct_k) is not None:
+                    pv = _f(kl.get(pct_k))
+                    if pv is None or pv < 0.0 or pv > 100.0:
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.kl.{pct_k} must be finite in [0, 100] (got {kl.get(pct_k)!r})"
+                        )
+            if "comparison_kl" in kl and kl.get("comparison_kl") is not None:
+                ck = _f(kl.get("comparison_kl"))
+                if ck is None or ck < 0.0 or ck > 50.0:
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.kl.comparison_kl must be finite in [0.0, 50.0] (got {kl.get('comparison_kl')!r})"
+                    )
+            for int_k in ("vocab_size", "tokens_evaluated"):
+                if int_k in kl and kl.get(int_k) is not None:
+                    iv = kl.get(int_k)
+                    if isinstance(iv, bool) or not isinstance(iv, int) or iv <= 0:
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.kl.{int_k} must be a positive integer (got {iv!r})"
+                        )
+            for str_k in ("reference_label", "method", "comparison_label"):
+                if str_k in kl and kl.get(str_k) is not None:
+                    sv = kl.get(str_k)
+                    if not isinstance(sv, str) or not sv.strip():
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.kl.{str_k} must be a non-empty string (got {sv!r})"
+                        )
+            if "is_reference" in kl and kl.get("is_reference") is not None:
+                if not isinstance(kl.get("is_reference"), bool):
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.kl.is_reference must be bool (got {kl.get('is_reference')!r})"
+                    )
+                elif kl.get("is_reference") is True:
+                    if mk is not None and mk != 0.0:
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.kl.is_reference=true requires mean_kl == 0.0 (got {mk})"
+                        )
+                    if dp_val is not None and dp_val != 0.0:
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.kl.is_reference=true requires delta_pct == 0.0 or null (got {dp_val})"
+                        )
+
+    if has_stage2:
+        st2 = raw_fidelity["stage2"]
+        if not isinstance(st2, dict):
+            hard_fails.append(f"fidelity: metrics.fidelity.stage2 must be an object (got {type(st2).__name__})")
+        else:
+            unknown_s2 = sorted(set(st2.keys()) - FIDELITY_STAGE2_KEYS)
+            if unknown_s2:
+                hard_fails.append(f"fidelity: metrics.fidelity.stage2 contains unknown keys: {unknown_s2}")
+            tm = st2.get("thinking_mode")
+            if not isinstance(tm, str) or tm not in ("off", "on"):
+                hard_fails.append(
+                    f"fidelity: metrics.fidelity.stage2.thinking_mode must be 'off' or 'on' (got {tm!r})"
+                )
+            for str_k in ("reference_label", "suite"):
+                if str_k in st2 and st2.get(str_k) is not None:
+                    sv = st2.get(str_k)
+                    if not isinstance(sv, str) or not sv.strip():
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.stage2.{str_k} must be a non-empty string (got {sv!r})"
+                        )
+            if "verdict" in st2 and st2.get("verdict") is not None:
+                vv = st2.get("verdict")
+                if not isinstance(vv, str) or vv not in FIDELITY_VERDICTS:
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.stage2.verdict must be one of {sorted(FIDELITY_VERDICTS)} (got {vv!r})"
+                    )
+            mhp_declared: float | None = None
+            if "min_holm_p" in st2 and st2.get("min_holm_p") is not None:
+                mhp_declared = _f(st2.get("min_holm_p"))
+                if mhp_declared is None or mhp_declared < 0.0 or mhp_declared > 1.0:
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.stage2.min_holm_p must be finite in [0, 1] (got {st2.get('min_holm_p')!r})"
+                    )
+            if "is_reference" in st2 and st2.get("is_reference") is not None:
+                if not isinstance(st2.get("is_reference"), bool):
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.stage2.is_reference must be bool (got {st2.get('is_reference')!r})"
+                    )
+            benches = st2.get("benchmarks")
+            row_holm_ps: list[float] = []
+            row_raw_ps: list[float] = []
+            rows_with_raw_only: list[str] = []
+            if not isinstance(benches, dict) or not benches:
+                hard_fails.append("fidelity: metrics.fidelity.stage2.benchmarks must be a non-empty object")
+            else:
+                for bname, brow in benches.items():
+                    bp = f"metrics.fidelity.stage2.benchmarks.{bname}"
+                    if not isinstance(bname, str) or not bname.strip():
+                        hard_fails.append("fidelity: metrics.fidelity.stage2.benchmarks keys must be non-empty strings")
+                        continue
+                    if not isinstance(brow, dict):
+                        hard_fails.append(f"fidelity: {bp} must be an object (got {type(brow).__name__})")
+                        continue
+                    unknown_bk = sorted(set(brow.keys()) - FIDELITY_BENCH_KEYS)
+                    if unknown_bk:
+                        hard_fails.append(f"fidelity: {bp} contains unknown keys: {unknown_bk}")
+                    passed = brow.get("passed")
+                    n_total = brow.get("n")
+                    pct = _f(brow.get("pct"))
+                    passed_ok = isinstance(passed, int) and not isinstance(passed, bool)
+                    n_ok = isinstance(n_total, int) and not isinstance(n_total, bool) and n_total > 0
+                    if not passed_ok:
+                        hard_fails.append(f"fidelity: {bp}.passed must be an integer (got {passed!r})")
+                    if not n_ok:
+                        hard_fails.append(f"fidelity: {bp}.n must be a positive integer (got {n_total!r})")
+                    if passed_ok and n_ok:
+                        if passed < 0 or passed > n_total:
+                            hard_fails.append(
+                                f"fidelity: {bp}.passed ({passed}) must satisfy 0 <= passed <= n ({n_total})"
+                            )
+                    if pct is None or pct < 0.0 or pct > 100.0:
+                        hard_fails.append(
+                            f"fidelity: {bp}.pct must be a finite number in [0, 100] (got {brow.get('pct')!r})"
+                        )
+                    elif passed_ok and n_ok and 0 <= passed <= n_total:
+                        expected_pct = (100.0 * passed) / float(n_total)
+                        if abs(pct - expected_pct) > 0.15 + 1e-9:
+                            hard_fails.append(
+                                f"fidelity: {bp}.pct ({pct:.4f}) inconsistent with 100*passed/n ({expected_pct:.4f}, tol 0.15)"
+                            )
+                    dv: float | None = None
+                    if "delta_vs_ref_pp" in brow and brow.get("delta_vs_ref_pp") is not None:
+                        dv = _f(brow.get("delta_vs_ref_pp"))
+                        if dv is None or dv < -100.0 or dv > 100.0:
+                            hard_fails.append(
+                                f"fidelity: {bp}.delta_vs_ref_pp must be finite in [-100, 100] (got {brow.get('delta_vs_ref_pp')!r})"
+                            )
+                    mc_p: float | None = None
+                    hm_p: float | None = None
+                    for pk in ("mcnemar_p", "holm_p", "mcnemar_holm_p"):
+                        if pk in brow and brow.get(pk) is not None:
+                            pv = _f(brow.get(pk))
+                            if pv is None or pv < 0.0 or pv > 1.0:
+                                hard_fails.append(
+                                    f"fidelity: {bp}.{pk} must be finite in [0, 1] (got {brow.get(pk)!r})"
+                                )
+                            elif pk == "mcnemar_p":
+                                mc_p = pv
+                                row_raw_ps.append(pv)
+                            else:
+                                hm_p = pv
+                                row_holm_ps.append(pv)
+                    if mc_p is not None and hm_p is None:
+                        rows_with_raw_only.append(bname)
+                    if mc_p is not None and hm_p is not None and hm_p + 1e-12 < mc_p:
+                        hard_fails.append(
+                            f"fidelity: {bp}.holm_p ({hm_p:.6f}) cannot be below raw mcnemar_p ({mc_p:.6f})"
+                        )
+                    ref_pct_val: float | None = None
+                    if "ref_pct" in brow and brow.get("ref_pct") is not None:
+                        ref_pct_val = _f(brow.get("ref_pct"))
+                        if ref_pct_val is None or ref_pct_val < 0.0 or ref_pct_val > 100.0:
+                            hard_fails.append(
+                                f"fidelity: {bp}.ref_pct must be finite in [0, 100] (got {brow.get('ref_pct')!r})"
+                            )
+                    if dv is not None and pct is not None and ref_pct_val is not None:
+                        expected_dv = pct - ref_pct_val
+                        if abs(dv - expected_dv) > 0.15 + 1e-9:
+                            hard_fails.append(
+                                f"fidelity: {bp}.delta_vs_ref_pp ({dv:.4f}) inconsistent with pct - ref_pct ({expected_dv:.4f}, tol 0.15)"
+                            )
+                    for ci_k in ("ci95_half_pp", "wilson_ci95_pp"):
+                        if ci_k in brow and brow.get(ci_k) is not None:
+                            cv = _f(brow.get(ci_k))
+                            if cv is None or cv < 0.0 or cv > 100.0:
+                                hard_fails.append(
+                                    f"fidelity: {bp}.{ci_k} must be finite in [0, 100] (got {brow.get(ci_k)!r})"
+                                )
+                            elif passed_ok and n_ok and 0 <= passed <= n_total:
+                                expected_ci = _wilson_half_pp(passed, n_total)
+                                if abs(cv - expected_ci) > 0.5 + 1e-9:
+                                    hard_fails.append(
+                                        f"fidelity: {bp}.{ci_k} ({cv:.3f}) inconsistent with Wilson 95% half-width ({expected_ci:.3f}, tol 0.50)"
+                                    )
+                    ci_lo = _f(brow.get("ci_low")) if brow.get("ci_low") is not None else None
+                    ci_hi = _f(brow.get("ci_high")) if brow.get("ci_high") is not None else None
+                    p_at_1 = _f(brow.get("pass_at_1")) if brow.get("pass_at_1") is not None else None
+                    for bound_k, bound_v in (("ci_low", ci_lo), ("ci_high", ci_hi), ("pass_at_1", p_at_1)):
+                        if bound_k in brow and brow.get(bound_k) is not None:
+                            if bound_v is None or bound_v < 0.0 or bound_v > 100.0:
+                                hard_fails.append(
+                                    f"fidelity: {bp}.{bound_k} must be finite in [0, 100] (got {brow.get(bound_k)!r})"
+                                )
+                    if ci_lo is not None and ci_hi is not None:
+                        if ci_lo > ci_hi + 1e-9:
+                            hard_fails.append(f"fidelity: {bp}.ci_low ({ci_lo}) > ci_high ({ci_hi})")
+                        anchor_val = p_at_1 if p_at_1 is not None else pct
+                        if anchor_val is not None and not (ci_lo - 1e-6 <= anchor_val <= ci_hi + 1e-6):
+                            hard_fails.append(
+                                f"fidelity: {bp} point estimate ({anchor_val}) outside [ci_low={ci_lo}, ci_high={ci_hi}]"
+                            )
+                    if "verdict" in brow and brow.get("verdict") is not None:
+                        bvv = brow.get("verdict")
+                        if not isinstance(bvv, str) or bvv not in FIDELITY_VERDICTS:
+                            hard_fails.append(
+                                f"fidelity: {bp}.verdict must be one of {sorted(FIDELITY_VERDICTS)} (got {bvv!r})"
+                            )
+            if mhp_declared is not None:
+                if rows_with_raw_only:
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.stage2.min_holm_p declared ({mhp_declared:.6f}) but benchmark rows {rows_with_raw_only} carry only raw mcnemar_p without holm_p"
+                    )
+                if row_holm_ps:
+                    actual_min_h = min(row_holm_ps)
+                    if abs(mhp_declared - actual_min_h) > 1e-6:
+                        hard_fails.append(
+                            f"fidelity: metrics.fidelity.stage2.min_holm_p ({mhp_declared:.6f}) != min(row holm_p) ({actual_min_h:.6f})"
+                        )
+                elif row_raw_ps and mhp_declared + 1e-12 < min(row_raw_ps):
+                    hard_fails.append(
+                        f"fidelity: metrics.fidelity.stage2.min_holm_p ({mhp_declared:.6f}) < min(row mcnemar_p) ({min(row_raw_ps):.6f})"
+                    )
 
 
 def _validate_waivers(
@@ -758,6 +1084,73 @@ def _check_provenance(
 ) -> datetime | None:
     """Fail-closed provenance check returning parsed receipt `timestamp_utc` if valid."""
     prov = data.get("provenance") if isinstance(data.get("provenance"), dict) else {}
+    from tools.affected_benchmarks import (
+        infer_receipt_mode_from_obj,
+        infer_receipt_model_slug_from_obj,
+        infer_receipt_remote_quant_family_from_obj,
+        load_catalog_data,
+    )
+
+    try:
+        remote = infer_receipt_remote_quant_family_from_obj(data)
+        if remote and mode == "standalone":
+            resolved_mode = infer_receipt_mode_from_obj(data)
+            topo = data.get("topology") if isinstance(data.get("topology"), dict) else {}
+            cfg_obj = data.get("config") if isinstance(data.get("config"), dict) else {}
+            pl_obj = topo.get("placement") if isinstance(topo.get("placement"), dict) else {}
+            topo_model = topo.get("model") if isinstance(topo.get("model"), dict) else {}
+            top_model = data.get("model") if isinstance(data.get("model"), dict) else {}
+            raw_mask = (
+                pl_obj.get("local_layer_mask")
+                if pl_obj.get("local_layer_mask") is not None
+                else (
+                    top_model.get("local_layer_mask")
+                    if top_model.get("local_layer_mask") is not None
+                    else cfg_obj.get("local_layer_mask")
+                )
+            )
+            total_layers_raw = (
+                topo_model.get("layers")
+                if topo_model.get("layers") is not None
+                else (
+                    top_model.get("layers")
+                    if top_model.get("layers") is not None
+                    else cfg_obj.get("total_layers")
+                )
+            )
+            self_layers = (
+                int(total_layers_raw)
+                if isinstance(total_layers_raw, int) and not isinstance(total_layers_raw, bool) and total_layers_raw > 1
+                else 0
+            )
+            cat_layers = 0
+            try:
+                cat_models = load_catalog_data()["models"]
+                slug = infer_receipt_model_slug_from_obj(data, cat_models) or (
+                    str(top_model.get("slug") or "").strip() or None
+                )
+                for entry in cat_models:
+                    if slug and entry.get("slug") == slug and isinstance(entry.get("layers"), int):
+                        cat_layers = int(entry["layers"])
+                        break
+            except (OSError, KeyError, TypeError, ValueError):
+                cat_layers = 0
+            if cat_layers > 1:
+                total_layers = cat_layers if (self_layers == 0 or self_layers == cat_layers) else 0
+            else:
+                total_layers = self_layers
+            valid_local_sandwich = False
+            if resolved_mode == "standalone_cuda" and isinstance(raw_mask, str) and raw_mask.strip() and total_layers > 1:
+                from cli.catalog import parse_layer_mask_spec
+                try:
+                    parsed_mask = parse_layer_mask_spec(raw_mask.strip(), total_layers)
+                    valid_local_sandwich = 1 <= len(parsed_mask) < total_layers
+                except ValueError:
+                    valid_local_sandwich = False
+            if not valid_local_sandwich:
+                hard_fails.append("provenance: standalone runs cannot have a different remote_quant_family")
+    except ValueError as exc:
+        hard_fails.append(f"provenance: {exc}")
     raw_ts = data.get("timestamp_utc") if data.get("timestamp_utc") is not None else prov.get("timestamp_utc")
     ts_dt = _parse_iso_utc(raw_ts)
     if ts_dt is None:
@@ -813,6 +1206,10 @@ def _check_provenance(
             hard_fails.append("provenance: missing required metrics.roofline.empirical_floors")
         else:
             bps = ef.get("batch_points")
+            if data.get("fingerprint_schema") == 2:
+                from bench.regression_budget import paired_probe_errors
+
+                hard_fails.extend(f"provenance: {msg}" for msg in paired_probe_errors(bps))
             if not isinstance(bps, list) or not bps:
                 hard_fails.append("provenance: metrics.roofline.empirical_floors.batch_points must be a non-empty list")
             else:
@@ -853,15 +1250,656 @@ def _check_provenance(
     return ts_dt
 
 
-def _check_breakdown_and_step_anatomy(
+_VALID_SCHEDULE_FAMILIES: frozenset[str] = frozenset({
+    "staggered_2mb_cabi",
+    "two_lane_intra_layer",
+    "serial",
+    "standalone",
+})
+
+
+_TELEMETRY_V2_NONNEG_COUNTERS = frozenset({
+    "window_calls",
+    "window_rows",
+    "pingpong_calls",
+    "decode_rpc_calls",
+    "rpc_calls",
+    "calls",
+    "rows",
+    "rpc_rows",
+    "wire_bytes_tx",
+    "wire_bytes_rx",
+    "tx_bytes",
+    "rx_bytes",
+    "dspark_calls",
+    "fp8_wire_calls",
+    "dflash_rounds",
+    "draft_tokens_proposed",
+    "draft_tokens_accepted",
+})
+
+
+def certified_windows(data: dict, mode: str, sha: str) -> list[str]:
+    """The certification CLI requires full telemetry coverage, including the optional drafter."""
+    from bench.regression_budget import certified_stream_counts, check_paired_streams, native_window_activity
+
+    def _positive(value: Any) -> bool:
+        return type(value) in (int, float) and value > 0 and math.isfinite(value)
+
+    failures = []
+    try:
+        metrics = data["metrics"]
+        try:
+            check_paired_streams(metrics, sha)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            failures.append(f"parity_integrity: invalid paired run: {exc}")
+        runs = [("primary", metrics)]
+        if "opt_in_drafter" in metrics:
+            extra = metrics["opt_in_drafter"]
+            if extra["run_config"]["commit"] != sha:
+                failures.append("engine_identity: optional drafter used a different engine")
+            runs.append(("opt_in_drafter", extra))
+        for name, run in runs:
+            try:
+                counts = certified_stream_counts(run)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                failures.append(f"parity_integrity: {name} missing or invalid stream evidence: {exc}")
+                continue
+            levels = set(counts)
+            windows = run["concurrency_stats"]
+            if set(windows) != {f"c{c}" for c in levels}:
+                failures.append(f"telemetry_v2: {name} windows differ from measured concurrency")
+            for c in levels:
+                row = windows[f"c{c}"]
+                schedule = row.get("schedule_family")
+                if (type(row.get("telemetry_version")) is not int or row["telemetry_version"] != 2
+                        or type(row.get("concurrency")) is not int or row["concurrency"] != c
+                        or row.get("delta_valid") is not True or schedule not in _VALID_SCHEDULE_FAMILIES
+                        or not native_window_activity(row)
+                        or type(row.get("total_out_tokens")) is not int
+                        or row.get("generation_tokens_total") != row.get("total_out_tokens")
+                        or type(row.get("total_decode_tokens")) is not int
+                        or (row["total_out_tokens"], row["total_decode_tokens"]) != counts[c]
+                        or (schedule == "standalone") != (mode == "standalone")
+                        or not _positive(row.get("decode_window_s")) or not _positive(row.get("total_decode_tokens"))):
+                    failures.append(f"telemetry_v2: invalid {name} window at C={c}")
+        if mode != "standalone":
+            # Compare identical rotation histories. Check immediate reuse
+            # separately so a cache hit cannot conceal a slow first pass.
+            floors = metrics["roofline"]["empirical_floors"]
+            probe = floors.get("dvfs", {})
+            times = [probe.get(k) for k in ("cold_median_us", "hot_median_us", "active_median_us",
+                                             "repeat_median_us", "active_repeat_median_us")]
+            limits = {"groups": (1, 4096), "iters": (1, 8192), "period_us": (0, 1000),
+                      "min_gap_us": (0, 10000), "window_ms": (20, 2**32 - 1)}
+            if (probe.get("method") != "rotated_exact_v3" or probe.get("rotations") != 8
+                    or probe.get("order") != "guard_idle_idle_guard" or probe.get("settle_gaps") != 20
+                    or probe.get("keep_hot") is not True
+                    or any(type(probe.get(k)) is not int or not lo <= probe[k] <= hi
+                           for k, (lo, hi) in limits.items())
+                    or not all(_positive(probe.get(k)) for k in
+                               ("guard_median_us", "guard_peak_us", "elapsed_median_us", "dispatches_median"))
+                    or probe["elapsed_median_us"] < 20000
+                    or probe["guard_median_us"] > probe["elapsed_median_us"]):
+                failures.append("dvfs_droop_ratio: invalid rotation history or guard settings")
+            b1 = [p for p in floors.get("batch_points", []) if p.get("batch") == 1]
+            ratio = floors.get("dvfs_droop_ratio")
+            if (not all(map(_positive, times)) or not _positive(ratio)
+                    or len(b1) != 1 or probe.get("gap_ms") != 20
+                    or type(probe.get("pairs")) is not int or probe["pairs"] < 2 or probe["pairs"] % 2
+                    or probe["pairs"] != b1[0].get("pairs")
+                    or not math.isclose(ratio, max(times[0] / min(times[1:3]), times[3] / times[4]), rel_tol=1e-7)):
+                failures.append("dvfs_droop_ratio: missing or inconsistent active and replay controls")
+            for key in ("guarded_block_ratios", "pulse_medians_us"):
+                blocks = probe.get(key)
+                if not isinstance(blocks, list) or len(blocks) != 2 or not all(map(_positive, blocks)):
+                    failures.append(f"dvfs_droop_ratio: missing ordered {key}")
+            for key in ("dag_bound", "shadow_v3"):
+                if metrics["roofline"][key].get("informational") is not True:
+                    failures.append(f"telemetry_v2: missing informational {key} report")
+    except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+        failures.append(f"telemetry_v2: incomplete certification evidence: {exc}")
+    return failures
+
+
+def _check_telemetry_v2_and_concurrency_stats(
     mt: dict[str, Any],
+    *,
+    mode: str,
+    hard_fails: list[str],
+    root_data: dict[str, Any] | None = None,
+) -> None:
+    """Validate optional `telemetry_version`, `schedule_family`, and per-C `concurrency_stats`.
+
+    Non-breaking for legacy v1 receipts; fails closed when `telemetry_version >= 2` or
+    `concurrency_stats` are present with malformed schema, invalid `schedule_family`,
+    empty snapshots, non-bool delta flags, or negative/non-finite timer/counter/bucket values.
+    """
+    bd = mt.get("breakdown") if isinstance(mt.get("breakdown"), dict) else {}
+    tel = mt.get("telemetry") if isinstance(mt.get("telemetry"), dict) else {}
+
+    def _validate_snap(snap: Any, path: str, *, allow_empty: bool = False) -> None:
+        if not isinstance(snap, dict):
+            hard_fails.append(f"telemetry_v2: {path} must be a JSON object (got {type(snap).__name__})")
+            return
+        if not allow_empty and not snap:
+            hard_fails.append(f"telemetry_v2: {path} must not be empty")
+            return
+        if "telemetry_version" in snap and snap["telemetry_version"] is not None:
+            tv = snap["telemetry_version"]
+            if isinstance(tv, bool) or not isinstance(tv, int) or tv < 1:
+                hard_fails.append(f"telemetry_v2: {path}.telemetry_version must be integer >= 1 (got {tv!r})")
+            elif tv >= 2 and mode != "standalone":
+                sf = snap.get("schedule_family")
+                if not isinstance(sf, str) or sf not in _VALID_SCHEDULE_FAMILIES:
+                    hard_fails.append(
+                        f"telemetry_v2: {path}.schedule_family must be one of {sorted(_VALID_SCHEDULE_FAMILIES)} "
+                        f"when telemetry_version >= 2 (got {sf!r})"
+                    )
+        if "schedule_family" in snap and snap["schedule_family"] is not None:
+            sf = snap["schedule_family"]
+            if not isinstance(sf, str) or sf not in _VALID_SCHEDULE_FAMILIES:
+                hard_fails.append(
+                    f"telemetry_v2: {path}.schedule_family invalid ({sf!r}; expected one of {sorted(_VALID_SCHEDULE_FAMILIES)})"
+                )
+        for bf in ("is_decode_delta", "delta_valid"):
+            if bf in snap and snap[bf] is not None and not isinstance(snap[bf], bool):
+                hard_fails.append(f"telemetry_v2: {path}.{bf} must be a boolean (got {snap[bf]!r})")
+        for k, v in snap.items():
+            ks = str(k)
+            if v is None:
+                continue
+            if (
+                ks.startswith("us_")
+                or ks.startswith("prefill_")
+                or ks.endswith("_ms")
+                or ks in _TELEMETRY_V2_NONNEG_COUNTERS
+            ):
+                # Skip boolean flags like `prefill_compress_enabled`
+                if isinstance(v, bool):
+                    continue
+                fv = _f(v)
+                if fv is None or fv < 0.0:
+                    hard_fails.append(f"telemetry_v2: {path}.{ks} must be finite >= 0 (got {v!r})")
+            elif ks in ("window_row_buckets", "row_buckets"):
+                if not isinstance(v, dict):
+                    hard_fails.append(f"telemetry_v2: {path}.{ks} must be a JSON object (got {type(v).__name__})")
+                else:
+                    for bk, bv in v.items():
+                        if isinstance(bv, dict):
+                            for mk, mv in bv.items():
+                                if mv is None:
+                                    continue
+                                fmv = _f(mv)
+                                if fmv is None or fmv < 0.0:
+                                    hard_fails.append(
+                                        f"telemetry_v2: {path}.{ks}.{bk}.{mk} must be finite >= 0 (got {mv!r})"
+                                    )
+                        else:
+                            fbv = _f(bv)
+                            if fbv is None or fbv < 0.0:
+                                hard_fails.append(
+                                    f"telemetry_v2: {path}.{ks}.{bk} must be finite >= 0 (got {bv!r})"
+                                )
+
+    if isinstance(root_data, dict) and "afd_stats" in root_data and root_data["afd_stats"] is not None:
+        _validate_snap(root_data["afd_stats"], "afd_stats", allow_empty=True)
+
+    for container, prefix in ((mt, "metrics"), (bd, "metrics.breakdown"), (tel, "metrics.telemetry")):
+        for key in ("afd_stats", "afd_stats_c1"):
+            if key in container and container[key] is not None:
+                _validate_snap(container[key], f"{prefix}.{key}", allow_empty=(key == "afd_stats"))
+        if "concurrency_stats" in container and container["concurrency_stats"] is not None:
+            cs = container["concurrency_stats"]
+            if not isinstance(cs, dict):
+                hard_fails.append(
+                    f"telemetry_v2: {prefix}.concurrency_stats must be a JSON object (got {type(cs).__name__})"
+                )
+            elif not cs:
+                hard_fails.append(f"telemetry_v2: {prefix}.concurrency_stats must not be empty")
+            else:
+                for ck, cv in cs.items():
+                    if not re.fullmatch(r"c[1-9][0-9]*", str(ck)):
+                        hard_fails.append(
+                            f"telemetry_v2: {prefix}.concurrency_stats key {ck!r} must match c<N> (e.g. c1, c2, c4, c8, c16)"
+                        )
+                        continue
+                    _validate_snap(cv, f"{prefix}.concurrency_stats.{ck}", allow_empty=False)
+
+
+def minimum_decode_histogram(c: dict) -> list[tuple[int, int]]:
+    """Assign the smallest possible RPCs to decode when row bins also include prompts."""
+    buckets = c.get("row_buckets")
+    limits = {"b1": (1, 1), "b2_4": (2, 4), "b5_16": (5, 16), "b17p": (17, None)}
+    if not isinstance(buckets, dict) or set(buckets) != set(limits):
+        raise ValueError("missing mixed RPC histogram")
+    for key in ("rpc_calls", "decode_rpc_calls", "prefill_rpc_calls", "rpc_rows"):
+        if type(c.get(key)) is not int or c[key] <= 0:
+            raise ValueError("invalid mixed RPC count")
+    remaining = c["decode_rpc_calls"]
+    total = lo_rows = hi_rows = 0
+    bins = []
+    for name, (lo, hi) in limits.items():
+        b = buckets[name]
+        if not isinstance(b, dict) or type(b.get("calls")) is not int or b["calls"] < 0:
+            raise ValueError("invalid mixed RPC histogram")
+        calls = b["calls"]
+        total += calls
+        lo_rows += calls * lo
+        hi_rows += calls * (hi or c["rpc_rows"])
+        keep = min(remaining, calls)
+        if keep:
+            bins.append((lo, keep))
+            remaining -= keep
+    if (remaining or total != c["rpc_calls"] or total != c["decode_rpc_calls"] + c["prefill_rpc_calls"]
+            or not lo_rows <= c["rpc_rows"] <= hi_rows):
+        raise ValueError("mixed RPC histogram disagrees with counts")
+    return bins
+
+
+def native_rpc_intervals(run: dict[str, Any]) -> dict[str, float] | None:
+    """Reconstruct non-additive C=1 timing from one native window, in us per RPC and ms per step.
+
+    A request can have two live lanes. The coordinator measures both RPCs in
+    full, while the upper stage spans their overlap once. The endpoint reports
+    its complete service time, including waits for a second Metal rank.
+    """
+    if run.get("fingerprint_schema") != 2:
+        return None
+    mt = run.get("metrics")
+    if not isinstance(mt, dict):
+        raise ValueError("missing measurements")
+    bd = mt.get("breakdown")
+    stats = mt.get("concurrency_stats")
+    cfg = run.get("config")
+    if not isinstance(cfg, dict) or type(cfg.get("remote_layers")) is not int or cfg["remote_layers"] <= 0:
+        raise ValueError("missing remote layer count")
+    if not isinstance(bd, dict) or bd.get("kind") != "worker_rpc" or bd.get("nonadditive") is not True:
+        raise ValueError("missing non-additive worker timings")
+    c = stats.get("c1") if isinstance(stats, dict) else None
+    sa = bd.get("step_anatomy")
+    workers = bd.get("workers")
+    if (not isinstance(c, dict) or c.get("telemetry_version") != 2 or c.get("delta_valid") is not True
+            or not isinstance(sa, dict) or not isinstance(workers, list) or len(workers) != 1
+            or not isinstance(workers[0], dict)):
+        raise ValueError("expected one endpoint and a native C=1 delta")
+
+    topo = run.get("topology")
+    nodes = topo.get("nodes") if isinstance(topo, dict) else None
+    metal_nodes = [n for n in nodes if isinstance(n, dict) and n.get("kind") == "metal"] if isinstance(nodes, list) else []
+    first_metal = metal_nodes[0].get("id") if metal_nodes else None
+    if not first_metal or workers[0].get("node_id") != first_metal:
+        raise ValueError("worker timing does not identify the first Metal rank")
+    wi = c.get("worker_info") if isinstance(c.get("worker_info"), dict) else {}
+    run_cfg = mt.get("run_config") if isinstance(mt.get("run_config"), dict) else {}
+    if c.get("concurrency") != 1 or mt.get("schedule_family") != c.get("schedule_family"):
+        raise ValueError("inconsistent C=1 schedule")
+
+    def number(row, k, *, zero=False):
+        v = _f(row.get(k))
+        if v is None or v < 0 or (not zero and v == 0):
+            raise ValueError(f"invalid {k}")
+        return v
+
+    def count(k, *, zero=False):
+        if type(c.get(k)) is not int:
+            raise ValueError(f"missing count {k}")
+        return number(c, k, zero=zero)
+
+    def match(row, k, v):
+        if not math.isclose(number(row, k, zero=True), v, rel_tol=1e-7, abs_tol=1e-6):
+            raise ValueError(f"{k} disagrees with native C=1")
+
+    family = c.get("schedule_family")
+    inclusive = False
+    bounds = {}
+    overlap_queue_us = 0.0
+    local = number(sa, "c1_coord_local_ms", zero=True)
+    if family == "staggered_2mb_cabi":
+        steps = count("window_calls")
+        pingpong = count("pingpong_calls", zero=True)
+        remote = count("total_layers") - count("local_layers", zero=True)
+        if remote != cfg["remote_layers"] or pingpong > steps or count("window_rows") < steps + pingpong:
+            raise ValueError("invalid remote layer or lane count")
+        calls = (steps + pingpong) * remote
+        gpu, wall, rtt = (number(c, k) / calls for k in ("us_mac_gpu", "us_mac_wall", "us_wire_rtt"))
+        scale = 1.0 / (steps * 1000)
+        pieces = {k: number(c, "us_" + k, zero=True) * scale
+                  for k in ("l0_to_k", "upper_total", "rtx_upper_only", "lm_head", "dspark")}
+        for name, interval in pieces.items():
+            match(sa, name + "_ms", interval)
+        outside = pieces["l0_to_k"] + pieces["lm_head"] + pieces["dspark"]
+        match(sa, "c1_coord_local_ms", outside + pieces["rtx_upper_only"])
+        match(sa, "c1_step_ms", number(c, "decode_window_s") * 1000 / steps)
+        match(sa, "pingpong_calls", pingpong)
+        match(sa, "avg_rows_per_window", count("window_rows") / steps)
+        match(workers[0], "avg_rows_per_window", count("window_rows") / (steps + pingpong))
+        accounted = outside + pieces["upper_total"]
+        if pieces["upper_total"] <= 0:
+            raise ValueError("missing upper-stage wall time")
+        # Single-Mac serial-queue provable GPU-busy overlap:
+        # Use (us_upper_total + us_lm_head) / calls as the conservative RPC
+        # envelope so engines that subtract hidden LM-head overlap from
+        # us_upper_total (e.g. DeepSeek-V4.1) can never over-credit. Fail closed
+        # on single-queue verification (run_config.worker_dual_queue is False),
+        # worker-reported avg_queue_wait_us > 0, and envelope consistency
+        # (gpu <= envelope, wall <= 2*envelope); if unmet, grant zero credit
+        # rather than rejecting raw-passing runs.
+        envelope_us = (number(c, "us_upper_total") + number(c, "us_lm_head", zero=True)) / calls
+        qw_raw = wi.get("avg_queue_wait_us") if wi else None
+        if qw_raw is not None:
+            qw = _f(qw_raw)
+            if qw is None or qw < 0:
+                raise ValueError("invalid worker_info.avg_queue_wait_us")
+        else:
+            qw = None
+        if (len(metal_nodes) == 1 and pingpong > 0
+                and qw is not None and qw > 0
+                and run_cfg.get("worker_dual_queue") is False
+                and gpu <= envelope_us * 1.001
+                and wall <= 2.0 * envelope_us * 1.001):
+            provable_busy_overlap = max(0.0, wall + gpu - 2.0 * envelope_us)
+            max_sibling_gpu = gpu * (2.0 * pingpong / (steps + pingpong))
+            overlap_queue_us = min(provable_busy_overlap, max(0.0, wall - gpu), max_sibling_gpu, qw)
+    elif family in ("two_lane_intra_layer", "serial"):
+        remote = count("remote_layers")
+        if remote != cfg["remote_layers"]:
+            raise ValueError("inconsistent remote layer count")
+        inclusive = "calls" in c and "rpc_calls" not in c
+        if inclusive:
+            # Qwen4 includes prompt RPCs. Both its reported interval and its
+            # residual are request-wide, so the additive check is appropriate.
+            calls = count("calls")
+            gpu = number(c, "avg_mac_gpu_us")
+            wall = number(c, "avg_mac_wall_us")
+            rtt = wall + number(c, "avg_net_us")
+            match(workers[0], "avg_rows_per_window", count("rows") / calls)
+            prompts = mt.get("c1")
+            rows = prompts.get("prompts") if isinstance(prompts, dict) else None
+            if not isinstance(rows, dict) or not rows or not all(isinstance(row, dict) for row in rows.values()):
+                raise ValueError("missing per-request wall measurements")
+            seconds = sum(number(row, "wall_s") for row in rows.values())
+            exposed_us = rtt
+        else:
+            calls = count("decode_rpc_calls")
+            gpu, wall, rtt = (number(c, k) for k in
+                              ("avg_decode_mac_gpu_us", "avg_decode_mac_wall_us", "avg_decode_wire_rtt_us"))
+            prefill = count("prefill_rpc_calls", zero=True)
+            if count("rpc_calls") != prefill + calls or count("rpc_rows") < prefill + calls:
+                raise ValueError("inconsistent RPC totals")
+            if "decode_rpc_rows" in c:
+                if count("decode_rpc_rows") + prefill > count("rpc_rows"):
+                    raise ValueError("inconsistent decode rows")
+                match(workers[0], "avg_rows_per_window", count("decode_rpc_rows") / calls)
+            elif c.get("prefill_rpc_calls") == 0:
+                match(workers[0], "avg_rows_per_window", count("rpc_rows") / calls)
+            elif workers[0].get("avg_rows_per_window") is not None:
+                raise ValueError("decode row count unavailable")
+            else:
+                bins = minimum_decode_histogram(c)
+                bounds["min_decode_rows_per_rpc"] = sum(width * n for width, n in bins) / calls
+                match(workers[0], "all_rpc_rows_mean", c["rpc_rows"] / c["rpc_calls"])
+            blocked = number(c, "avg_decode_recv_blocked_us", zero=True) if "avg_decode_recv_blocked_us" in c else 0.
+            if blocked > rtt * 1.001:
+                raise ValueError("blocked receive exceeds RPC time")
+            exposed_us = blocked or rtt
+            seconds = number(c, "decode_window_s")
+        steps = calls / remote
+        scale = 1.0 / (steps * 1000)
+        match(sa, "c1_step_ms", seconds * 1000 / steps)
+        accounted = local + exposed_us * calls * scale
+        match(sa, "c1_coord_local_ms", seconds * 1000 / steps - exposed_us * calls * scale)
+    else:
+        raise ValueError("unknown schedule")
+    if not (0 < gpu <= wall * 1.05 and 0 < wall < rtt):
+        raise ValueError("inconsistent service interval")
+    if workers[0].get("avg_rows_per_window") is not None and number(workers[0], "avg_rows_per_window") < 1:
+        raise ValueError("fewer than one row per RPC")
+    match(bd, "rpc_count", calls)
+    for key, v in (("remote_rpc_ms", rtt), ("worker_gpu_ms", gpu), ("worker_wall_ms", wall),
+                   ("wire_net_ms", rtt - wall), ("wire_host_ms", rtt - gpu)):
+        if key == "wire_host_ms" and v < 0 and key not in sa:
+            continue  # Encoder stamps may exceed endpoint wall within the declared timing tolerance.
+        match(sa, key, v * calls * scale)
+    if not inclusive:
+        match(sa, "tokens_per_step", count("total_decode_tokens") / steps)
+    for key, v in (("avg_gpu_us", gpu), ("avg_wall_us", wall), ("avg_rtt_us", rtt)):
+        match(workers[0], key, v)
+    for key, v in (("avg_mac_gpu_us", gpu), ("avg_mac_wall_us", wall),
+                   ("avg_wire_rtt_us", rtt), ("avg_net_us", rtt - wall)):
+        match(bd, key, v)
+    if "hop_overhead_us" in bd:
+        match(bd, "hop_overhead_us", max(0.0, wall - gpu))
+    # Fail-closed line-rate payload serialization delta beyond the 1-row BF16 echo.
+    # Only granted when native decode row width > 1 and metrics.wire payload/link
+    # geometry strictly matches topology.model + the first Metal peer link.
+    rows_for_payload = None
+    if workers[0].get("avg_rows_per_window") is not None:
+        rows_for_payload = number(workers[0], "avg_rows_per_window")
+    elif "min_decode_rows_per_rpc" in bounds:
+        rows_for_payload = bounds["min_decode_rows_per_rpc"]
+    payload_extra_us = 0.0
+    wire_obj = mt.get("wire") if isinstance(mt.get("wire"), dict) else None
+    model_obj = topo.get("model") if isinstance(topo, dict) and isinstance(topo.get("model"), dict) else None
+    links_obj = topo.get("links") if isinstance(topo, dict) and isinstance(topo.get("links"), list) else None
+    if rows_for_payload is not None and rows_for_payload > 1.0 and wire_obj and model_obj and links_obj:
+        w_req = wire_obj.get("request_bytes")
+        w_resp = wire_obj.get("response_bytes")
+        m_req = model_obj.get("wire_req_bytes")
+        m_resp = model_obj.get("wire_resp_bytes")
+        w_gbps = _f(wire_obj.get("link_gbps"))
+        own_link = next(
+            (lk for lk in links_obj if isinstance(lk, dict)
+             and (lk.get("to") == first_metal or lk.get("from") == first_metal)),
+            None,
+        )
+        l_gbps = _f(own_link.get("link_gbps")) if isinstance(own_link, dict) else None
+        if (type(w_req) is int and type(w_resp) is int and type(m_req) is int and type(m_resp) is int
+                and 0 < w_req == m_req <= 65536 and 0 < w_resp == m_resp <= 65536
+                and w_gbps is not None and l_gbps is not None and w_gbps >= 1.0
+                and math.isclose(w_gbps, l_gbps, rel_tol=1e-6, abs_tol=1e-6)):
+            payload_extra_us = (rows_for_payload - 1.0) * (w_req + w_resp) * 8.0 / (w_gbps * 1e9) * 1e6
+    return {"wire_us": rtt - wall, "combined_us": max(0.0, rtt - gpu),
+            "endpoint_us": max(0.0, wall - gpu), "overlap_queue_us": overlap_queue_us,
+            "payload_extra_us": payload_extra_us,
+            "accounted_ms": accounted, **bounds}
+
+
+def rpc_budget(timing: dict[str, float], echo_us: float) -> tuple[dict[str, Any], list[str], str | None]:
+    """Apply the two native limits to raw intervals before rounding for display."""
+    echo = _f(echo_us)
+    if echo is None or echo <= 0:
+        raise ValueError("missing positive BF16 row echo")
+    payload_extra = _f(timing.get("payload_extra_us")) if "payload_extra_us" in timing else 0.0
+    if payload_extra is None or payload_extra < 0 or not math.isfinite(payload_extra):
+        raise ValueError("invalid payload_extra_us")
+    effective_echo = echo + payload_extra
+    network = timing["wire_us"]
+    overlap = _f(timing.get("overlap_queue_us")) if "overlap_queue_us" in timing else 0.0
+    if overlap is None or overlap < 0 or not math.isfinite(overlap):
+        raise ValueError("invalid overlap_queue_us")
+    raw_combined = timing["combined_us"]
+    combined = max(0.0, raw_combined - overlap)
+    endpoint = timing["endpoint_us"]
+    network_limit = HARD_WIRE_COALESCE_MAX * effective_echo
+    total_limit = WORKER_INVESTIGATE_US + network_limit
+    if not all(math.isfinite(x) for x in (network_limit, total_limit, network / effective_echo, combined / effective_echo)):
+        raise ValueError("unrepresentable RPC interval")
+    failures = []
+    if network > network_limit:
+        failures.append(f"wire_coalescing_ratio: {network:.6f} us exceeds {network_limit:.6f} us")
+    if combined > total_limit:
+        failures.append(f"combined_residual_us: {combined:.6f} us exceeds {total_limit:.6f} us")
+    review = endpoint > WORKER_INVESTIGATE_US
+    fields = dict(
+        wire_basis="rpc_minus_endpoint", transport_residual_us=round(network, 6),
+        wire_coalescing_ratio=round(network / effective_echo, 3), transport_limit_us=round(network_limit, 6),
+        endpoint_non_gpu_us=round(endpoint, 6), worker_host_us=round(endpoint, 2),
+        combined_residual_us=round(combined, 6), combined_ratio=round(combined / effective_echo, 6),
+        combined_limit_us=round(total_limit, 6), accounted_step_ms=round(timing["accounted_ms"], 6),
+        hop_latency_us=round(endpoint, 2), hop_latency_status="investigate" if review else
+        ("warn" if endpoint > WORKER_ADVISORY_US else "pass"),
+    )
+    if payload_extra > 0:
+        fields["payload_extra_us"] = round(payload_extra, 6)
+    if overlap > 0:
+        fields["overlap_queue_us"] = round(overlap, 6)
+        fields["raw_combined_residual_us"] = round(raw_combined, 6)
+    warning = (f"hop_latency: investigate {endpoint:.6f} us outside the GPU interval "
+               f"(threshold {WORKER_INVESTIGATE_US:g} us)") if review else None
+    return fields, failures, warning
+
+
+def concurrency_windows(run: dict[str, Any]) -> tuple[dict, list[str]]:
+    """Recompute both throughput ratios from the primary schema-2 streams."""
+    from bench.regression_budget import certified_stream_counts
+
+    def require(condition, reason):
+        if not condition:
+            raise ValueError(reason)
+
+    def positive(row, key):
+        value = _f(row[key])
+        require(value is not None and value > 0, f"invalid {key}")
+        return value
+
+    def rate(row, key, tokens, seconds, rounding):
+        # The writer rounds rates to two decimal places, elapsed time to four.
+        reported = positive(row, key)
+        actual = tokens / seconds
+        require(math.isfinite(actual) and actual > 0 and abs(reported * seconds - tokens)
+                <= .005001 * (seconds + rounding) + reported * rounding, f"inconsistent {key}")
+        return actual
+
+    try:
+        mt = run["metrics"]
+        c1, stats = mt["c1"], mt["concurrency_stats"]
+        rows = mt["concurrency"]
+        require(isinstance(rows, list) and isinstance(c1["prompts"], dict), "invalid workload")
+        counts = certified_stream_counts(dict(c1=c1, concurrency=rows, context={}))
+        require({1, 2, 4, 8} <= counts.keys(), "missing required C=1/2/4/8 window")
+        require(set(stats) == {f"c{c}" for c in counts}, "inconsistent telemetry roster")
+        bd = mt.get("breakdown", {})
+        anatomy = bd.get("step_anatomy", {})
+        # A busy lane in a measured interval also establishes ping-pong.
+        pingpong = bool(run.get("config", {}).get("pingpong") or anatomy.get("pingpong_min_rows")
+                        or anatomy.get("c8_pingpong_calls")
+                        or any(s.get("pingpong") or s.get("pingpong_calls")
+                               for s in (anatomy, mt.get("afd_stats", {}), bd.get("afd_stats", {}), *stats.values())))
+        wall = decode = 0.0
+        for prompt in c1["prompts"].values():
+            elapsed = positive(prompt, "wall_s")
+            first = positive(prompt, "ttft_s")
+            span = positive(prompt, "decode_s")
+            require(prompt["completion_tokens"] > 1 and abs(elapsed - first - span) <= .000151,
+                    "inconsistent C=1 prompt duration")
+            wall += elapsed
+            decode += span
+        out, generated = counts[1]
+        require(math.isfinite(wall) and math.isfinite(decode) and wall > decode > 0, "invalid total duration")
+        single_wall = out / wall
+        require(math.isfinite(single_wall) and single_wall > 0, "invalid end-to-end rate")
+        single_decode = rate(c1, "pooled_tok_s", generated, decode, 0)
+        result = {"c1": dict(wall_tok_s=round(single_wall, 6), decode_tok_s=round(single_decode, 6))}
+        failures = []
+
+        def check_stats(c, duration, reported):
+            snap = stats[f"c{c}"]
+            tokens, after_first = counts[c]
+            require(type(snap["concurrency"]) is int and snap["concurrency"] == c
+                    and snap["delta_valid"] is True
+                    and abs(positive(snap, "decode_window_s") - duration) < .000051
+                    and positive(snap, "agg_tok_s") == reported
+                    and type(snap["total_out_tokens"]) is int and snap["total_out_tokens"] == tokens
+                    and type(snap["total_decode_tokens"]) is int and snap["total_decode_tokens"] == after_first,
+                    f"C={c} telemetry disagrees with the request window")
+
+        check_stats(1, decode, c1["pooled_tok_s"])
+        for row in rows:
+            c = row["concurrency"]
+            tokens, after_first = counts[c]
+            require(row["agg_method"] == "wall" and type(row["succeeded"]) is int and row["succeeded"] == c
+                    and type(row["total_out_tokens"]) is int and type(row["total_decode_tokens"]) is int
+                    and after_first == tokens - c and positive(row, "agg_wall_tok_s") == row["agg_tok_s"],
+                    f"inconsistent C={c} batch")
+            seconds = positive(row, "wall_s")
+            span = positive(row, "decode_window_s")
+            require(span <= seconds, f"inverted C={c} clocks")
+            check_stats(c, span, row["agg_tok_s"])
+            all_rate = rate(row, "agg_tok_s", tokens, seconds, .00005)
+            dec_rate = rate(row, "agg_decode_span_tok_s", after_first, span, .00005)
+            floor = 1.0 if c == 8 or (c == 2 and pingpong) else .99 if c == 4 else None
+            point = result[f"c{c}"] = dict(min_ratio=floor)
+            for key, value, single in (("wall", all_rate, single_wall), ("decode", dec_rate, single_decode)):
+                multiple = value / single
+                require(math.isfinite(multiple) and multiple > 0, "invalid scaling ratio")
+                point[key + "_tok_s"] = round(value, 6)
+                point[key + "_ratio"] = round(multiple, 6)
+                if floor is not None and value < single * floor:
+                    failures.append(f"concurrency_scaling: C={c} {key} {value:.6f} vs C=1 {single:.6f} "
+                                    f"({multiple:.9f}x below {floor:.2f}x)")
+        return result, failures
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
+        return {}, [f"concurrency_scaling: invalid paired windows ({exc})"]
+
+
+def check_concurrency_windows(run, verify_stored=True):
+    result, failures = concurrency_windows(run)
+    if verify_stored and result:
+        roofline = run["metrics"].get("roofline")
+        stored = roofline.get("scaling") if isinstance(roofline, dict) else None
+        if (not isinstance(stored, dict)
+                or json.dumps(result, sort_keys=True) != json.dumps(stored, sort_keys=True)):
+            failures.append("concurrency_scaling: missing or stale paired scaling report")
+    return result, failures
+
+
+def _check_rpc_budget(mt, timing, hard_fails, soft_warns):
+    rf = mt.get("roofline")
+    try:
+        floors = rf["empirical_floors"]
+        reported = rf["pathologies"]
+        wire = mt["wire"]
+        echo = _f(wire["wire_bf16_echo_us"])
+        if (echo is None or echo != _f(floors["wire_bf16_echo_us"]) or wire.get("source") != "measured"
+                or wire.get("statistic") != "median" or type(wire.get("echo_pairs")) is not int
+                or wire["echo_pairs"] < 4096 or not isinstance(reported, dict)):
+            raise ValueError("invalid or inconsistent measured echo")
+        fields, failures, warning = rpc_budget(timing, echo)
+        hard_fails.extend(failures)
+        if ("wire_coalescing_ratio" in floors and
+                _f(floors["wire_coalescing_ratio"]) != fields["wire_coalescing_ratio"]):
+            hard_fails.append("rpc_timing: conflicting wire ratio in empirical floors")
+        for key, expected in fields.items():
+            actual = reported.get(key)
+            if actual != expected or (isinstance(expected, float) and _f(actual) is None):
+                hard_fails.append(f"rpc_timing: missing or inconsistent {key}")
+        if warning:
+            soft_warns.append(warning)
+            if rf.get("status") not in ("warn", "fail"):
+                hard_fails.append("hop_latency: worker investigation missing from status")
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        hard_fails.append(f"rpc_timing: {exc}")
+
+
+def _check_breakdown_and_step_anatomy(
+    run: dict[str, Any],
     *,
     mode: str,
     waived: dict[str, float],
     hard_fails: list[str],
     soft_warns: list[str],
 ) -> None:
-    """Fail closed when `metrics.breakdown` or `step_anatomy` is missing or arithmetically impossible."""
+    """Reject missing or impossible component intervals."""
+    mt = run.get("metrics") if isinstance(run.get("metrics"), dict) else {}
+    timing = None
+    if mode == "hybrid":
+        try:
+            timing = native_rpc_intervals(run)
+            if timing:
+                _check_rpc_budget(mt, timing, hard_fails, soft_warns)
+        except ValueError as exc:
+            hard_fails.append(f"step_anatomy: {exc}")
     bd = mt.get("breakdown")
     if not isinstance(bd, dict) or not bd:
         hard_fails.append("breakdown: missing required non-empty metrics.breakdown timing object")
@@ -1017,10 +2055,10 @@ def _check_breakdown_and_step_anatomy(
     if gpu_ms is not None and rpc_ms is not None and rpc_ms >= 0.0 and gpu_ms > rpc_ms * 1.05:
         hard_fails.append(f"step_anatomy: gpu_ms={gpu_ms:.2f} > rpc_ms={rpc_ms:.2f} * 1.05")
     if c1_step_ms is not None and c1_step_ms > 0.0 and loc_ms is not None and rpc_ms is not None:
-        comp_sum = loc_ms + rpc_ms
+        comp_sum = timing["accounted_ms"] if timing else loc_ms + rpc_ms
         if comp_sum > 0.0 and abs(comp_sum - c1_step_ms) / c1_step_ms > 0.20:
             soft_warns.append(
-                f"step_anatomy: local({loc_ms:.2f}) + rpc({rpc_ms:.2f}) = {comp_sum:.2f} ms diverges >20% from c1_step_ms={c1_step_ms:.2f} ms"
+                f"step_anatomy: accounted time {comp_sum:.2f} ms diverges >20% from c1_step_ms={c1_step_ms:.2f} ms"
             )
 
 
@@ -1288,6 +2326,13 @@ def validate_receipt_data(
             "failing_gates": ["schema"],
             "warning_gates": [],
         }
+
+    try:
+        data = unpack(data)
+    except ValueError as exc:
+        return {"name": name, "id": data.get("id"), "mode": mode, "anchor": True, "ok": False,
+                "exit_code": 1, "hard_fails": [f"invalid_json: {exc}"], "soft_warns": [], "waivers": [],
+                "failing_gates": ["invalid_json"], "warning_gates": []}
 
     # Resolve hybrid vs standalone mode
     rig_raw = data.get("rig") if isinstance(data.get("rig"), dict) else {}
@@ -1811,6 +2856,11 @@ def validate_receipt_data(
         if section in mt and mt[section] is not None:
             _scan_parity(mt[section], f"metrics.{section}", hard_fails)
 
+    if data.get("fingerprint_schema") == 2:
+        from bench.regression_budget import parity_proof
+
+        hard_fails.extend(f"parity_integrity: {msg}" for msg in parity_proof(mt))
+
     # 5b. Cross-check C=1 prompt & copy-rewrite SHAs against parity.undrafted_shas when exact_vs_undrafted
     if "undrafted_shas" in par and (pstatus == "exact" or par.get("exact_vs_undrafted") is True):
         undrafted_shas = par.get("undrafted_shas")
@@ -1858,6 +2908,10 @@ def validate_receipt_data(
                         hard_fails.append(
                             f"parity_integrity: copy_rewrite SHA ({rw_sha}) != metrics.parity.undrafted_shas['{rw_key}'] ({rw_ref})"
                         )
+
+    # 5b2. Optional metrics.fidelity schema validation (sibling to metrics.parity; never touches _scan_parity)
+    if "fidelity" in mt and mt.get("fidelity") is not None:
+        _validate_fidelity(mt.get("fidelity"), hard_fails)
 
     # 5c. Unified Context Accessor & Non-waivable Fast Context Policy
     ctx_entries, ctx_errs = extract_context_rows(mt)
@@ -2020,7 +3074,10 @@ def validate_receipt_data(
                     )
 
     # Fail-closed breakdown & step_anatomy
-    _check_breakdown_and_step_anatomy(mt, mode=resolved_mode, waived=waived, hard_fails=hard_fails, soft_warns=soft_warns)
+    _check_breakdown_and_step_anatomy(data, mode=resolved_mode, waived=waived, hard_fails=hard_fails, soft_warns=soft_warns)
+
+    # Optional v2 telemetry & per-C concurrency_stats schema checks (fail-closed when present)
+    _check_telemetry_v2_and_concurrency_stats(mt, mode=resolved_mode, hard_fails=hard_fails, root_data=data)
 
     # Fail-closed drafter_net (legacy + Qwen4 + standalone + opt_in_drafter)
     _check_drafter_net(data, waived=waived, hard_fails=hard_fails, soft_warns=soft_warns)
@@ -2050,10 +3107,39 @@ def validate_receipt_data(
     elif dvfs is not None:
         if dvfs <= 0.0:
             hard_fails.append(f"dvfs_droop_ratio: must be finite > 0 (got {dvfs!r})")
-        elif dvfs > HARD_DVFS_DROOP_MAX:
-            gap = dvfs / HARD_DVFS_DROOP_MAX
-            if not _waiver_covers(waived, ("dvfs_droop_ratio",), gap_ratio=gap):
-                hard_fails.append(f"dvfs_droop_ratio: {dvfs:.2f}x > {HARD_DVFS_DROOP_MAX}x (gap={gap:.2f}x)")
+        else:
+            dvfs_block_ratios = (
+                (floors.get("dvfs") or {}).get("guarded_block_ratios")
+                if isinstance(floors, dict) and isinstance(floors.get("dvfs"), dict)
+                else None
+            )
+            worst_block = (
+                max(float(x) for x in dvfs_block_ratios)
+                if isinstance(dvfs_block_ratios, list)
+                and len(dvfs_block_ratios) == 2
+                and all(
+                    isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+                    for x in dvfs_block_ratios
+                )
+                else None
+            )
+            if dvfs > HARD_DVFS_DROOP_MAX:
+                gap = dvfs / HARD_DVFS_DROOP_MAX
+                if data.get("fingerprint_schema") == 2:
+                    # The lab release check binds the warning to the raw attempts,
+                    # the receipt hash, and the published explanation.
+                    soft_warns.append(f"dvfs_droop_ratio: investigate {dvfs:.4f}x after a 20 ms gap (limit {HARD_DVFS_DROOP_MAX}x)")
+                    if rf.get("status") not in ("warn", "fail"):
+                        hard_fails.append("dvfs_droop_ratio: the investigation must be visible in the roofline status")
+                elif not _waiver_covers(waived, ("dvfs_droop_ratio",), gap_ratio=gap):
+                    hard_fails.append(f"dvfs_droop_ratio: {dvfs:.2f}x > {HARD_DVFS_DROOP_MAX}x (gap={gap:.2f}x)")
+            elif data.get("fingerprint_schema") == 2 and worst_block is not None and worst_block > HARD_DVFS_DROOP_MAX:
+                soft_warns.append(
+                    f"dvfs_droop_ratio: investigate block droop {worst_block:.4f}x after a 20 ms gap "
+                    f"(pooled {dvfs:.4f}x, limit {HARD_DVFS_DROOP_MAX}x)"
+                )
+                if rf.get("status") not in ("warn", "fail"):
+                    hard_fails.append("dvfs_droop_ratio: the investigation must be visible in the roofline status")
 
     wcr, wcr_present = _first_numeric([
         (floors, "wire_coalescing_ratio", "metrics.roofline.empirical_floors.wire_coalescing_ratio"),
@@ -2157,7 +3243,10 @@ def validate_receipt_data(
 
     # Concurrency scaling sanity (fail closed on malformed rows or missing scaling pairs!)
     conc_rows = mt.get("concurrency")
-    if not isinstance(conc_rows, list) or not conc_rows:
+    if data.get("fingerprint_schema") == 2:
+        _, scaling_failures = check_concurrency_windows(data)
+        hard_fails.extend(scaling_failures)
+    elif not isinstance(conc_rows, list) or not conc_rows:
         hard_fails.append("concurrency_scaling: missing required non-empty metrics.concurrency list")
     else:
         by_c: dict[int, float] = {}
@@ -2361,6 +3450,20 @@ def _resolve_file_repo_context(fp: Path) -> tuple[str, str | None, Path | None]:
     return str(rp), None, None
 
 
+def _matches_exact_disk_case(root: Path, rel_path: str) -> bool:
+    """Return True iff every component of rel_path matches the exact on-disk directory entry spelling."""
+    cur = root
+    for part in Path(rel_path).parts:
+        try:
+            entries = os.listdir(cur)
+        except OSError:
+            return False
+        if part not in entries:
+            return False
+        cur = cur / part
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Tier 0 fail-closed validator for HybridAFD benchmark receipts & standalone baselines"
@@ -2387,9 +3490,30 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit deterministic summary of failing receipts grouped by gate",
     )
+    ap.add_argument("--certified-engine", metavar="SHA",
+                    help="Require schema 2, full parity evidence, and this exact 40-hex engine commit")
+    ap.add_argument("--allow-equivalent-engine", action="append", default=[], metavar="SHA",
+                    help="Additional 40-hex ancestor engine commit proven fingerprint-equivalent to --certified-engine (repeatable)")
+    ap.add_argument("--regression-exempt-new", action="append", default=[], metavar="REL_PATH",
+                    help="Skip comparison only for this new, explicitly non-anchor receipt (repeatable)")
+    ap.add_argument("--regression-base", metavar="REF",
+                    help="Compare measured C=1, C=8, TTFT and memory to matching receipts at a Git revision")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON summary")
     args = ap.parse_args(argv)
 
+    if args.certified_engine is not None and not re.fullmatch(r"[0-9a-f]{40}", args.certified_engine):
+        ap.error("--certified-engine requires a full 40-hex Git commit")
+    equiv_engines = set(args.allow_equivalent_engine)
+    if equiv_engines and not args.certified_engine:
+        ap.error("--allow-equivalent-engine requires --certified-engine")
+    if any(not re.fullmatch(r"[0-9a-f]{40}", s) for s in equiv_engines):
+        ap.error("--allow-equivalent-engine requires a full 40-hex Git commit")
+    exemptions = set(args.regression_exempt_new)
+    if exemptions and not args.regression_base:
+        ap.error("--regression-exempt-new requires --regression-base")
+    if any(not re.fullmatch(r"benchmarks/(receipts|baselines)/[A-Za-z0-9_.-]+\.json", path)
+           for path in exemptions):
+        ap.error("--regression-exempt-new requires a canonical repository-relative receipt path")
     targets = list(args.paths)
     if not targets:
         if args.include_baselines:
@@ -2407,7 +3531,35 @@ def main(argv: list[str] | None = None) -> int:
         print("[FAIL] No receipt JSON files found", file=sys.stderr)
         return 1
 
+    regression_sha = None
+    if args.regression_base is not None:
+        from bench import regression_budget
+
+        try:
+            regression_sha = regression_budget.resolve_base(_REPO_ROOT, args.regression_base)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            error = {"ok": False, "exit_code": 1, "error": "Cannot resolve --regression-base to a Git commit"}
+            print(json.dumps(error) if args.as_json else error["error"])
+            return 1
+
+    historical_folded: set[str] = set()
+    if exemptions:
+        # A missing blob or failed Git command is never evidence that a path is new.
+        # Compare casefolded paths across the full tree so case-variant paths on
+        # case-insensitive filesystems (e.g. macOS APFS) cannot spoof a historical file.
+        try:
+            raw_tree = subprocess.check_output(
+                ["git", "ls-tree", "-r", "--name-only", "-z", regression_sha],
+                cwd=_REPO_ROOT, text=True, stderr=subprocess.PIPE,
+            ).split("\0")
+            historical_folded = {p.casefold() for p in raw_tree if p}
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            message = "regression_budget: cannot verify new paths against regression base"
+            print(json.dumps({"ok": False, "exit_code": 1, "error": message}) if args.as_json else message)
+            return 1
+
     results: list[dict[str, Any]] = []
+    fp_collection_records: list[tuple[str, dict[str, Any], int, Path]] = []
     for fp in files:
         rel_disp, rel_in_root, effective_root = _resolve_file_repo_context(fp)
         try:
@@ -2433,6 +3585,7 @@ def main(argv: list[str] | None = None) -> int:
                 parse_constant=_reject_json_constant,
                 object_pairs_hook=_reject_duplicate_keys,
             )
+            data = unpack(data)
         except (json.JSONDecodeError, ValueError) as exc:
             results.append({
                 "name": rel_disp,
@@ -2456,12 +3609,83 @@ def main(argv: list[str] | None = None) -> int:
             rel_path=rel_in_root,
             repo_root=effective_root,
         )
+        if args.certified_engine:
+            allowed_commits = {args.certified_engine} | equiv_engines
+            engine = data.get("engine") if isinstance(data, dict) else None
+            rec_commit = engine.get("commit") if isinstance(engine, dict) else None
+            if (not isinstance(engine, dict) or rec_commit not in allowed_commits
+                    or data.get("fingerprint_schema") != 2 or type(data.get("fingerprint_schema")) is not int):
+                res["hard_fails"].append("engine_identity: expected fingerprint_schema 2 and exact certified engine commit")
+            else:
+                res["hard_fails"].extend(certified_windows(data, res["mode"], rec_commit))
+            if res.get("waivers"):
+                res["hard_fails"].append("engine_identity: certification requires zero waivers")
+            if res["hard_fails"]:
+                res["ok"] = False
+                res["exit_code"] = 1
+                res["failing_gates"] = sorted({extract_gate_name(hf) for hf in res["hard_fails"]})
+        if regression_sha and rel_in_root in exemptions:
+            if (rel_in_root.casefold() in historical_folded
+                    or effective_root != _REPO_ROOT
+                    or not _matches_exact_disk_case(_REPO_ROOT, rel_in_root)
+                    or res["anchor"]
+                    or not isinstance(data, dict) or data.get("anchor") is not False):
+                res["hard_fails"].append(
+                    f"regression_budget: {rel_disp} must be a new, explicitly non-anchor receipt")
+                res["ok"] = False
+                res["exit_code"] = 1
+                res["failing_gates"] = sorted({extract_gate_name(hf) for hf in res["hard_fails"]})
+            else:
+                res["regression_exempt_new"] = True
+        elif regression_sha:
+            try:
+                text = regression_budget.reference_text(_REPO_ROOT, regression_sha, rel_in_root or "")
+                baseline = unpack(json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_keys))
+                evidence = {}
+                if data.get("fingerprint_schema") == 2 and baseline.get("engine", {}).get("version") == "0.3.0":
+                    from bench.launch_history import observed_launch, report_launch
+                    baseline, evidence = observed_launch(text, baseline)
+                report = regression_budget.compare(baseline, data)
+                if evidence:
+                    report_launch(report, evidence)
+            except (ValueError, OSError, ImportError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+                report = {"status": "fail", "hard_failures": [f"unreadable reference for {rel_disp}: {exc}"],
+                          "investigations": [], "comparisons": [], "unavailable": []}
+            res["regression_budget"] = {"base_sha": regression_sha, **report}
+            for reason in report["hard_failures"]:
+                res["hard_fails"].append(f"regression_budget: {reason}")
+            for delta in report["investigations"]:
+                res["soft_warns"].append(
+                    f"regression_budget: investigate {delta['run']}.{delta['metric']} "
+                    f"{delta['regression_percent']}% regression (limit {delta['limit_percent']}%)")
+            if report["hard_failures"]:
+                res["ok"] = False
+                res["exit_code"] = 1
+            for gap in report["unavailable"]:
+                res["soft_warns"].append(f"regression_budget: incomplete comparison: {gap}")
+            if (report["investigations"] or report["unavailable"]) and res["ok"]:
+                res["exit_code"] = 2
+            res["failing_gates"] = sorted({extract_gate_name(hf) for hf in res["hard_fails"]})
+            res["warning_gates"] = sorted({extract_gate_name(sw) for sw in res["soft_warns"]})
+        res_idx = len(results)
+        results.append(res)
         if args.check_fingerprints and isinstance(data, dict):
+            fp_collection_records.append((rel_in_root or fp.name, data, res_idx, effective_root or _REPO_ROOT))
+
+    # Apply fingerprint verification via canonical verify_receipt_collection() for multi-file batches
+    # (so uncleared Class E fails closed with exit 1 instead of soft exit 2), while keeping single-file
+    # invocations reporting advisory exit 2 for performance_only_drift.
+    if args.check_fingerprints and fp_collection_records:
+        from tools.affected_benchmarks import verify_receipt_collection
+
+        if len(fp_collection_records) == 1:
+            rec_rel, rec_data, res_idx, eff_root = fp_collection_records[0]
+            res = results[res_idx]
             fp_ver = verify_receipt_fingerprint(
-                data,
-                repo_root=effective_root or _REPO_ROOT,
-                filename=fp.name,
-                receipt_rel=rel_in_root or "",
+                rec_data,
+                repo_root=eff_root,
+                filename=Path(rec_rel).name,
+                receipt_rel=rec_rel,
             )
             if fp_ver.get("status") == "performance_only_drift":
                 res["soft_warns"].append(
@@ -2480,7 +3704,43 @@ def main(argv: list[str] | None = None) -> int:
                 res["ok"] = False
                 res["exit_code"] = 1
                 res["failing_gates"] = sorted({extract_gate_name(hf) for hf in res["hard_fails"]})
-        results.append(res)
+        else:
+            # Group by repo_root for collection-level Class E clearance
+            by_root: dict[Path, list[tuple[str, dict[str, Any], int]]] = {}
+            for rec_rel, rec_data, res_idx, eff_root in fp_collection_records:
+                by_root.setdefault(eff_root, []).append((rec_rel, rec_data, res_idx))
+            for eff_root, group in by_root.items():
+                col = verify_receipt_collection(
+                    [(r, d) for r, d, _ in group],
+                    repo_root=eff_root,
+                )
+                idx_by_rel = {r.strip().replace("\\", "/").lstrip("./"): idx for r, _, idx in group}
+                for citem in col.get("cleared_perf_drift") or []:
+                    idx = idx_by_rel.get(citem["path"])
+                    if idx is None:
+                        continue
+                    res = results[idx]
+                    res["soft_warns"].append(
+                        f"kernel_fingerprint_perf_drift: Class E cleared by {citem.get('cleared_by')} "
+                        f"({citem.get('error') or 'performance_only_drift'})"
+                    )
+                    if res["ok"]:
+                        res["exit_code"] = 2
+                    res["warning_gates"] = sorted({extract_gate_name(sw) for sw in res["soft_warns"]})
+                for citem in (col.get("blocking_perf_drift") or []) + (col.get("hard_failures") or []):
+                    idx = idx_by_rel.get(citem["path"])
+                    if idx is None:
+                        continue
+                    res = results[idx]
+                    gate_prefix = (
+                        "numerics_fingerprint"
+                        if citem.get("status") == "numerics_drift"
+                        else "kernel_fingerprint"
+                    )
+                    res["hard_fails"].append(f"{gate_prefix}: {citem.get('error') or citem.get('status')}")
+                    res["ok"] = False
+                    res["exit_code"] = 1
+                    res["failing_gates"] = sorted({extract_gate_name(hf) for hf in res["hard_fails"]})
 
     failed = [r for r in results if not r["ok"]]
     warned = [r for r in results if r["ok"] and r["soft_warns"]]
@@ -2508,6 +3768,19 @@ def main(argv: list[str] | None = None) -> int:
             "warnings_by_gate": warnings_by_gate,
             "results": results,
         }
+        if regression_sha:
+            budgets = [result["regression_budget"] for result in results if "regression_budget" in result]
+            exempt_new = sorted(r["name"] for r in results if r.get("regression_exempt_new"))
+            payload["regression_budget"] = {
+                "base_sha": regression_sha, "profiles": len(budgets), "exempt_new": exempt_new,
+                "unreadable": len(results) - len(budgets) - len(exempt_new),
+                **{key: sum(len(r[key]) for r in budgets)
+                   for key in ("comparisons", "investigations", "hard_failures", "unavailable")},
+            }
+            summary = payload["regression_budget"]
+            summary["requires_review"] = bool(summary["investigations"] or summary["unavailable"])
+            if summary["requires_review"] or summary["unreadable"]:
+                payload["ok"] = False
         print(json.dumps(payload, indent=2))
     else:
         for r in results:
@@ -2515,6 +3788,11 @@ def main(argv: list[str] | None = None) -> int:
             meta = f"mode={r['mode']}, anchor={'yes' if r['anchor'] else 'no'}"
             w_str = f", warns={len(r['soft_warns'])}, waivers={len(r['waivers'])}" if (r["soft_warns"] or r["waivers"]) else ""
             print(f"[{tag}] {r['name']} ({meta}{w_str})")
+            if "regression_budget" in r:
+                report = r["regression_budget"]
+                print(f"  Budget {report['status']} against {regression_sha} ({len(report['comparisons'])} metrics)")
+                for msg in report["unavailable"]:
+                    print(f"  [UNAVAILABLE] {msg}")
             for hf in r["hard_fails"]:
                 print(f"  [HARD FAIL] {hf}")
             for sw in r["soft_warns"]:

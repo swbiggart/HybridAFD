@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure offline hardware planner & split calculator (`./hybridafd plan`).
 
-Zero SSH, zero network calls. Computes exact GPU VRAM and Mac unified-memory
-layer splits using one unambiguous backbone layer cutoff (`--local-layers`),
-prints measured throughput ONLY when an exact committed receipt matches, and
-emits copy-paste commands for each machine.
+Resolve prefix, asymmetric, masked or standalone placements, then attach
+per-workload evidence and copyable role commands. No SSH or network calls.
 """
 from __future__ import annotations
 
@@ -13,10 +11,8 @@ import math
 import os
 import re
 import shutil
-import statistics
 import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from cli.catalog import (
@@ -63,9 +59,11 @@ except ImportError:  # v0.1.0 export without cli/horizon_tui.py
         return v
 from cli.palette import detect_color_mode, detect_theme_with_confidence
 from cli.ports import DEFAULT_WORKER_PORT
+from cli.plan_decision import PlanDecision, validate_request
+from cli.plan_evidence import preset_simulated, projected_axes, read_document
 from cli.afd_adapter import (
-    DIRECT_TB_USB4_IP_TOPOLOGIES,
-    MAC_SCRATCH_GIB,
+    DIRECT_TB_USB4_IP_TOPOLOGIES as DIRECT_TB_USB4_IP_TOPOLOGIES,
+    MAC_SCRATCH_GIB as MAC_SCRATCH_GIB,
     SINGLE_GPU_ONLY_SLUGS,
     SOLVER_PRIORS,
     AfdTopologyAdapter,
@@ -77,7 +75,7 @@ from cli.afd_adapter import (
     quality_tier_for_quant,
     resolve_mac_hop_overhead_us,
     schema_bridge,
-    usable_mac_wired_gib,
+    usable_mac_wired_gib as usable_mac_wired_gib,
 )
 
 PLAN_LINK_TOPOLOGIES: tuple[str, ...] = (
@@ -104,7 +102,8 @@ from fabrictune.solver import (  # noqa: E402
     TIER_ORDER,
     NoFeasibleCandidateError,
     score_goal,
-    select_best_sibling_quant,
+    compute_inputs_sha256,
+    select_sibling_pool,
     solve_placement,
 )
 
@@ -208,7 +207,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
         engram_offload="rtx_ram",
-        measured_tok_s=152.5,
+        measured_tok_s=155.5,
         measured_label="measured C=1 pooled (25G+ TB5 NIC + 4x TB5 RDMA EP=2, 2x sim-96 GB M5 Ultra 78G cap, K=22, Adaptive DSpark-7, Host-RAM Engram)",
         receipt="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
     ),
@@ -226,7 +225,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
         engram_offload="rtx_ram",
-        measured_tok_s=86.1,
+        measured_tok_s=85.3,
         measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 25G+ TB5 NIC, Adaptive DSpark-7, Host-RAM Engram)",
         receipt="benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
     ),
@@ -240,10 +239,10 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         mac_ram_gib=256.0,
         local_layers=17,
         context_tokens=33280,
-        slots=2,
+        slots=3,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=42.3,
+        measured_tok_s=55.8,
         measured_label="measured C=1 pooled (100 GbE, 6L MiniMax-M3-DSpark, exact BF16; 512 GB M5 Ultra sim-256 GB cap)",
         receipt="benchmarks/receipts/minimax_m3_nvfp4_1x6000_maxq_256g.json",
     ),
@@ -260,7 +259,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=2,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=77.8,
+        measured_tok_s=79.5,
         measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=40 + sim-96 GB M5 Ultra, 6L MiniMax-M3-DSpark, 100 GbE)",
         receipt="benchmarks/receipts/minimax_m3_nvfp4_2x6000_m5ultra96.json",
     ),
@@ -277,7 +276,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=4,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=114.0,
+        measured_tok_s=115.3,
         measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + sim-96 GB M5 Ultra (78 GiB cap, K=21, Native MTP, 25G+ TB5 NIC, C=1 pooled)",
         receipt="benchmarks/receipts/nemotron3_super_nvfp4_sim5090_m5ultra96.json",
     ),
@@ -295,7 +294,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=8,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=139.2,
+        measured_tok_s=141.5,
         measured_label="simulated 31.8 GiB/GPU VRAM cap on 2x RTX PRO 6000 + sim-96 GB M5 Ultra (asym-TP2 K0=33/K1=61, Native MTP, 25G+ TB5 NIC, C=1 pooled)",
         receipt="benchmarks/receipts/nemotron3_super_nvfp4_sim2x5090_m5ultra96.json",
     ),
@@ -310,7 +309,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=21,
         context_tokens=36864,
         slots=4,
-        measured_tok_s=98.1,
+        measured_tok_s=97.9,
         measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 + Real 48 GB M4 Pro (2.5 GbE, 14.5 GiB wired, K=21, MTP-1, Host-RAM PLE, C=1 pooled)",
         receipt="benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json",
         gpu_sku="nvidia_rtx_pro_6000_maxq",
@@ -331,7 +330,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         kv_pool_tokens=1130752,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=150.2,
+        measured_tok_s=154.9,
         measured_label="measured C=1 pooled (1x RTX PRO 6000 + sim-96 GB M5 Ultra, 78G cap, 12.2 GiB wired, 25G+ TB5 NIC, K=32, Growing Paged KV 4x 491K ctx, MTP-1)",
         receipt="benchmarks/receipts/qwen4_35b_bf16_1x6000_m5ultra_100gbe.json",
     ),
@@ -346,7 +345,9 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         local_layers=16,
         context_tokens=131072,
         slots=8,
-        measured_tok_s=33.5,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=36.8,
         measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=16 + 1x 512 GB M5 Ultra, 100 GbE, Ergo-dspark)",
         receipt="benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json",
     ),
@@ -362,8 +363,9 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         context_tokens=1048576,
         slots=8,
         mac_count=2,
-        link_topology="single_10gbe",
-        measured_tok_s=40.6,
+        link_topology="single_100gbe",
+        link_class="tb5_pcie_100gbe",
+        measured_tok_s=41.3,
         measured_label="measured C=1 pooled (2x RTX PRO 6000 TP=2 K=9 + 2x 512 GB M5 Ultra 4x TB5 RDMA EP=2, 100 GbE, 1M paged KV, Ergo-dspark)",
         receipt="benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json",
     ),
@@ -381,7 +383,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
         engram_offload="nvme",
-        measured_tok_s=47.0,
+        measured_tok_s=46.5,
         measured_label="measured C=1 pooled (SIM 1x RTX 5090 31.8G cap K=4 + sim-256 GB M5 Ultra, 100 GbE, PCIe NVMe Engram, DFly2)",
         receipt="benchmarks/receipts/hy4_flash_fp8_sim5090_m5ultra256.json",
     ),
@@ -416,7 +418,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=8,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=57.0,
+        measured_tok_s=57.7,
         measured_label="measured C=1 pooled (SIM 1x RTX 5090 31.8G cap K=3 + 512 GB M5 Ultra, 100 GbE, DFlash2)",
         receipt="benchmarks/receipts/glm53_flash_fp8_sim5090_m5ultra512.json",
     ),
@@ -433,7 +435,7 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=8,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        measured_tok_s=68.2,
+        measured_tok_s=70.3,
         measured_label="measured C=1 pooled (1x RTX PRO 6000 K=12 + 512 GB M5 Ultra, 100 GbE, DFlash2)",
         receipt="benchmarks/receipts/glm53_flash_fp8_1x6000_m5ultra512.json",
     ),
@@ -682,12 +684,13 @@ def compute_split(
     remote_moe = stats["remote_moe_layers"]
 
     supports_mask = model_supports_layer_mask(model)
+    is_sparse_moe = len(model_moe_layer_indices(model)) < backbone_layers
     local_layer_mask_str: str | None = None
-    if supports_mask:
+    if supports_mask and not is_sparse_moe:
         costs = model_layer_costs(model)
         total_routed_gib = sum(costs)
         # Re-select K using exact non-uniform per-layer costs (e.g. MXFP8 + looped core)
-        if requested_k is None:
+        if requested_k is None and preset_for_model is None:
             feasible_ks: list[int] = []
             for cand_k in range(min_model_k, max_model_k + 1):
                 c_idx = select_local_layers(model, cand_k)
@@ -762,7 +765,7 @@ def compute_split(
         and mac_total_gib <= wired_cap + 0.05
     )
 
-    # Exact receipt match ONLY — never label unmeasured context/slots/hardware as "measured"!
+    # Preserve the legacy preset reference. PlanDecision verifies each requested metric separately.
     matched_preset = _match_exact_preset(
         model["slug"],
         gpus,
@@ -821,14 +824,25 @@ def compute_split(
     mac_worker_r1_dir = f"{mac_dir}-r1" if slug == "ergo-1.1t-mxfp4" else mac_dir
     mac_worker_single_dir = f"{mac_dir}-prepared" if slug == "ergo-1.1t-mxfp4" else mac_dir
 
+    layer_spec_flag = (
+        f"--local-layer-mask {local_layer_mask_str}"
+        if local_layer_mask_str
+        else f"--local-layers {k0}{rank1_flag}"
+    )
+    dl_layer_flag = (
+        f"--local-layer-mask {local_layer_mask_str}"
+        if local_layer_mask_str
+        else f"--local-layers {remote_start}"
+    )
+
     if eff_mac_count == 2:
         if link_topology in DUAL_LINK_TOPOLOGIES:
             mac_worker_r0 = (
-                f"./hybridafd worker --model {slug} --weights {mac_worker_r0_dir} --local-layers {k0}{gpus_flag} "
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r0_dir} {layer_spec_flag}{gpus_flag} "
                 f"--port {default_port} --ep-world 2 --ep-rank 0 --link-topology {link_topology}"
             )
             mac_worker_r1 = (
-                f"./hybridafd worker --model {slug} --weights {mac_worker_r1_dir} --local-layers {k0}{gpus_flag} "
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r1_dir} {layer_spec_flag}{gpus_flag} "
                 f"--port {default_port} --ep-world 2 --ep-rank 1 --link-topology {link_topology}"
             )
             serve_topo_flags = f" --link-topology {link_topology} --worker-peer1 <RANK1_MAC_IP>:{default_port}"
@@ -839,36 +853,26 @@ def compute_split(
                 else ""
             )
             mac_worker_r0 = (
-                f"./hybridafd worker --model {slug} --weights {mac_worker_r0_dir} --local-layers {k0}{gpus_flag} "
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r0_dir} {layer_spec_flag}{gpus_flag} "
                 f"--port {default_port} --ep-world 2 --ep-rank 0{ep_tr_flag} --rdma-peer <RANK1_MAC_IP>"
             )
             mac_worker_r1 = (
-                f"./hybridafd worker --model {slug} --weights {mac_worker_r1_dir} --local-layers {k0}{gpus_flag} "
+                f"./hybridafd worker --model {slug} --weights {mac_worker_r1_dir} {layer_spec_flag}{gpus_flag} "
                 f"--port {default_port} --ep-world 2 --ep-rank 1{ep_tr_flag}"
             )
             serve_topo_flags = ""
         commands: dict[str, str] = {
-            "mac_download": f"./hybridafd download --model {slug} --role mac --local-layers {remote_start} --dir {mac_dir}",
+            "mac_download": f"./hybridafd download --model {slug} --role mac {dl_layer_flag} --dir {mac_dir}",
             "mac_worker": mac_worker_r0,
             "mac_worker_rank0": mac_worker_r0,
             "mac_worker_rank1": mac_worker_r1,
-            "gpu_download": f"./hybridafd download --model {slug} --role gpu --local-layers {remote_start} --dir {gpu_dir}",
+            "gpu_download": f"./hybridafd download --model {slug} --role gpu {dl_layer_flag} --dir {gpu_dir}",
             "gpu_serve": (
-                f"./hybridafd serve --model {slug} --weights {serve_weights_dir} --local-layers {k0}{rank1_flag}{gpus_flag}"
+                f"./hybridafd serve --model {slug} --weights {serve_weights_dir} {layer_spec_flag}{gpus_flag}"
                 f"{drafter_flag}{engram_flag} --worker <RANK0_MAC_IP>:{default_port}{serve_topo_flags}"
             ),
         }
     else:
-        layer_spec_flag = (
-            f"--local-layer-mask {local_layer_mask_str}"
-            if local_layer_mask_str
-            else f"--local-layers {k0}{rank1_flag}"
-        )
-        dl_layer_flag = (
-            f"--local-layer-mask {local_layer_mask_str}"
-            if local_layer_mask_str
-            else f"--local-layers {remote_start}"
-        )
         commands = {
             "mac_download": f"./hybridafd download --model {slug} --role mac {dl_layer_flag} --dir {mac_dir}",
             "mac_worker": f"./hybridafd worker --model {slug} --weights {mac_worker_single_dir} {layer_spec_flag}{gpus_flag} --port {default_port}",
@@ -905,8 +909,11 @@ def compute_split(
         commands["drafter_download"] = f"hf download {drafter['repo']} --local-dir {drafter_dir}"
 
     reason = None
+    rejection = None
     if not fits:
+        rejection = "unsupported"
         if arch_unsupported:
+            rejection = "unsupported_arch"
             reason = f"{model['slug']} supports CUDA target(s) {supported_arches}, but GPU arch is '{gpu_arch}'."
         elif mac_count_unsupported:
             reason = f"--mac-count 2 (EP=2) is currently supported for deepseek-v41-flash (got {model['slug']})."
@@ -915,24 +922,31 @@ def compute_split(
         elif model["slug"] in SINGLE_GPU_ONLY_SLUGS and gpus > 1:
             reason = f"{model['slug']} runs on 1 CUDA GPU (--gpus 1); tensor-parallel ranks are not supported for this model."
         elif rank1_unsupported_model or (k1 > k0 and model["slug"] != "nemotron-3-super-120b-nvfp4"):
+            rejection = "rank1_unsupported"
             reason = f"--rank1-local-layers is not supported for {model['slug']}."
         elif rank1_needs_2gpu:
+            rejection = "rank1_requires_tp"
             reason = "--rank1-local-layers requires 2 local GPUs (--gpus 2)."
         elif rank1_order_invalid:
+            rejection = "rank1_order"
             reason = f"--rank1-local-layers ({k1}) must be >= --local-layers ({k0})."
         elif not (min_model_k <= k0 <= k1 <= max_model_k):
+            rejection = "layer_bounds"
             reason = (
                 f"{model['slug']} engine requires --local-layers in [{min_model_k}, {max_model_k}] "
                 f"(got K0={k0}, K1={k1})."
             )
         elif gpu_total_gib > usable_vram + 0.05:
+            rejection = "memory_gpu"
             reason = (
                 f"GPU VRAM {total_vram_gib:.0f} GiB (usable {usable_vram:.1f} GiB) cannot fit "
                 f"base+KV ({base_coord + drafter_gib + kv_gib:.1f} GiB) + {local_moe} local MoE layers ({gpu_total_gib:.1f} GiB)."
             )
         elif mac_total_gib > wired_cap + 0.05:
+            rejection = "memory_mac"
             reason = f"Mac wired RAM cap {wired_cap:.0f} GiB cannot hold {remote_moe} remote MoE layers ({mac_total_gib:.1f} GiB/Mac)."
         else:
+            rejection = "no_split"
             reason = f"No feasible backbone layer split K in [{min_k_backbone}, {max_k_backbone}]."
 
     graph_for_wire = catalog_to_layer_graph(model)
@@ -951,6 +965,7 @@ def compute_split(
         "wire_format": "bf16",
         "fits": fits,
         "reason": reason,
+        **({"placement_rejection": rejection} if rejection else {}),
         "hardware": {
             "gpus": gpus,
             "total_vram_gib": total_vram_gib,
@@ -960,6 +975,10 @@ def compute_split(
             "mac_ram_gib": mac_ram_gib,
             "mac_wired_cap_gib": wired_cap,
             "link_topology": link_topology,
+            "ep_transport": (
+                None if eff_mac_count < 2 else "striped" if link_topology in DUAL_LINK_TOPOLOGIES
+                else matched_preset.ep_transport if matched_preset else "rdma"
+            ),
         },
         "split": {
             "backbone_layers": backbone_layers,
@@ -1126,6 +1145,7 @@ def compute_standalone_plan(
             "name": model["name"],
             "execution_topology": execution_topology,
             "fits": False,
+            "placement_rejection": "unsupported",
             "reason": f"{slug} does not support single-machine --standalone mode.",
         }
 
@@ -1199,11 +1219,13 @@ def compute_standalone_plan(
         "rank1_local_layers": None,
         "backbone_layers": backbone_layers,
         "total_layers": backbone_layers,
-        "local_moe_layers": backbone_layers,
+        "local_moe_layers": len(model_moe_layer_indices(model)),
         "remote_layers": 0,
         "gpu_weights_gib": 0.0 if standalone_kind == "mac" else mem["weights_gib"],
         "mac_weights_gib": mem["weights_gib"] if standalone_kind == "mac" else 0.0,
         "kv_cache_gib": kv_gib,
+        "kv_budget_mode": mem["kv_budget_mode"],
+        "kv_pool_tokens": mem["kv_pool_tokens"],
         "gpu_total_gib": 0.0 if standalone_kind == "mac" else used_gib,
         "mac_total_gib": used_gib if standalone_kind == "mac" else 0.0,
         "ple_offload": resolved_ple,
@@ -1219,6 +1241,8 @@ def compute_standalone_plan(
         "execution_topology": execution_topology,
         "fits": fits,
         "reason": reason,
+        **({"placement_rejection": "memory_" + standalone_kind} if not fits else {}),
+        "memory_floor_gib": mem["min_floor_gib"],
         "memory_basis": memory_basis,
         "hardware": hw,
         "split": split_info,
@@ -1231,21 +1255,68 @@ def compute_standalone_plan(
     }
 
 
+def _lock_nodes(lock, *, gpu):
+    roles = ("coordinator", "gpu", "cuda") if gpu else ("worker", "mac", "metal")
+    return [node for node in lock["nodes"] if node["role"].lower() in roles]
+
+
 def _load_plan_lockfile(lock_path_raw: str) -> dict[str, Any]:
-    p = Path(lock_path_raw).expanduser()
-    if not p.is_file():
-        raise HybridAFDError(
-            "ERR_CONFIG_NOT_FOUND",
-            f"Placement lockfile not found: {p}",
-            fix="Generate a lockfile with `./hybridafd tune --worker <mac-ip:port> --lock-out hybridafd.lock.json`.",
-        )
+    from fabrictune.schemas import validate_placement_plan
+    raw = schema_bridge(read_document(lock_path_raw, "--lock"), direction="to_fabrictune")
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Invalid lockfile JSON in {p}: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Lockfile {p} must contain a JSON object.")
-    return schema_bridge(raw, direction="to_fabrictune")
+        if validate_placement_plan(raw) or raw["adapter"] != AfdTopologyAdapter.name:
+            raise ValueError("invalid placement plan")
+        nodes = raw["nodes"]
+        ids = {n["id"] for n in nodes}
+        if len(ids) != len(nodes) or any(link[k] not in ids for link in raw["links"] for k in ("src", "dst")):
+            raise ValueError("ambiguous lock topology")
+        groups = {"gpu": [], "mac": []}
+        for node in nodes:
+            role = node["role"].lower()
+            if role not in ("coordinator", "gpu", "cuda", "worker", "mac", "metal"):
+                raise ValueError("invalid node role")
+            kind = "gpu" if role in ("coordinator", "gpu", "cuda") else "mac"
+            size = node["host"]["vram_or_ram_gib"]
+            if type(size) not in (int, float) or not 0 < size <= 2**31:
+                raise ValueError("invalid node capacity")
+            if node.get("sku_id") is not None and not isinstance(node["sku_id"], str):
+                raise ValueError("invalid node SKU")
+            groups[kind].append((size, node.get("sku_id")))
+            digest = node.get("tuning_digest") or {}
+            entries = digest.get("entries", [])
+            if not isinstance(entries, list):
+                raise ValueError("invalid tuning entries")
+            for entry in entries:
+                for key in ("n_uniq", "pairs", "batch"):
+                    value = entry.get(key, 1 if key == "batch" else None)
+                    if type(value) is not int or not 0 < value <= 2**31:
+                        raise ValueError("invalid tuning counts")
+                duration = entry.get("tuned_us", entry.get("us"))
+                if type(duration) not in (int, float) or not 0 < duration <= 2**31:
+                    raise ValueError("invalid tuning duration")
+            for source, fields in ((node["host"], ("host_ram_usable_gib",)),
+                                   (digest, ("dram_floor_GB_s",)),
+                                   (node.get("ceilings", {}), ("dram_floor_GB_s", "fp16_tflops", "bf16_tflops",
+                                                              "fp8_tflops", "fp4_tflops"))):
+                for field in fields:
+                    value = source.get(field)
+                    if value is not None and (type(value) not in (int, float) or not 0 < value <= 2**31):
+                        raise ValueError("invalid host or ceiling")
+        for group in groups.values():
+            if len(group) not in (1, 2) or len(set(group)) != 1:
+                raise ValueError("requires one or two equal-capacity nodes per role")
+        for link in raw["links"]:
+            if link["src"] == link["dst"]:
+                raise ValueError("self-link")
+            for key in ("rtt_p50_us", "bw_bidir_GB_s", "ep_peer_rtt_p50_us", "ep_peer_bw_GB_s"):
+                value = link.get(key)
+                if value is not None and (type(value) not in (int, float) or not 0 < value <= 2**31):
+                    raise ValueError("invalid fabric value")
+        if not raw["links"]:
+            raise ValueError("missing link")
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", "Invalid placement lockfile or node capacities.") from exc
+    return raw
 
 
 def _extract_active_c1_from_prediction(pred: dict[str, Any] | None) -> tuple[float, float]:
@@ -1337,7 +1408,8 @@ def _attach_prediction(
     gpu_arch = str(hw.get("gpu_arch") or "sm_120")
 
     eff_link_topo = str(hw.get("link_topology") or "single_10gbe")
-    if mac_count == 2 and eff_link_topo == "single_10gbe":
+    # The coordinator link class and the Mac-to-Mac transport are independent.
+    if mac_count == 2 and eff_link_topo in ("single_10gbe", "single_25gbe", "single_100gbe"):
         eff_link_topo = "tb5_tcp" if ep_transport == "tcp" else "tb5_rdma"
 
     graph = catalog_to_layer_graph(model)
@@ -1398,6 +1470,10 @@ def _attach_prediction(
         tuning_digests=tuning_digests or None,
         calibration_tier=cal_tier,
     )
+    split_res["prediction_inputs_sha256"] = compute_inputs_sha256({
+        "cluster": cluster, "fabric": fabric, "graph": graph, "candidate": cand, "digests": tuning_digests,
+    })
+    split_res["resolved_drafter"] = drafter_info.get("mode") if cand["drafter_enabled"] else "off"
     split_res["predicted_benchmark"] = schema_bridge(pred_ft, direction="to_hybridafd")
     return split_res
 
@@ -1604,6 +1680,10 @@ def _plan_model_with_solver(
                 solved["predicted_benchmark"] = schema_bridge(
                     plan["predicted_benchmark"], direction="to_hybridafd"
                 )
+                solved["prediction_inputs_sha256"] = plan.get("inputs_sha256")
+                solved["resolved_drafter"] = (graph.get("drafter") or {}).get("mode") if ac.get("drafter_enabled") else "off"
+                solved["resolved_offload"] = ac.get("offload_mode")
+                solved["solver_selection_reason"] = plan.get("selection_reason")
                 solved["solver_optimized"] = True
                 solved["solver_goal"] = solver_goal
                 return solved
@@ -1616,6 +1696,7 @@ def _plan_model_with_solver(
             )
         except NoFeasibleCandidateError as exc:
             base["fits"] = False
+            base["placement_rejection"] = "solver_infeasible"
             base["reason"] = str(exc)
             base["solver_infeasible_reason"] = str(exc)
             base["quality_tier"] = quality_tier_for_quant(
@@ -1627,6 +1708,9 @@ def _plan_model_with_solver(
             if exc.code not in ("ERR_VRAM_CAP", "ERR_MAC_MEMORY_CAP", "ERR_NO_FEASIBLE_CANDIDATE"):
                 raise
             base["fits"] = False
+            base["placement_rejection"] = {
+                "ERR_VRAM_CAP": "memory_gpu", "ERR_MAC_MEMORY_CAP": "memory_mac",
+            }.get(exc.code, "solver_infeasible")
             base["reason"] = exc.message
             base["solver_infeasible_reason"] = exc.message
             base["quality_tier"] = quality_tier_for_quant(
@@ -1711,9 +1795,27 @@ def _score_candidate_for_goal(cand: dict[str, Any], goal: str) -> float:
 
 
 def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]:
-    """Execute `./hybridafd plan` (pure offline, zero SSH, zero network)."""
+    """Shared read-only entry point for the CLI and offline builders."""
     validate_view(getattr(args, "view", None), default="spectrum")
+    validate_request(args)
     cat = catalog or Catalog.load()
+    decision = PlanDecision(args, cat)
+    try:
+        payload = _place(args, cat, decision)
+    except HybridAFDError as exc:
+        if decision.rows and (exc.code != "ERR_INVALID_ARGS" or not any(r["fits"] for r in decision.rows)):
+            decision.finish(exc.details, code=exc.code)
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, ArithmeticError) as exc:
+        if not (getattr(args, "lock", None) or getattr(args, "intelligence_file", None)):
+            raise
+        raise HybridAFDError("ERR_CONFIG_NOT_FOUND", "Invalid placement lock or intelligence inputs.") from exc
+    if "presets" not in payload and "selected" in payload:
+        decision.finish(payload)
+    return {**payload, **decision.overlay}
+
+
+def _place(args: Any, cat: Catalog, decision: PlanDecision) -> dict[str, Any]:
     active_presets = _active_presets(cat)
 
     # Rule 8 (Option A — Pure BYO-Eval): enforce explicit `--intelligence-file` for any IQ/Pareto flag.
@@ -1753,13 +1855,13 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
     mac_sku = getattr(args, "mac_sku", None)
     link_class = getattr(args, "link_class", None)
     # Fail closed with ERR_INVALID_ARGS on unknown explicit SKU or link-class overrides (P2-9)
-    if gpu_sku and load_hardware_receipt(gpu_sku) is None:
+    if gpu_sku and (load_hardware_receipt(gpu_sku) or {}).get("vendor") != "nvidia":
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"Unknown --gpu-sku {gpu_sku!r} (no matching FabricTune hardware receipt).",
             fix="Use a bundled SKU ID under packages/fabrictune/src/fabrictune/data/hw/ (e.g. nvidia_rtx_pro_6000_maxq, nvidia_dgx_spark_gb10).",
         )
-    if mac_sku and load_hardware_receipt(mac_sku) is None:
+    if mac_sku and (load_hardware_receipt(mac_sku) or {}).get("vendor") != "apple":
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
             f"Unknown --mac-sku {mac_sku!r} (no matching FabricTune hardware receipt).",
@@ -1792,11 +1894,22 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                     "rank1_local_layers": p.rank1_local_layers,
                     "tok_s": p.measured_tok_s,
                     "source": "measured",
+                    "scope": "preset_reference",
+                    "simulated": preset_simulated(decision.models[p.model], p.receipt),
                     "receipt": p.receipt,
                 }
                 for p in active_presets.values()
             ],
         }
+
+    if any(getattr(args, key, None) is not None for key in ("fidelity_report", "finalists")):
+        from cli.plan_reports import load_overlay
+        decision.overlay = load_overlay(args, decision.request, cat)
+        if not any(getattr(args, k, None) is not None for k in ("vram", "mac_ram", "standalone", "preset", "lock")):
+            if intel_file or getattr(args, "model", None) or any(getattr(args, k, None) is not None for k in (
+                    "min_quality", "min_ctx", "min_tok_s", "local_layers", "rank1_local_layers", "context", "slots")):
+                raise HybridAFDError("ERR_INVALID_ARGS", "Include hardware to apply placement or ranking options.")
+            return decision.report_only()
 
     preset_name = getattr(args, "preset", None)
     standalone_kind = getattr(args, "standalone", None)
@@ -1820,6 +1933,13 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
             raise HybridAFDError("ERR_INVALID_ARGS", f"--standalone must be 'gpu' or 'mac' (got {standalone_kind!r}).")
         vram_arg = getattr(args, "vram", None)
         mac_arg = getattr(args, "mac_ram", None)
+        if (getattr(args, "gpus", None) == 2 or getattr(args, "mac_count", None) == 2
+                or link_class or getattr(args, "link_topology", None)
+                or any(getattr(args, name, None) is not None for name in ("local_layers", "rank1_local_layers"))):
+            raise HybridAFDError("ERR_INVALID_ARGS", "Standalone planning uses one device and no split or link.")
+        if goal != "balanced" or min_tok_s is not None:
+            raise HybridAFDError("ERR_INVALID_ARGS", "Standalone plans use memory fit and have no speed prediction.",
+                                 fix="Omit --min-tok-s and --goal, or plan a split placement.")
         if standalone_kind == "gpu" and vram_arg is None:
             raise HybridAFDError("ERR_INVALID_ARGS", "--standalone gpu requires `--vram <GiB>`.")
         if standalone_kind == "mac" and mac_arg is None:
@@ -1832,6 +1952,21 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         slots = getattr(args, "slots", None)
         model_arg = getattr(args, "model", None) or "auto"
         exec_topo = "standalone_mac" if standalone_kind == "mac" else "standalone_gpu"
+        decision.resolve(exec_topo, model_arg, host_ram_gib)
+        decision.request["gpus"] = int(standalone_kind == "gpu")
+
+        def meets_quality(row):
+            model = cat.get_model(row["model"])
+            tier = quality_tier_for_quant(str(model.get("quant")), str(model.get("quant_family", "")))
+            if min_quality is None or TIER_ORDER.get(tier, len(TIER_ORDER)) <= TIER_ORDER[min_quality]:
+                return True
+            decision.reject(row, "quality_floor", observed=tier, required=min_quality)
+            return False
+
+        decision.request["hardware"] = dict(gpus=int(standalone_kind == "gpu"), mac_count=int(standalone_kind == "mac"),
+                                            total_vram_gib=vram_arg if standalone_kind == "gpu" else 0,
+                                            mac_ram_gib=mac_arg if standalone_kind == "mac" else 0,
+                                            gpu_arch=gpu_arch if standalone_kind == "gpu" else None)
         if model_arg == "auto":
             standalone_models = [
                 m for m in cat.public_models(include_lab=False)
@@ -1851,6 +1986,7 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                 )
                 for m in standalone_models
             ]
+            decision.rows = candidates
             feasible = [c for c in candidates if c["fits"]]
             if not feasible:
                 err_code = "ERR_MAC_MEMORY_CAP" if standalone_kind == "mac" else "ERR_VRAM_CAP"
@@ -1860,12 +1996,19 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                     f"No standalone-capable catalog model fits {hw_str}.",
                     details={"candidates": candidates},
                 )
+            feasible = [row for row in feasible if meets_quality(row)]
+            if not feasible:
+                raise HybridAFDError("ERR_NO_FEASIBLE_CANDIDATE",
+                                     f"No fitting standalone model meets --min-quality {min_quality}.",
+                                     details={"candidates": candidates})
             if min_ctx is not None:
                 min_ctx_i = int(min_ctx)
                 ctx_feasible = [
                     c for c in feasible
                     if int((c.get("split") or {}).get("context_tokens") or 0) >= min_ctx_i
                 ]
+                for row in feasible:
+                    decision.context_floor(row, min_ctx_i)
                 if not ctx_feasible:
                     max_seen = max(int((c.get("split") or {}).get("context_tokens") or 0) for c in feasible)
                     raise HybridAFDError(
@@ -1875,7 +2018,9 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                         details={"candidates": candidates, "min_ctx": min_ctx_i, "max_context_tokens": max_seen},
                     )
                 feasible = ctx_feasible
-            feasible.sort(key=lambda c: float(cat.get_model(c["model"])["total_gib"]), reverse=True)
+            decision.scores = {c["model"]: float(cat.get_model(c["model"])["total_gib"]) for c in feasible}
+            feasible.sort(key=lambda c: decision.scores[c["model"]], reverse=True)
+            decision.ranked = [c["model"] for c in feasible]
             return {
                 "ok": True,
                 "mode": "offline_plan",
@@ -1896,19 +2041,24 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
             slots=slots,
             catalog=cat,
         )
+        decision.rows = [selected]
         if not selected["fits"]:
             reason = selected["reason"] or "Model does not fit standalone hardware."
-            if "does not support single-machine" in reason:
+            if selected.get("placement_rejection") == "unsupported":
                 code = "ERR_UNSUPPORTED_MODEL"
             elif standalone_kind == "mac":
                 code = "ERR_MAC_MEMORY_CAP"
             else:
                 code = "ERR_VRAM_CAP"
             raise HybridAFDError(code, reason, details={"plan": selected})
+        if not meets_quality(selected):
+            raise HybridAFDError("ERR_NO_FEASIBLE_CANDIDATE",
+                                 f"Standalone {model['slug']} does not meet --min-quality {min_quality}.",
+                                 details={"plan": selected})
         if min_ctx is not None:
             min_ctx_i = int(min_ctx)
             sel_ctx = int((selected.get("split") or {}).get("context_tokens") or 0)
-            if sel_ctx < min_ctx_i:
+            if decision.context_floor(selected, min_ctx_i):
                 raise HybridAFDError(
                     "ERR_NO_FEASIBLE_CANDIDATE",
                     f"Standalone {model['slug']} context ({sel_ctx} tokens) is below --min-ctx {min_ctx_i}.",
@@ -1924,6 +2074,9 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         }
 
     lock_doc: dict[str, Any] | None = _load_plan_lockfile(lock_raw) if lock_raw else None
+    if lock_doc is not None:
+        gpu_nodes = _lock_nodes(lock_doc, gpu=True)
+        mac_nodes = _lock_nodes(lock_doc, gpu=False)
 
     preset: ProvenPreset | None = None
     if preset_name:
@@ -1941,17 +2094,9 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         mac_ram = preset.mac_ram_gib
         model_arg = getattr(args, "model", None) or preset.model
     elif lock_doc is not None and getattr(args, "vram", None) is None and getattr(args, "mac_ram", None) is None:
-        nodes = lock_doc.get("nodes") or []
-        gpu_nodes = [n for n in nodes if str(n.get("role") or "").lower() in ("coordinator", "gpu", "cuda")]
-        mac_nodes = [n for n in nodes if str(n.get("role") or "").lower() in ("worker", "mac", "metal")]
-        if not gpu_nodes or not mac_nodes:
-            raise HybridAFDError(
-                "ERR_CONFIG_NOT_FOUND",
-                "Lockfile must contain at least one coordinator/gpu node and one worker/mac node.",
-            )
-        gpus = min(2, max(1, len(gpu_nodes)))
-        total_vram = sum(float((n.get("host") or {}).get("vram_or_ram_gib") or 32.0) for n in gpu_nodes[:gpus])
-        mac_ram = float((mac_nodes[0].get("host") or {}).get("vram_or_ram_gib") or 96.0)
+        gpus = len(gpu_nodes)
+        total_vram = sum(float(n["host"]["vram_or_ram_gib"]) for n in gpu_nodes)
+        mac_ram = float(mac_nodes[0]["host"]["vram_or_ram_gib"])
         g0_sku = str(gpu_nodes[0].get("sku_id") or "")
         gpu_arch = "sm_121" if ("gb10" in g0_sku or "spark" in g0_sku) else str(getattr(args, "gpu_arch", "sm_120") or "sm_120")
         ac = lock_doc.get("adapter_config") or {}
@@ -2003,12 +2148,21 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
     elif preset is not None:
         mac_count = preset.mac_count
     elif lock_doc is not None:
-        mac_nodes = [n for n in (lock_doc.get("nodes") or []) if str(n.get("role") or "").lower() in ("worker", "mac", "metal")]
-        mac_count = min(2, max(1, len(mac_nodes)))
+        mac_count = len(mac_nodes)
     else:
         mac_count = 1
     if mac_count not in (1, 2):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--mac-count must be 1 or 2 (got {mac_count}).")
+    if lock_doc is not None:
+        locked_model = (lock_doc.get("adapter_config") or {}).get("model_slug")
+        if getattr(args, "gpus", None) not in (None, len(gpu_nodes)) or (locked_model and model_arg != locked_model):
+            raise HybridAFDError("ERR_INVALID_ARGS", "Requested GPU count or model conflicts with --lock.")
+        for nodes, count, capacity, sku in ((gpu_nodes, gpus, total_vram / gpus, gpu_sku),
+                                            (mac_nodes, mac_count, mac_ram, mac_sku)):
+            if (len(nodes) != count or nodes[0]["host"]["vram_or_ram_gib"] != capacity
+                    or sku and nodes[0].get("sku_id") not in (None, sku)):
+                raise HybridAFDError("ERR_INVALID_ARGS", "Requested hardware conflicts with --lock.",
+                                     fix="Use the lockfile's node counts, capacities and SKUs or omit --lock.")
     raw_link_topo = getattr(args, "link_topology", None)
     link_topology = str(raw_link_topo if raw_link_topo is not None else (preset.link_topology if preset else "single_10gbe"))
     if link_topology not in PLAN_LINK_TOPOLOGIES:
@@ -2029,6 +2183,15 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
     if engram_offload not in ("auto", "rtx_ram", "nvme", "l14_nvme"):
         raise HybridAFDError("ERR_INVALID_ARGS", f"--engram-offload must be auto, rtx_ram, nvme, or l14_nvme (got {engram_offload!r}).")
 
+    decision.resolve("split", model_arg, host_ram_gib, lock_doc, mac_wired_cap_gib(mac_ram))
+    decision.request["hardware"] = dict(gpus=gpus, total_vram_gib=total_vram, gpu_arch=gpu_arch, mac_count=mac_count,
+                                        mac_ram_gib=mac_ram, link_topology=link_topology)
+    decision.request["gpus"] = gpus
+    decision.request["engram_offload"] = engram_offload
+    decision.request["kv_pool_tokens"] = kv_pool_tokens
+    if preset:
+        for key in ("gpu_sku", "mac_sku", "link_class"):
+            decision.request[key] = decision.request[key] or getattr(preset, key)
     if model_arg == "auto":
         pub_models = cat.public_models(include_lab=False)
         candidates: list[dict[str, Any]] = []
@@ -2058,12 +2221,13 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
             )
             candidates.append(c)
 
+        decision.rows = candidates
         feasible = [c for c in candidates if c["fits"]]
         if not feasible:
             if requested_rank1_k is not None:
                 nemo_cand = next((c for c in candidates if c["model"] == "nemotron-3-super-120b-nvfp4"), None)
                 nemo_reason = (nemo_cand or {}).get("reason") or ""
-                if "--rank1-local-layers" in nemo_reason or "engine requires --local-layers" in nemo_reason:
+                if (nemo_cand or {}).get("placement_rejection") in ("layer_bounds", "rank1_requires_tp", "rank1_order"):
                     raise HybridAFDError(
                         "ERR_INVALID_ARGS",
                         nemo_reason,
@@ -2077,40 +2241,25 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
 
         quality_tiers = _build_quality_tiers_summary(feasible)
 
-        # Opt-in BYO-Eval Pareto / Intelligence ranking (ONLY when --intelligence-file was provided)
-        if goal in BYO_EVAL_GOALS:
-            p_intel = Path(str(intel_file)).expanduser()
-            if not p_intel.is_file():
-                raise HybridAFDError(
-                    "ERR_CONFIG_NOT_FOUND",
-                    f"User intelligence file not found: {p_intel}",
-                    fix="Provide a valid `hybridafd.model_intelligence.v1` or `fabrictune.model_intelligence.v1` JSON file.",
-                )
-            try:
-                raw_intel = json.loads(p_intel.read_text(encoding="utf-8"))
-                intel_reg = schema_bridge(raw_intel, direction="to_fabrictune")
-            except Exception as exc:
-                raise HybridAFDError("ERR_CONFIG_NOT_FOUND", f"Invalid intelligence JSON in {p_intel}: {exc}") from exc
+        decision.quality_tiers = quality_tiers
+        ranking_inputs = []
+        by_slug = {c["model"]: c for c in feasible}
+        for c in feasible:
+            c1_tok, c1_band = _extract_active_c1_from_prediction(c.get("predicted_benchmark"))
+            ranking_inputs.append({
+                "repo_id": _model_family_key(str(c.get("upstream_repo") or c["model"])),
+                "model_id": c["model"], "quant": c["quant"], "quality_tier": c.get("quality_tier", "tier_c"),
+                "active_c1_tok_s": c1_tok, "active_c1_band_pct": c1_band,
+                "max_context_tokens": int(c["split"]["context_tokens"]),
+            })
 
-            pareto_inputs: list[dict[str, Any]] = []
-            by_slug: dict[str, dict[str, Any]] = {}
-            for c in feasible:
-                by_slug[c["model"]] = c
-                c1_tok, c1_band = _extract_active_c1_from_prediction(c.get("predicted_benchmark"))
-                pareto_inputs.append(
-                    {
-                        "repo_id": _model_family_key(c["upstream_repo"]),
-                        "model_id": c["model"],
-                        "quant": c["quant"],
-                        "quality_tier": c.get("quality_tier", "tier_c"),
-                        "active_c1_tok_s": c1_tok,
-                        "active_c1_band_pct": c1_band,
-                        "max_context_tokens": int(c["split"]["context_tokens"]),
-                    }
-                )
+        # Opt-in BYO-Eval Pareto / Intelligence ranking
+        if goal in BYO_EVAL_GOALS:
+            intel_reg = schema_bridge(read_document(intel_file, "--intelligence-file"), direction="to_fabrictune")
+            decision.request["intelligence_sha256"] = compute_inputs_sha256(intel_reg)
             try:
                 pareto_res = recommend_pareto(
-                    pareto_inputs,
+                    ranking_inputs,
                     goal=goal,
                     workload_profile=workload_profile or "interactive",
                     iq_domain=iq_domain or "composite",
@@ -2126,6 +2275,11 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
             except ValueError as exc:
                 raise HybridAFDError("ERR_INVALID_ARGS", str(exc)) from exc
 
+            decision.pareto = pareto_res
+            decision.request["ranking"] = {k: pareto_res[k] for k in
+                                           ("floor_mode", "min_ctx", "min_tok_s", "workload_profile", "iq_domain")}
+            decision.exclusions.update(pareto_res["exclusions"])
+            decision.ranked = pareto_res.get("ranked_ids", [])
             if not pareto_res.get("ok"):
                 raise HybridAFDError(
                     "ERR_NO_FEASIBLE_CANDIDATE",
@@ -2152,54 +2306,25 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                 out_payload["quality_tiers"] = quality_tiers
             return out_payload
 
-        # Objective physics goals (c1, prefill, batch, context, balanced) + Pillar 4 fidelity guardrails
-        by_family: dict[str, list[dict[str, Any]]] = {}
-        for c in feasible:
-            by_family.setdefault(_model_family_key(str(c.get("upstream_repo") or c["model"])), []).append(c)
-
-        pool: list[dict[str, Any]] = []
-        if all_quants:
-            for sibs in by_family.values():
-                for s in sibs:
-                    if min_quality is not None:
-                        if TIER_ORDER.get(str(s.get("quality_tier", "tier_c")).lower(), 2) > TIER_ORDER[min_quality]:
-                            continue
-                    pool.append(s)
-        else:
-            for fam in sorted(by_family.keys()):
-                sib_records: list[dict[str, Any]] = []
-                by_slug_fam: dict[str, dict[str, Any]] = {}
-                for s in by_family[fam]:
-                    c1_tok, _ = _extract_active_c1_from_prediction(s.get("predicted_benchmark"))
-                    by_slug_fam[s["model"]] = s
-                    sib_records.append(
-                        {
-                            "model": s["model"],
-                            "quant": s["quant"],
-                            "quality_tier": s.get("quality_tier", "tier_c"),
-                            "active_c1_tok_s": c1_tok,
-                        }
-                    )
-                best_sib = select_best_sibling_quant(
-                    sib_records,
-                    min_quality=min_quality,
-                    allow_compressed=allow_compressed,
-                )
-                if best_sib is not None:
-                    pool.append(by_slug_fam[best_sib["model"]])
+        pool, excluded = select_sibling_pool(
+            ranking_inputs, min_quality=min_quality, allow_compressed=allow_compressed, all_quants=all_quants,
+        )
+        decision.exclusions.update(excluded)
 
         # Apply explicit speed/context floors when requested
         usable: list[dict[str, Any]] = []
         near_misses: list[dict[str, Any]] = []
-        for c in pool:
-            c1_tok, _ = _extract_active_c1_from_prediction(c.get("predicted_benchmark"))
+        for item in pool:
+            c = by_slug[item["model_id"]]
+            c1_tok = item["active_c1_tok_s"]
             c_ctx = int(c["split"]["context_tokens"])
             viols: list[str] = []
             miss_dist = 0.0
             if min_tok_s is not None and c1_tok < float(min_tok_s):
+                decision.reject(c, "speed_floor", observed=c1_tok, required=min_tok_s, mode="point")
                 viols.append(f"predicted C=1 {c1_tok:.2f} tok/s < --min-tok-s {float(min_tok_s):.2f}")
                 miss_dist += (float(min_tok_s) - c1_tok) / max(float(min_tok_s), 1e-6)
-            if min_ctx is not None and c_ctx < int(min_ctx):
+            if decision.context_floor(c, min_ctx):
                 viols.append(f"context {c_ctx} < --min-ctx {int(min_ctx)}")
                 miss_dist += (int(min_ctx) - c_ctx) / max(float(min_ctx), 1.0)
             if viols:
@@ -2227,13 +2352,15 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
                 details={"near_misses": top3, "fitting_count": len(feasible)},
             )
 
+        decision.scores = {c["model"]: _score_candidate_for_goal(c, goal) for c in usable}
         usable.sort(
             key=lambda c: (
-                _score_candidate_for_goal(c, goal),
+                decision.scores[c["model"]],
                 c["split"]["gpu_weights_gib"] + c["split"]["mac_weights_gib"] * mac_count,
             ),
             reverse=True,
         )
+        decision.ranked = [c["model"] for c in usable]
         selected = usable[0]
         out_res: dict[str, Any] = {
             "ok": True,
@@ -2272,23 +2399,16 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
         link_class=link_class,
         lock_doc=lock_doc,
     )
+    decision.rows = [selected]
     if not selected["fits"]:
         reason = selected["reason"] or "Model does not fit hardware."
-        if (
-            "engine requires --local-layers" in reason
-            or "--rank1-local-layers" in reason
-            or "--mac-count" in reason
-            or "--link-topology" in reason
-            or "runs on 1 CUDA GPU" in reason
-            or "requires 2 local Blackwell GPUs" in reason
-        ):
-            code = "ERR_INVALID_ARGS"
-        elif "supports CUDA target(s)" in reason:
-            code = "ERR_UNSUPPORTED_MODEL"
-        elif "Mac wired" in reason:
-            code = "ERR_MAC_MEMORY_CAP"
-        else:
-            code = "ERR_VRAM_CAP"
+        code = {
+            "unsupported_arch": "ERR_UNSUPPORTED_MODEL",
+            "memory_mac": "ERR_MAC_MEMORY_CAP",
+            "memory_gpu": "ERR_VRAM_CAP",
+            "solver_infeasible": "ERR_VRAM_CAP",
+            "no_split": "ERR_VRAM_CAP",
+        }.get(selected.get("placement_rejection"), "ERR_INVALID_ARGS")
         raise HybridAFDError(code, reason, details={"plan": selected})
 
     return {
@@ -2301,8 +2421,56 @@ def run_plan_cmd(args: Any, *, catalog: Catalog | None = None) -> dict[str, Any]
     }
 
 
+def _decision_lines(payload: dict[str, Any]) -> list[str]:
+    """Display the producer's eligibility and evidence without recalculating placement or rank."""
+    decision, row = payload.get("plan_decision"), payload["selected"]
+    if not decision:
+        return []
+    choice = decision["basis"].replace("_", " ")
+    if decision["basis"] != "explicit_model":
+        if decision["basis"] != "standalone_memory":
+            choice += f" ({decision['goal']})"
+        choice += (f" · {len(decision['ranked_ids'])} eligible · {len(decision['rejections'])} excluded"
+                   f" · fallback {decision['fallback_id'] or '—'}")
+    lines = [f"  Choice     : {choice}"]
+    resources = []
+    for name, r in (row.get("storage") or {}).items():
+        host = {"gpu": "GPU", "mac": "Mac"}.get(name, name)
+        copies = f"{r['copies']}× " if r["copies"] > 1 else ""
+        resources.append(f"{copies}{host} {r['estimated_download_gib']:.1f}/{r['estimated_staging_disk_gib']:.1f}")
+    if resources:
+        lines.append("  Storage    : " + " · ".join(resources) + " GiB (download/staging estimates)")
+    room = row["headroom"]
+    parts = [f"{label} {room[key]:.2f} GiB" for key, label in
+             (("gpu_gib", "GPU"), ("mac_gib_per_node", "per Mac")) if room[key] is not None]
+    if room["pooled_tokens_per_slot"] is not None:
+        parts.append(f"{room['pooled_tokens_per_slot']:,} KV tokens/slot at equal share")
+    if parts:
+        lines.append("  Headroom   : " + " · ".join(parts))
+    extra = room["extra_context_tokens_per_slot_estimate"]
+    if extra is not None:
+        lines.append(f"  Context    : ~{extra:,} extra tokens/slot by KV capacity · "
+                     f"{room['model_context_limit']:,} model limit")
+    for axis, metric in row["evidence"].items():
+        if metric["source"] not in ("measured", "sim"):
+            continue
+        label = axis.removesuffix("_tok_s").replace("_", " ")
+        origin = "SIM" if metric["source"] == "sim" else "measured"
+        gain = metric.get("draft_speedup")
+        net = "" if gain is None else f" · draft {gain:.2f}×"
+        lines.append(f"  {origin:11}: {label} {metric['value']:.1f} tok/s{net} · {metric['receipt_id']}")
+    return lines
+
+
 def format_plan_human(payload: dict[str, Any]) -> str:
     """Format `./hybridafd plan` output for human operators."""
+    if "fidelity_pareto" in payload or "finalist_deck" in payload:
+        from cli.plan_overlay import format_overlay
+        summary = format_overlay(payload)
+        if "selected" not in payload:
+            return summary
+        placement = {k: v for k, v in payload.items() if k not in ("fidelity_pareto", "finalist_deck")}
+        return format_plan_human(placement) + "\n\n" + summary
     if "presets" in payload:
         lines = ["HybridAFD Receipt-Backed Presets (offline):"]
         for p in payload["presets"]:
@@ -2311,9 +2479,10 @@ def format_plan_human(payload: dict[str, Any]) -> str:
                 if p.get("rank1_local_layers")
                 else f"K={p['local_layers']:2d}"
             )
+            kind = "SIM reference" if p.get("simulated") else "preset reference"
             lines.append(
                 f"  {p['name']:30s}  {k_str:11s}  "
-                f"{p['tok_s']:5.1f} tok/s [measured]  {p['description']}"
+                f"{p['tok_s']:5.1f} tok/s [{kind}]  {p['description']}"
             )
         return "\n".join(lines)
 
@@ -2341,7 +2510,9 @@ def format_plan_human(payload: dict[str, Any]) -> str:
             f"  Hardware   : {host_desc}",
             f"  Placement  : Standalone K={sp['local_layers']}/{sp['backbone_layers']} local (0 remote layers)",
             mem_line,
-            f"  Throughput : {perf['label']}",
+            *([] if any(m["source"] in ("measured", "sim") for m in sel.get("evidence", {}).values())
+              else ["  Throughput : unavailable (memory estimate only)"]),
+            *_decision_lines(payload),
             "",
             f"Run on {'Apple Silicon Mac' if is_mac else 'Linux GPU host'} (standalone):",
             f"  1) {cmds['standalone_download']}",
@@ -2349,7 +2520,10 @@ def format_plan_human(payload: dict[str, Any]) -> str:
         ]
         return "\n".join(lines)
 
-    if sp.get("rank1_local_layers"):
+    if sp.get("local_layer_mask"):
+        split_desc = (f"K={sp['local_layers']}/{sp['backbone_layers']} GPU mask {sp['local_layer_mask']} "
+                      f"· {sp['remote_layers']} remote MoE on Mac")
+    elif sp.get("rank1_local_layers"):
         split_desc = (
             f"asym-TP2 K0={sp['local_layers']}/K1={sp['rank1_local_layers']} "
             f"(backbone {sp['backbone_layers']}: {sp['local_moe_layers']} local MoE on GPU, {sp['remote_layers']} remote MoE on Mac)"
@@ -2362,8 +2536,9 @@ def format_plan_human(payload: dict[str, Any]) -> str:
     else:
         split_desc = f"K={sp['local_layers']}/{sp['backbone_layers']} local on GPU, {sp['remote_layers']} remote routed-MoE layers on Mac"
 
+    ref = "SIM preset" if perf.get("simulated") else "preset"
     tp_line = (
-        f"  Throughput : {perf['tok_s']:.1f} tok/s ({perf['label']})"
+        f"  Throughput : {ref} reference only · {perf['tok_s']:.1f} tok/s ({perf['label']})"
         if perf.get("tok_s") is not None
         else f"  Throughput : {perf['label']}"
     )
@@ -2381,25 +2556,25 @@ def format_plan_human(payload: dict[str, Any]) -> str:
         f"  Split      : {split_desc}",
         f"  GPU Memory : {sp['gpu_weights_gib']:.1f} GiB weights + {sp['kv_cache_gib']:.1f} GiB KV ({sp['slots']}x {sp['context_tokens']//1024}K) = {sp['gpu_total_gib']:.1f} / {hw['usable_vram_gib']:.1f} GiB usable",
         f"  Mac Memory : {sp['mac_total_gib']:.1f} / {hw['mac_wired_cap_gib']:.1f} GiB{mac_mem_suffix} wired (0 MB swap target)",
-        f"  Wire       : BF16 exact (TCP only)",
+        "  Wire       : BF16 exact (TCP)" + (f" · EP {hw['ep_transport']}" if hw.get("ep_transport") else ""),
         tp_line,
+        *_decision_lines(payload),
     ]
-    pred = sel.get("predicted_benchmark")
-    if isinstance(pred, dict):
-        dc1 = pred.get("decode_c1") or {}
-        base_p = dc1.get("base") or {}
-        spec_p = dc1.get("speculative")
-        cal_tier = pred.get("calibration_tier", "arch_fallback")
-        if isinstance(spec_p, dict) and spec_p.get("tok_s") is not None:
-            pred_c1_str = f"{spec_p['tok_s']:.1f} tok/s (±{spec_p.get('band_pct', 15):.0f}% spec; base {base_p.get('tok_s', 0):.1f})"
-        else:
-            pred_c1_str = f"{base_p.get('tok_s', 0):.1f} tok/s (±{base_p.get('band_pct', 12):.0f}%)"
-        db = pred.get("decode_batch") or {}
-        c4_p = db.get("4") or {}
-        pf_rows = pred.get("prefill") or []
-        pf_str = f", 8K pf {pf_rows[0]['cold_tok_s']:.0f} tok/s" if pf_rows else ""
-        c4_str = f", C=4 {c4_p['tok_s']:.1f} tok/s" if c4_p.get("tok_s") else ""
-        lines.append(f"  Predicted  : C=1 {pred_c1_str}{c4_str}{pf_str} [{cal_tier}]")
+    if isinstance(sel.get("predicted_benchmark"), dict):
+        axes = sel.get("evidence") or projected_axes(sel)
+        projected = []
+        for key, title in (("c1_tok_s", "C=1"), ("c4_agg_tok_s", "C=4 agg"), ("c8_agg_tok_s", "C=8 agg"),
+                           ("prefill_8k_tok_s", "8K pf"), ("prefill_32k_tok_s", "32K pf")):
+            point = axes[key]
+            if point["source"] != "projected":
+                continue
+            digits = 0 if key.startswith("prefill") else 1
+            if ".speculative." in point["metric_path"]:
+                title += " spec"
+            projected.append(f"{title} {point['value']:.{digits}f} tok/s (±{point['band_pct']:.0f}%)")
+        if projected:
+            tier = sel["predicted_benchmark"].get("calibration_tier")
+            lines.append("  Predicted  : " + ", ".join(projected) + (f" [{tier}]" if tier else ""))
     if sp.get("engram_note"):
         lines.append(f"  Engram     : {sp['engram_note']}")
     qtiers = payload.get("quality_tiers") or []
@@ -2419,35 +2594,23 @@ def format_plan_human(payload: dict[str, Any]) -> str:
                 f"    - {f_row.get('model_id')}: IQ={f_row.get('effective_iq'):.1f} | "
                 f"C=1={f_row.get('active_c1_tok_s'):.1f} tok/s | U={f_row.get('u_balanced_iq'):.2f}"
             )
-    if mac_count > 1:
-        lines.extend([
-            "",
-            "Run on Mac Rank 0 & Rank 1 (EP=2 workers):",
-            f"  1) {cmds['mac_download']}",
-            f"  2) Rank 0: HYBRIDAFD_TOKEN=<WORKER_TOKEN> {cmds['mac_worker_rank0']}",
-            f"  3) Rank 1: HYBRIDAFD_TOKEN=<WORKER_TOKEN> {cmds['mac_worker_rank1']}",
-            "",
-            "Run on Linux GPU host (coordinator):",
-        ])
+    lines.extend(["", "Run on Mac Rank 0 & Rank 1 (EP=2 workers):" if mac_count > 1 else "Run on Mac (worker):"])
+    mac_steps = [cmds["mac_download"]]
+    if mac_count == 2:
+        for rank in (0, 1):
+            prepare = cmds.get(f"mac_prepare_rank{rank}")
+            if prepare:
+                mac_steps.append(f"Rank {rank}: {prepare}")
+            mac_steps.append(f"Rank {rank}: HYBRIDAFD_TOKEN=<WORKER_TOKEN> {cmds[f'mac_worker_rank{rank}']}")
     else:
-        lines.extend([
-            "",
-            "Run on Mac (worker):",
-            f"  1) {cmds['mac_download']}",
-            f"  2) {cmds['mac_worker']}",
-            "",
-            "Run on Linux GPU host (coordinator):",
-        ])
-    step = 1
-    lines.append(f"  {step}) {cmds['gpu_download']}")
-    step += 1
-    if cmds.get("gpu_prepare"):
-        lines.append(f"  {step}) {cmds['gpu_prepare']}")
-        step += 1
-    if cmds.get("drafter_download"):
-        lines.append(f"  {step}) {cmds['drafter_download']}")
-        step += 1
-    lines.append(f"  {step}) HYBRIDAFD_TOKEN=<WORKER_TOKEN> {cmds['gpu_serve']}")
+        if "mac_prepare" in cmds:
+            mac_steps.append(cmds["mac_prepare"])
+        mac_steps.append(cmds["mac_worker"])
+    lines.extend(f"  {i}) {step}" for i, step in enumerate(mac_steps, 1))
+    lines.extend(["", "Run on Linux GPU host (coordinator):"])
+    gpu_steps = [cmds[k] for k in ("gpu_download", "drafter_download", "gpu_prepare") if k in cmds]
+    gpu_steps.append(f"HYBRIDAFD_TOKEN=<WORKER_TOKEN> {cmds['gpu_serve']}")
+    lines.extend(f"  {i}) {step}" for i, step in enumerate(gpu_steps, 1))
     return "\n".join(lines)
 
 
@@ -2481,10 +2644,17 @@ def render_plan_horizon(
     color_mode: str = "none",
     theme: str = "dark",
     catalog: Catalog | None = None,
+    output_format: str = "ansi",
+    focus: str | None = None,
 ) -> str:
     """Render `./hybridafd plan` as a deterministic `96×22` L1 Plan Horizon TUI frame."""
     if not _HORIZON_TUI_AVAILABLE:
         return format_plan_human(payload)
+    if "fidelity_pareto" in payload or "finalist_deck" in payload:
+        from cli.plan_overlay import render_plan_overlay
+        if width < HORIZON_WIDTH or (height is not None and height < HORIZON_HEIGHT):
+            return format_plan_human(payload)
+        return render_plan_overlay(payload, focus=focus, color_mode=color_mode, theme=theme, output_format=output_format)
     frame = build_plan_l1_frame(payload, catalog=catalog)
     return render_frame(
         frame,
@@ -2493,6 +2663,7 @@ def render_plan_horizon(
         height=height,
         color_mode=color_mode,
         theme=theme,
+        output_format=output_format,
     )
 
 
@@ -2511,10 +2682,14 @@ def format_plan_interactive(
         is_tty = bool(out_s.isatty())
     except Exception:
         is_tty = False
-    if not _HORIZON_TUI_AVAILABLE or no_tui or is_dumb or not is_tty or "presets" in payload or "selected" not in payload:
+    overlay = "fidelity_pareto" in payload or "finalist_deck" in payload
+    if not _HORIZON_TUI_AVAILABLE or no_tui or is_dumb or not is_tty or not (overlay or "selected" in payload):
         return format_plan_human(payload)
     try:
-        raw_cols = int(shutil.get_terminal_size(fallback=(HORIZON_WIDTH, HORIZON_HEIGHT)).columns)
+        size = shutil.get_terminal_size(fallback=(HORIZON_WIDTH, HORIZON_HEIGHT))
+        raw_cols = int(size.columns)
+        if overlay and (raw_cols < HORIZON_WIDTH or size.lines < HORIZON_HEIGHT):
+            return format_plan_human(payload)
     except Exception:
         raw_cols = HORIZON_WIDTH
     if raw_cols < 72:

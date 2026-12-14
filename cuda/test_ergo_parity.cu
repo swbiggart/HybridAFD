@@ -182,21 +182,22 @@ static void test_ergo_residual_norm() {
 // Test 2 & 3 & 4: QK-Norm + GPT-J RoPE + SWA-512 & Global NoPE Attention
 // ============================================================================
 static void test_qk_rope_and_attention() {
-    printf("[Test 2/3/4] QK-Norm + GPT-J RoPE + SWA-512 & Global NoPE Attention (T=640)\n");
-    const uint32_t T = 640, Hq = 8, Hkv = 2, D = 128, WIN = 512;
+    printf("[Test 2/3/4] QK-Norm + GPT-J RoPE + SWA-512 & Global NoPE Attention (SWA=640, Global=4096)\n");
+    const uint32_t Hq = 8, Hkv = 2, D = 128, WIN = 512;
     const float eps = 1e-12f, theta = 1e6f, scale = 1.0f / sqrtf((float)D);
 
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
 
     const uint32_t qkv_dim = (Hq + 2 * Hkv) * D;
-    std::vector<uint16_t> h_qkv(T * qkv_dim);
+    std::vector<uint16_t> h_qkv(4096u * qkv_dim);
     std::vector<float> h_qn(D), h_kn(D), h_inv_freq(D / 2);
     for (auto& v : h_qkv) v = h_f_to_bf16(dist(rng));
     for (uint32_t i = 0; i < D; ++i) { h_qn[i] = 0.8f + 0.3f * dist(rng); h_kn[i] = 0.8f + 0.3f * dist(rng); }
     for (uint32_t i = 0; i < D / 2; ++i) h_inv_freq[i] = 1.0f / powf(theta, (float)(2 * i) / (float)D);
 
     auto run_mode = [&](bool is_local, const char* tag) {
+        const uint32_t T = is_local ? 640u : 4096u;
         // CPU QK-norm + optional GPT-J RoPE
         std::vector<uint16_t> ref_q(T * Hq * D), ref_k(T * Hkv * D), ref_v(T * Hkv * D);
         for (uint32_t r = 0; r < T; ++r) {
@@ -269,7 +270,7 @@ static void test_qk_rope_and_attention() {
         CHECK(cudaMalloc(&d_po, 4 * Hq * 8 * D * 4));
         CHECK(cudaMalloc(&d_pm, 4 * Hq * 8 * 4));
         CHECK(cudaMalloc(&d_pl, 4 * Hq * 8 * 4));
-        CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(d_qkv, h_qkv.data(), T * qkv_dim * 2, cudaMemcpyHostToDevice));
         CHECK(cudaMemcpy(d_qn, h_qn.data(), D * 4, cudaMemcpyHostToDevice));
         CHECK(cudaMemcpy(d_kn, h_kn.data(), D * 4, cudaMemcpyHostToDevice));
         CHECK(cudaMemcpy(d_if, h_inv_freq.data(), (D / 2) * 4, cudaMemcpyHostToDevice));
@@ -295,7 +296,8 @@ static void test_qk_rope_and_attention() {
         check_bf16_err((std::string(tag) + " QK-norm+RoPE Q").c_str(), got_q, ref_q, 2e-2f, 2e-3f);
 
         // Compute exact CPU reference attention on 4 sample rows: {0, 127, 512, 639}
-        const int32_t sample_pos[4] = { 0, 127, 512, 639 };
+        const int32_t sample_pos[4] = {0, is_local ? 127 : 1023,
+                                       is_local ? 512 : 1025, is_local ? 639 : 4095};
         std::vector<uint16_t> ref_o4(4 * Hq * D);
         for (int si = 0; si < 4; ++si) {
             uint32_t qp = (uint32_t)sample_pos[si];
@@ -349,12 +351,33 @@ static void test_qk_rope_and_attention() {
             k_ergo::ergo_attn_decode_global_split_kernel<<<dim3(8, Hkv, 4), 128>>>(
                 d_q4, d_kp, d_vp, d_pos, nullptr, d_po, d_pm, d_pl, d_o_dec, 4, Hq, Hkv, 8, scale);
             k_ergo::ergo_attn_decode_global_reduce_kernel<<<dim3(Hq, 4), 128>>>(
-                d_po, d_pm, d_pl, d_o_dec, 4, Hq, 8);
+                d_po, d_pm, d_pl, d_o_dec, 4, Hq, 8, d_pos);
         }
         CHECK(cudaDeviceSynchronize());
         std::vector<uint16_t> got_dec4(4 * Hq * D);
         CHECK(cudaMemcpy(got_dec4.data(), d_o_dec, got_dec4.size() * 2, cudaMemcpyDeviceToHost));
         check_bf16_err((std::string(tag) + " Decode/Split-KV").c_str(), got_dec4, ref_o4, 2e-2f, 5e-3f);
+
+        if (!is_local) {
+            // The batch has entries on both sides of the first split point.
+            // Compare every byte to independently launched single-row attention.
+            for (uint32_t i = 0; i < 4; ++i) {
+                const auto splits = k_ergo::kv_splits_at(sample_pos[i]);
+                k_ergo::ergo_attn_decode_global_split_kernel<<<dim3(splits, Hkv, 1), 128>>>(
+                    d_q4 + i * Hq * D, d_kp, d_vp, d_pos + i, nullptr,
+                    d_po, d_pm, d_pl, d_o_dec, 1, Hq, Hkv, splits, scale);
+                if (splits > 1u) {
+                    k_ergo::ergo_attn_decode_global_reduce_kernel<<<dim3(Hq, 1), 128>>>(
+                        d_po, d_pm, d_pl, d_o_dec, 1, Hq, splits, d_pos + i);
+                }
+                std::vector<uint16_t> row(Hq * D);
+                CHECK(cudaMemcpy(row.data(), d_o_dec, Hq * D * 2, cudaMemcpyDeviceToHost));
+                if (memcmp(row.data(), got_dec4.data() + i * Hq * D, Hq * D * 2) != 0) {
+                    fprintf(stderr, "Global attention depends on other slots at %d\n", sample_pos[i]);
+                    exit(1);
+                }
+            }
+        }
 
         cudaFree(d_qkv); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
         cudaFree(d_o_pf); cudaFree(d_o_dec); cudaFree(d_q4);
