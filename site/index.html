@@ -3,303 +3,177 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
-  <title>HybridAFD — Hardware Planner, Receipts &amp; Calibration</title>
-  <meta name="description" content="Static hardware split planner, benchmark receipts explorer, and FabricTune physics calibration scatter for HybridAFD." />
+  <meta name="color-scheme" content="dark light" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>HybridAFD — Measured Runs</title>
+  <meta name="description" content="Measured HybridAFD benchmark receipts across NVIDIA GPUs and Apple Silicon Macs, with interactive fabric diagrams and standalone baselines." />
   <link rel="stylesheet" href="./tokens.css" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
+  <a class="skip-link" href="#main">Skip to content</a>
+
   <header class="site-header">
     <div class="header-inner">
-      <div class="brand-group">
-        <a class="brand" href="#planner" aria-label="HybridAFD Home">
-          <span class="brand-mark" aria-hidden="true"></span>
+      <div class="brand">
+        <a class="brand-mark" href="#all" id="brand-home" aria-label="HybridAFD Home">
+          <svg class="brand-glyph" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="4" width="7" height="16" rx="1.5" fill="var(--rtx)" />
+            <rect x="15" y="4" width="7" height="16" rx="1.5" fill="var(--mac)" />
+            <line x1="9" y1="9" x2="15" y2="9" stroke="var(--cyan)" stroke-width="2" />
+            <line x1="9" y1="15" x2="15" y2="15" stroke="var(--tok)" stroke-width="2" />
+          </svg>
           <b>HYBRIDAFD</b>
         </a>
         <span class="version-pill mono" id="hdr-version">v—</span>
-        <span class="priors-pill mono" id="hdr-priors">physics —</span>
       </div>
 
-      <nav class="main-nav" role="tablist" aria-label="Primary views">
-        <button class="nav-tab" role="tab" id="tab-planner" data-view="planner" aria-selected="true" aria-controls="view-planner">
-          <span>Hardware Planner</span>
-        </button>
-        <button class="nav-tab" role="tab" id="tab-receipts" data-view="receipts" aria-selected="false" aria-controls="view-receipts">
-          <span>Receipts</span>
-          <em class="nav-count mono" id="count-receipts">0</em>
-        </button>
-        <button class="nav-tab" role="tab" id="tab-calibration" data-view="calibration" aria-selected="false" aria-controls="view-calibration">
-          <span>Calibration</span>
-          <em class="nav-count mono" id="count-calibration">—</em>
-        </button>
-      </nav>
-
       <div class="header-actions">
-        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle dark and light theme" title="Toggle theme">
+        <button type="button" class="tbtn" id="theme-toggle" aria-label="Switch color theme" title="Switch light / dark theme">
           <span id="theme-label">LIGHT</span>
         </button>
-        <a class="icon-btn" href="https://github.com/swbiggart/HybridAFD" target="_blank" rel="noopener noreferrer">GITHUB</a>
+        <a class="tbtn" href="https://github.com/swbiggart/HybridAFD" target="_blank" rel="noopener noreferrer">GITHUB</a>
       </div>
     </div>
   </header>
 
-  <main class="page-main" id="main" tabindex="-1">
-    <h1 class="sr-only">HybridAFD hardware planner and benchmark evidence</h1>
-    <noscript>This site needs JavaScript to read its local data files. Use ./hybridafd plan --help for the offline planner.</noscript>
+  <main id="main" class="main-wrap">
+    <noscript>This page needs JavaScript to read its local receipts file. Browse benchmarks/receipts/ in the repository or run ./hybridafd plan --help offline.</noscript>
     <div id="load-error" class="error-banner" hidden role="alert"></div>
 
-    <!-- Trust Grammar Legend (always visible, compact) -->
-    <section class="trust-strip" aria-label="Measurement and prediction trust tiers">
-      <div class="trust-strip-item">
-        <span class="tier-badge tier-native">NATIVE</span>
-        <span>Measured on the stated hardware. Unverified means native status is unknown.</span>
-      </div>
-      <div class="trust-strip-item">
-        <span class="tier-badge tier-sim">SIM CAP</span>
-        <span>Measured under a memory cap on the listed host</span>
-      </div>
-      <div class="trust-strip-item">
-        <span class="tier-badge tier-physics">PROJECTED</span>
-        <span>Hatched ranges show prediction bands. A dash means unavailable.</span>
-      </div>
-    </section>
+    <!-- INDEX VIEW -->
+    <section id="view-index" class="page-view" aria-label="Measured runs index">
+      <header class="intro">
+        <h1>Measured runs</h1>
+        <p class="intro-lead">One model split across an NVIDIA GPU and an Apple Silicon Mac. Every number here comes from a benchmark receipt you can open.</p>
+        <p class="intro-counts mono" id="intro-counts">Loading measured runs…</p>
 
-    <!-- VIEW 1: INTERACTIVE HARDWARE PLANNER -->
-    <section id="view-planner" class="view-section" role="tabpanel" aria-labelledby="tab-planner">
-      <div class="panel controls-panel">
-        <div class="ph">
-          <h2>Plan a split <small>Choose hardware and a goal to compare offline plans.</small></h2>
-          <div class="seg" role="group" aria-label="Execution mode">
-            <button type="button" id="mode-hybrid" data-mode="hybrid" aria-pressed="true">HYBRID</button>
-            <button type="button" id="mode-standalone-gpu" data-mode="standalone_gpu" aria-pressed="false">GPU ONLY</button>
-            <button type="button" id="mode-standalone-mac" data-mode="standalone_mac" aria-pressed="false">MAC ONLY</button>
-            <button type="button" id="mode-preset" data-mode="preset" aria-pressed="false">PRESET</button>
+        <dl class="legend" aria-label="Evidence tiers">
+          <div>
+            <dt><span class="badge badge-native">NATIVE</span></dt>
+            <dd>Measured on the hardware named.</dd>
+          </div>
+          <div>
+            <dt><span class="badge badge-sim">SIM CAP</span></dt>
+            <dd>Measured on a larger host, memory capped to the hardware named.</dd>
+          </div>
+          <div>
+            <dt><span class="badge badge-standalone">STANDALONE</span></dt>
+            <dd>One machine, no split.</dd>
+          </div>
+        </dl>
+      </header>
+
+      <section class="filter-panel" aria-label="Filter measured runs">
+        <div class="filter-row">
+          <span class="filter-lab">GPU</span>
+          <div class="chip-bar" id="filter-gpu" role="group" aria-label="Filter by GPU"></div>
+        </div>
+        <div class="filter-row">
+          <span class="filter-lab">Mac</span>
+          <div class="chip-bar" id="filter-mac" role="group" aria-label="Filter by Mac memory"></div>
+        </div>
+        <div class="filter-row filter-row-split">
+          <div class="filter-group">
+            <span class="filter-lab">Show</span>
+            <div class="seg" id="filter-mode" role="group" aria-label="Filter by execution mode"></div>
+          </div>
+          <div class="filter-group">
+            <span class="filter-lab">Evidence</span>
+            <div class="seg" id="filter-tier" role="group" aria-label="Filter by evidence tier"></div>
+          </div>
+          <label class="model-select">
+            <span class="filter-lab">Model</span>
+            <select id="filter-model"></select>
+          </label>
+        </div>
+      </section>
+
+      <section class="index-section" aria-label="Measured runs table">
+        <div class="index-meta">
+          <div class="index-meta-left">
+            <span class="mono" id="index-showing"></span>
+            <button type="button" class="link-btn" id="clear-filters" hidden>Clear filters</button>
+          </div>
+          <div class="seg" id="index-view-toggle" role="group" aria-label="Index layout">
+            <button type="button" data-index-view="table" aria-pressed="true">Table</button>
+            <button type="button" data-index-view="cards" aria-pressed="false">SVG Cards</button>
           </div>
         </div>
-
-        <div class="planner-controls" id="planner-controls">
-          <label class="ctl-field" id="field-gpu">
-            <span>CUDA GPU(s)</span>
-            <select id="sel-gpu" aria-label="Select CUDA GPU configuration"></select>
-          </label>
-          <label class="ctl-field" id="field-mac">
-            <span>Apple Silicon Mac</span>
-            <select id="sel-mac" aria-label="Select Apple Silicon Mac RAM and chip"></select>
-          </label>
-          <label class="ctl-field" id="field-mac-count">
-            <span>Mac Nodes</span>
-            <select id="sel-mac-count" aria-label="Select Mac node count">
-              <option value="1">1× Mac</option>
-              <option value="2">2× Mac (EP=2)</option>
-            </select>
-          </label>
-          <label class="ctl-field" id="field-link">
-            <span>Interconnect</span>
-            <select id="sel-link"></select>
-          </label>
-          <label class="ctl-field" id="field-goal">
-            <span>Goal</span>
-            <select id="sel-goal"></select>
-          </label>
-          <label class="ctl-field" id="field-preset" hidden>
-            <span>CLI preset</span>
-            <select id="sel-preset"></select>
-          </label>
-        </div>
-
-        <div class="quick-rigs" id="quick-rigs" aria-label="Quick hardware setups">
-          <span class="lab">Quick setups</span>
-          <div class="quick-rig-list" id="quick-rig-list"></div>
-        </div>
-      </div>
-
-      <div class="planner-summary-bar" id="planner-summary-bar" role="status">Loading precomputed plans…</div>
-      <section id="comparison" class="panel" aria-label="Candidate comparison"></section>
-      <section id="plan-detail" aria-label="Focused plan"></section>
-
-      <!-- Profile-Driven Universal Fabric Topology Visual (canonical components/fabric.js) -->
-      <div class="panel fabric-panel" id="planner-fabric-panel" hidden>
-        <div class="ph">
-          <h2>Fabric Topology <small id="planner-fabric-sub">Focus a model to see its layer placement.</small></h2>
-          <div class="fabric-controls">
-            <span class="tier-badge tier-physics" id="planner-fabric-tier">PLANNED SPLIT</span>
-            <button type="button" class="tbtn" id="planner-fabric-animate" aria-pressed="false">ANIMATE FLOW</button>
-          </div>
-        </div>
-        <div class="fabric-model-pills" id="planner-fabric-models" role="group" aria-label="Select model for fabric diagram"></div>
-        <div class="fabric-stage" role="region" aria-label="Scrollable fabric diagram" tabindex="0">
-          <div class="screen fabric-screen" id="planner-fabric-stage"></div>
-        </div>
-        <div id="planner-layer-list"></div>
-        <div class="fabric-mobile-hint mono">Scroll sideways for the full diagram.</div>
-      </div>
-
-      <div id="planner-exclusions" class="results-group"></div>
-      <div id="plan-replay" class="panel"></div>
-      <details class="panel" id="private-plan">
-        <summary>Custom goals, quantization and private reports</summary>
-        <p class="note">Change capacities, floors or the selected model in the offline plan command. A private report stays in this tab and never changes the public selection.</p>
-        <div id="plan-examples"></div>
-        <p class="note">Open CLI JSON up to 2 MiB with a matching release. For older output, put the result in <code id="import-envelope"></code>. Imported commands and links are disabled.</p>
-        <div class="card-links">
-          <label for="plan-file">Local plan JSON</label>
-          <input type="file" accept=".json,application/json" id="plan-file" />
-          <button type="button" class="tbtn" id="clear-import">CLEAR</button>
-        </div>
-        <p id="import-status" role="status"></p>
-        <div id="import-results"></div>
-      </details>
-    </section>
-
-    <!-- VIEW 2: VERIFIED RECEIPTS EXPLORER -->
-    <section id="view-receipts" class="view-section" role="tabpanel" aria-labelledby="tab-receipts" hidden>
-      <div class="panel">
-        <div class="ph">
-          <h2>Receipts &amp; Standalone Baselines <small>Each run links to its source JSON.</small></h2>
-        </div>
-
-        <div class="epoch-banner" role="note">
-          <strong>Compare like workloads.</strong>
-          The 128, 256 and 512-token labels show the recorded completion budget.
-          Match the prompts, concurrency, slots and timing method before comparing throughput.
-          Cold prefill uses the actual prompt length in tokens.
-        </div>
-
-        <div class="filter-bar">
-          <label class="ctl-field">
-            <span>Model</span>
-            <select id="rec-filter-model"><option value="all">All Models</option></select>
-          </label>
-          <label class="ctl-field">
-            <span>Trust Tier</span>
-            <select id="rec-filter-tier">
-              <option value="all">All evidence</option>
-              <option value="verified_native">Native (hybrid)</option>
-              <option value="verified_sim">SIM cap (hybrid)</option>
-              <option value="unverified">Unverified (hybrid)</option>
-              <option value="standalone">Standalone Baselines</option>
-            </select>
-          </label>
-          <label class="ctl-field">
-            <span>Completion budget</span>
-            <select id="rec-filter-epoch">
-              <option value="all">All budgets</option>
-              <option value="256-tok">256 tokens</option>
-              <option value="512-tok">512 tokens</option>
-              <option value="128-tok">128 tokens</option>
-              <option value="unknown">Unknown budget</option>
-            </select>
-          </label>
-          <label class="ctl-field ctl-search">
-            <span>Search Hardware / Split</span>
-            <input id="rec-filter-search" type="search" placeholder="e.g. RTX 5090, M4 Pro, TB5, K=22..." />
-          </label>
-        </div>
-      </div>
-
-      <div id="receipt-count" role="status" class="mono"></div>
-      <div id="receipt-groups" class="view-section"></div>
-    </section>
-
-    <!-- VIEW 3: CALIBRATION SCATTER -->
-    <section id="view-calibration" class="view-section" role="tabpanel" aria-labelledby="tab-calibration" hidden>
-      <div class="panel">
-        <div class="ph">
-          <h2>FabricTune Physics Calibration <small>Prediction bands against the public calibration set</small></h2>
-          <div class="cal-controls">
-            <div class="seg" role="group" aria-label="Calibration input tier">
-              <button type="button" class="cal-tier-btn" data-cal-tier="sku_only" aria-pressed="true">SKU ONLY</button>
-              <button type="button" class="cal-tier-btn" data-cal-tier="arch_fallback" aria-pressed="false">ARCH FALLBACK</button>
-              <button type="button" class="cal-tier-btn" data-cal-tier="lock_digest" aria-pressed="false">TUNED LOCK</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="cal-kpi-strip" id="cal-kpi-strip"></div>
-
-        <div class="metric-tabs" role="group" aria-label="Calibration metric">
-          <button type="button" class="tbtn cal-metric-btn" data-metric="decode_c1_base" aria-pressed="true">C=1 Decode (Base)</button>
-          <button type="button" class="tbtn cal-metric-btn" data-metric="decode_c1_spec" aria-pressed="false">C=1 Decode (Drafted)</button>
-          <button type="button" class="tbtn cal-metric-btn" data-metric="prefill_cold" aria-pressed="false">Cold prefill</button>
-          <button type="button" class="tbtn cal-metric-btn" data-metric="memory_fit" aria-pressed="false">Peak Memory Fit (GiB)</button>
-        </div>
-
-        <div class="cal-layout">
-          <div class="screen cal-svg-wrap" id="cal-svg-wrap"></div>
-          <aside class="cal-inspector" id="cal-inspector">
-            <div class="lab">Point Inspector</div>
-            <p class="note">Hover or click any point on the scatter plot to compare the FabricTune ±band against the measured receipt value.</p>
-          </aside>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="ph">
-          <h2>Residual Table <small id="cal-table-sub">Predicted range vs measured receipt</small></h2>
-        </div>
-        <div class="tbl-wrap" role="region" tabindex="0" aria-label="Scrollable residual table">
-          <table class="lb" id="cal-table">
+        <div id="index-table-wrap" class="tbl-wrap" role="region" tabindex="0" aria-label="Measured benchmark runs">
+          <table class="runs-tbl">
+            <caption class="sr-only">Measured hybrid runs and standalone baselines grouped by model</caption>
             <thead>
               <tr>
-                <th>Run and workload</th>
-                <th>Model</th>
-                <th>Tier</th>
-                <th class="num">Displayed Range</th>
-                <th class="num">Measured</th>
-                <th class="num">Absolute deviation</th>
-                <th>Band Check</th>
+                <th scope="col">Rig</th>
+                <th scope="col">Weights</th>
+                <th scope="col">Evidence</th>
+                <th scope="col" class="num">C=1 <small>Code / Math / Prose</small></th>
+                <th scope="col" class="num">Batch <small>tok/s</small></th>
+                <th scope="col" class="num">Cold prefill <small>tok/s @ prompt</small></th>
+                <th scope="col" class="num">Warm <small>TTFT (s)</small></th>
+                <th scope="col" class="num">GPU <small>peak GiB</small></th>
+                <th scope="col" class="num">Mac <small>peak GiB</small></th>
               </tr>
             </thead>
-            <tbody id="cal-tbody"></tbody>
+            <tbody id="index-tbody"></tbody>
           </table>
         </div>
-      </div>
+        <div id="index-cards" class="cards-groups" hidden aria-label="Measured benchmark SVG cards"></div>
+        <div id="index-empty" class="empty-state" hidden>No measured runs match these filters. Clear a filter to see all runs.</div>
+      </section>
+
+      <aside class="offline-callout" aria-label="Offline CLI planning">
+        <div>
+          <strong>Different hardware?</strong>
+          <span>Run the offline planner locally to compute a split for your own GPU and Mac memory:</span>
+        </div>
+        <div class="cmd-inline">
+          <code>./hybridafd plan --model auto --vram 32 --mac-ram 96</code>
+          <button type="button" class="copy-btn" data-copy="./hybridafd plan --model auto --vram 32 --mac-ram 96" aria-label="Copy offline plan command">COPY</button>
+        </div>
+      </aside>
     </section>
+
+    <!-- RUN DETAIL VIEW (#run=<id>) -->
+    <article id="view-run" class="page-view" hidden aria-label="Measured run details">
+      <nav class="run-nav" aria-label="Run navigation">
+        <a class="tbtn" href="#all" id="back-to-index">← ALL RUNS</a>
+        <div class="run-pager" id="run-pager"></div>
+      </nav>
+
+      <header class="run-header" id="run-header"></header>
+      <section class="kpi-strip" id="run-kpis" aria-label="Headline measured metrics"></section>
+      <section class="section-block" id="run-card" hidden aria-label="Benchmark summary card"></section>
+      <section class="detail-grid" id="run-tables" aria-label="Throughput and prefill measurements"></section>
+      <section class="section-block" id="run-fidelity" hidden aria-label="Model fidelity"></section>
+      <section class="section-block" id="run-siblings" aria-label="Other measured runs for this model"></section>
+
+      <section class="section-block" id="run-fabric-section" aria-label="Fabric topology">
+        <div class="sec-head">
+          <div>
+            <h2>Fabric topology</h2>
+            <p class="sec-sub" id="run-fabric-sub">Hover a layer or open the layer table.</p>
+          </div>
+          <button type="button" class="tbtn" id="run-fabric-animate" aria-pressed="false">ANIMATE</button>
+        </div>
+        <div class="fabric-stage" id="run-fabric-stage"></div>
+        <div class="layer-list" id="run-layer-list"></div>
+      </section>
+
+      <section class="section-block" id="run-reproduce" aria-label="Reproduce this run"></section>
+      <section class="section-block" id="run-evidence" aria-label="Receipt evidence and summary card"></section>
+    </article>
   </main>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>HybridAFD · Static precomputed release artifact (<span class="mono" id="ftr-meta">—</span>)</span>
-      <span>Offline planner data · Apache-2.0</span>
+      <span>HybridAFD · Apache-2.0 · Measured receipts only</span>
+      <span class="mono" id="ftr-meta">—</span>
     </div>
   </footer>
 
-  <!-- SVG Card & Measured Fabric Topology Modal -->
-  <dialog class="modal-backdrop" id="card-modal" aria-labelledby="modal-title">
-    <div class="modal-dialog panel">
-      <div class="modal-head">
-        <div>
-          <h3 id="modal-title">Benchmark receipt</h3>
-          <div class="mono modal-sub" id="modal-sub"></div>
-        </div>
-        <div class="modal-actions">
-          <div class="seg" id="modal-tab-seg" role="group" aria-label="Receipt visual">
-            <button type="button" id="modal-tab-card" data-modal-tab="card" aria-pressed="true">SUMMARY CARD</button>
-            <button type="button" id="modal-tab-fabric" data-modal-tab="fabric" aria-pressed="false">FABRIC</button>
-          </div>
-          <button type="button" class="tbtn" id="modal-fabric-animate" aria-pressed="false" hidden>ANIMATE FLOW</button>
-          <a class="tbtn" id="modal-json-link" href="#" target="_blank" rel="noopener noreferrer">RECEIPT JSON</a>
-          <a class="tbtn" id="modal-svg-link" href="#" target="_blank" rel="noopener noreferrer">OPEN SVG</a>
-          <button class="tbtn" id="modal-close" type="button">CLOSE</button>
-        </div>
-      </div>
-      <div class="modal-body">
-        <img id="modal-img" alt="HybridAFD benchmark summary card" />
-        <div id="modal-fabric-wrap" class="modal-fabric-wrap" hidden>
-          <div class="fabric-stage" role="region" aria-label="Scrollable fabric diagram" tabindex="0">
-            <div class="screen fabric-screen" id="modal-fabric-stage"></div>
-          </div>
-          <div id="modal-layer-list"></div>
-          <div class="fabric-mobile-hint mono">Scroll sideways for the full diagram.</div>
-        </div>
-      </div>
-    </div>
-  </dialog>
-
-  <div id="tip" role="tooltip" aria-hidden="true"></div>
-
+  <div id="tip" class="tip" aria-hidden="true"></div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

@@ -18,7 +18,7 @@ All profiles below are certified on the `v0.4.0` engine with adaptive 5-layer `A
 | **2× RTX PRO 6000** (`192 GiB`, TP=2) + **1× 512 GB M5 Ultra** (`100GbE`) | `K=16`, `131K` paged KV pool, `8` slots | **36.76** / 21.70 tok/s (`1.69×`) | `35.6 / 39.9 /` **48.7** | `196` / `241 tok/s` | **0.062s** / **0.181s** | `187.41 GiB` (`93.89 + 93.52`) / `409.38 GiB` | [JSON](../../benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json) |
 
 - **Dual-Mac `EP=2` Scaling:** Adding a second `512 GB` M5 Ultra over `4× Thunderbolt 5 RDMA` raises `C=8` aggregate throughput from **`48.70 → 72.90 tok/s`** (`1.50×`), increases `C=4` from **`39.92 → 59.74 tok/s`** (`1.50×`), and unlocks **`8×` longer context (`131K → 1M` paged KV pool: `1,136,128` tokens shared across `8` slots)** while reducing wired memory per Mac from `409.38 GiB` to `235.36 GiB`.
-- **Peak Code Speed:** On `code` prompts, `Ergo-dspark` reaches **`48.57 tok/s`** pooled (`K=9`) and **`41.61 tok/s`** (`K=16`), SHA-256 bit-exact on all `7/7` prompts.
+- **Peak Code Speed:** On `code` prompts, `Ergo-dspark` reaches **`48.57 tok/s`** (`K=9`, `47.30` math / `26.21` prose) and **`41.61 tok/s`** (`K=16`, `38.73` math / `26.35` prose), SHA-256 bit-exact on all `7/7` prompts.
 
 ---
 

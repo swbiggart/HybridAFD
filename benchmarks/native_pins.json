@@ -1,0 +1,23 @@
+{
+  "schema": "hybridafd.native_pins.v1",
+  "digest_mode": "canonical_unpacked_without_placement_layers",
+  "description": "Reviewed canonical SHA-256 pins certifying uncapped native hybrid receipts that predate top-level trust metadata. Hashes unpacked receipt JSON (excluding export-stripped topology.placement.layers) so identical pins verify both lab and exported public receipts; any other change fails closed to unverified.",
+  "pins": [
+    {
+      "receipt_path": "benchmarks/receipts/glm53_flash_fp8_1x6000_m5ultra512.json",
+      "sha256": "64fbb589ed61e98375f1db3a54977936e4881c6ca1937cd46c3326e910d016f4"
+    },
+    {
+      "receipt_path": "benchmarks/receipts/hy4_flash_fp8_1x6000_m5max128.json",
+      "sha256": "15627543f425610e79649699c8743fd2a0e97450b4ba71a8bb375df63d76ec50"
+    },
+    {
+      "receipt_path": "benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json",
+      "sha256": "505e0b41181f11c58b30d5e71e4c7c4a712cd9073c9ce2341c3de8fd7d881f6a"
+    },
+    {
+      "receipt_path": "benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json",
+      "sha256": "b4aa7334225602a7f47d3a56c5608a8b72dcf4503d0c649a116686bef4bb303e"
+    }
+  ]
+}
