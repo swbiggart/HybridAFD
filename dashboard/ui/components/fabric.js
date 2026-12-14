@@ -902,6 +902,8 @@ export function renderFabricSvg(topo, opts = {}) {
       }
     }
 
+    const wkDev = wk.device || wk.label || "";
+    const wkSub = [wkDev, wk.bw_gb_s ? `${fint(wk.bw_gb_s)} GB/s` : ""].filter(Boolean).join(" · ");
     if (tot != null && tot > 0) {
       const lr = lin(0, tot, FAB.mx0, FAB.mx0 + FAB.mW);
       const barCol = (act != null && lim != null && lim > 0 && act / lim >= 0.95) ? "var(--caution)" : wCol;
@@ -910,15 +912,15 @@ export function renderFabricSvg(topo, opts = {}) {
         M(FAB.mx0 + FAB.mW, ly - 10, act != null ? `${fmt(act, 1)} / ${fmt(lim, 0)} GiB (${fmt(tot, 0)} tot)` : `${fmt(tot, 0)} GiB ${wk.memory_type || ""}`, { "text-anchor": "end", "font-size": 9 }),
         s("rect", { x: FAB.mx0, y: ly, width: FAB.mW, height: 10, fill: wCol, "fill-opacity": 0.16 }),
         act != null ? s("rect", { x: FAB.mx0, y: ly, width: Math.max(2, lr(Math.min(act, tot)) - FAB.mx0), height: 10, fill: barCol }) : null,
-        lim != null ? s("path", { d: `M${_n2(clamp(lr(lim), FAB.mx0, FAB.mx0 + FAB.mW))} ${ly - 3}v16`, stroke: "var(--ink-1)", "stroke-width": 1.25 }) : null,
-        M(FAB.mx0, ly + 23, `${wk.device}${wk.bw_gb_s ? ` · ${fint(wk.bw_gb_s)} GB/s` : ""}`, { "font-size": 9, fill: "var(--ink-3)" })
+        lim != null ? s("path", { d: `M${_n2(clamp(lr(lim), FAB.mx0, FAB.mx0 + FAB.mW))} ${ly - 3}v16`, stroke: "var(--ink-1)", "stroke-width": 1.25 }) : null
       );
+      if (wkSub) svg.append(M(FAB.mx0, ly + 23, wkSub, { "font-size": 9, fill: "var(--ink-3)" }));
     } else {
       svg.append(
         T(FAB.mx0, ly - 10, `${wk.label.toUpperCase()} RESIDENCY`, { fill: wBright, "font-size": 10 }),
-        M(FAB.mx0 + FAB.mW, ly - 10, act != null ? `${fmt(act, 1)} GiB active` : "capacity unreported", { "text-anchor": "end", "font-size": 9, fill: "var(--ink-3)" }),
-        M(FAB.mx0, ly + 8, `${wk.device}${wk.bw_gb_s ? ` · ${fint(wk.bw_gb_s)} GB/s` : ""}`, { "font-size": 9, fill: "var(--ink-3)" })
+        M(FAB.mx0 + FAB.mW, ly - 10, act != null ? `${fmt(act, 1)} GiB active` : "capacity unreported", { "text-anchor": "end", "font-size": 9, fill: "var(--ink-3)" })
       );
+      if (wkSub) svg.append(M(FAB.mx0, ly + 8, wkSub, { "font-size": 9, fill: "var(--ink-3)" }));
     }
   } else {
     // Multi-Worker (2..N workers): stacked combs, per-worker midpoint buses & risers, staggered peer brackets
