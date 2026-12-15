@@ -172,7 +172,8 @@ class TestStandaloneCliEndToEnd(unittest.TestCase):
         }
         self.assertEqual({cand["model"] for cand in p_auto["candidates"]}, expected_standalone)
         self.assertIn("qwen4-35b-fp8", expected_standalone)
-        self.assertNotIn("deepseek-v41-flash", expected_standalone)
+        self.assertIn("deepseek-v41-flash", expected_standalone)
+        self.assertNotIn("glm-5.3-mxfp4", expected_standalone)
 
         rc_bad, err_bad = _run_cli_json([
             "plan", "--standalone", "gpu", "--preset", "1x-rtx5090-48g-qwen4-fp8", "--json",

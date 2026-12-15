@@ -2,6 +2,18 @@
 
 All notable changes to HybridAFD are documented in this file.
 
+## [0.4.1] - 2026-12-15
+
+### DeepSeek-V4.1-Flash-1214 Integration, Standalone 512 GB Metal 4 Server & Native Multimodal Vision
+- **`deepseek-ai/DeepSeek-V4.1-Flash-1214` (pinned HF revision `1589ebaad349c28fa53ee02584ff0b48c1728522`):** Updated the `deepseek-v41-flash` catalog entry, CUDA coordinator, and standalone Metal 4 runner to the `1214` checkpoint with DSML parallel tool calling (`4/4` non-stream and streaming verified), native 32-layer BF16 Vision Transformer (`--vision`, CUDA + Metal 4), Engram virtual-ID image masking (`L1`/`L14`), and uncompressed 100GbE prefill (`AFD_PREFILL_COMPRESS=0`).
+- **Standalone 512 GB M5 Ultra Runner (`hybridafd-dsv41-mac-server`, `scripts/build_dsv41_mac.sh`):** Added a dedicated Metal 4 standalone server (`--standalone`) with disk-cached Engram (`17 GiB` LRU cache, `296.4 GiB` Metal / `318.7 GiB` physical peak, `0.00 MB` Mac swap growth) and full `--vision` + DSML parallel tool support: **`93.61 tok/s`** `C=1` pooled (`110.4` code / `111.3` math / `62.4` prose; `51.42` undrafted, `1.82×`), **`134.75 tok/s`** `C=8`, **`1,362` / `1,544 tok/s`** `8K`/`32K` cold prefill (`0.014s` / `0.031s` warm), `7/7` `C=1` + `C=2..8` + `8K`/`32K` bit-exact `ON == OFF` parity.
+- **Re-Measured Hybrid `DeepSeek-V4.1-Flash-1214` Profiles (Zero-Blast `v0.4.1`, `100%` `C=1..16` & `8K`/`32K` Bit-Exact `ON == OFF`, `0.00 MB` Mac Δswap, NVMe Engram):**
+  - **`2× RTX PRO 6000 + 2× sim-96G Ultra (K=22, 25G+ TB5 NIC + TB5 RDMA)`:** **`163.20 tok/s`** `C=1` (`211.2` code / `191.9` math / `94.7` prose; `68.43` OFF, `2.38×`), **`399.17 tok/s`** `C=8` (`2.96×` vs standalone M5 Ultra `C=8`), **`508.05 tok/s`** `C=16`, **`8,814` / `12,467 tok/s`** `8K`/`32K` cold prefill (`0.035s` warm, `8.08×` vs standalone M5 Ultra), `186.4 GiB` GPU / `61.2 GiB/Mac`.
+  - **`1× RTX PRO 6000 + sim-256G Ultra (K=10, TP=1)`:** **`112.63 tok/s`** `C=1` (`133.2` code / `136.7` math / `70.2` prose; `50.74` OFF, `2.22×`), **`218.45 tok/s`** `C=8` (`1.62×` vs standalone `C=8`), **`287.07 tok/s`** `C=16`, **`3,250` / `3,918 tok/s`** `8K`/`32K` cold prefill (`0.035s` warm), `93.9 GiB` GPU / `202.2 GiB` Mac.
+  - **`sim-5090 (31.8G) + 512G Ultra (K=0, TP=1)`:** **`92.97 tok/s`** `C=1` (`106.2` code / `111.7` math / `58.5` prose; `40.83` OFF, `2.28×`), **`169.87 tok/s`** `C=8` (`1.26×` vs standalone `C=8`), **`198.43 tok/s`** `C=16`, **`2,076` / `2,512 tok/s`** `8K`/`32K` cold prefill (`0.049s` warm), `23.9 GiB` GPU / `269.5 GiB` Mac.
+  - *Engram Resident Control Note:* All three hybrid `v0.4.1` runs used async PCIe NVMe Engram (`188.8 GiB` tables on a `183 GiB`-RAM Linux host) without a paired `rtx_ram` resident control (`rtx_ram` requires `>= 220 GiB` host RAM).
+- **Standalone SVG Cards & Zero-Blast Release Isolation (`dashboard/card_svg.py`, `dashboard/publish_tiles.py`):** Added generated standalone benchmark cards (including [`docs/assets/cards/standalone-m5ultra-512g-deepseek-v41-flash/card.svg`](docs/assets/cards/standalone-m5ultra-512g-deepseek-v41-flash/card.svg)) and isolated all `DeepSeek-V4.1-Flash-1214` native changes behind `deepseek_v41`-scoped build/dependency boundaries so all `27/27` non-DS4.1 receipts and baselines retain their exact `v0.4.0` chip-scoped fingerprints with zero waivers (`31/31` fresh).
+
 ## [0.4.0] - 2026-12-14
 
 ### Qwen4-35B-A3B Official-Weights `BF16+FP8` Sandwiches, Fidelity Cards & Multi-Stream `DFlash2`

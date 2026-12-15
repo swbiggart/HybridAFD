@@ -3,11 +3,17 @@
   "engine": "d553d649f2843c2d9b691ac90d5a9f6ab9a497ef",
   "receipts": {
     "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json": "73288466371bd30e2cbf809964455bf4e3d24d8b5856941cc76606e199fa4c19",
-    "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json": "d438d6b8f54b99345a68e780e207b7b1e619016101c9deccaefe9773d48acfc0",
+    "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json": "a16bbabb5de564b3779e98950597853ee35e566da94f148bcf216532e80ce5d6",
     "benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json": "935c8f5d2384458de444eaa17a8664c22dca4e729736cd9b07e9c0824f61169c",
     "benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json": "c80d447e59cd2a642987e5088fe83fa12d28462275873484233e919009344f56"
   },
   "report_sha256": "566df1064930d5759491c38c5a97ebf3ba3e54d96f51d870b119bde4e9cd1d17",
-  "rpc_report_sha256": "9f826bf1eeab397e060af011df46e0c915f65dcec76e03651f55e0f8a5dc56fd",
-  "findings_sha256": "160a8252115de136cb661591880c7e3de558d69c74cade40a41c661d14d42b67"
+  "rpc_report_sha256": "8cca4efbbfc6c764788530d4408d5a498ac1a724ae25481c70237762d3b901ee",
+  "findings_sha256": "32d8358e4bf85456071953d9e017b8c3c10290dac3a874467e597172f4e8b8c5",
+  "receipt_engines": {
+    "benchmarks/receipts/qwen4_35b_fp8_sim5090_m4pro48.json": "d553d649f2843c2d9b691ac90d5a9f6ab9a497ef",
+    "benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json": "8d1a745e87a790e9dd7af2944193a60019136d94",
+    "benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json": "d553d649f2843c2d9b691ac90d5a9f6ab9a497ef",
+    "benchmarks/receipts/workstation_ergo_1.1t_2x6000_2xstudio512_k9_1m_tb5_rdma.json": "d553d649f2843c2d9b691ac90d5a9f6ab9a497ef"
+  }
 }

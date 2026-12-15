@@ -217,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--dspark-policy", default=None, choices=("adaptive", "fixed"), help="DSpark depth policy: adaptive (per-position acceptance EMA, default) or fixed.")
     p_s.add_argument("--dspark-min-k", type=int, default=None, help="Minimum adaptive DSpark draft length (1..dspark-block; default 1).")
     p_s.add_argument("--engram-offload", default=None, choices=("auto", "rtx_ram", "nvme", "l14_nvme"), help="DeepSeek-V4.1 Engram offload mode (sets AFD_ENGRAM_OFFLOAD=auto|rtx_ram|nvme|l14_nvme).")
+    p_s.add_argument("--engram-dir", default=None, help="Optional directory containing packed Engram binaries (`engram-manifest.json`, `engram-token-map.bin`, `engram-l*.bin`) for standalone Mac or split serving.")
+    p_s.add_argument("--vision", action="store_true", help="Enable vision encoder (ViT + aligner) for multimodal models declaring `has_vision=true`.")
     p_s.add_argument("--ple-offload", default=None, choices=("auto", "ram", "rtx_ram", "nvme"), help="Qwen4-35B-A3B L2 PLE offload mode (auto, ram, rtx_ram, or nvme).")
     p_s.add_argument("--remote-quant", default=None, choices=("mxfp4", "nvfp4", "fp8", "bf16", "fp8_pt"), help="Experimental mixed precision (mxfp4, nvfp4, fp8, bf16, or fp8_pt). Omit to require matching precision.")
     p_s.add_argument("--fp8-weights", default=None, help="Secondary official FP8 checkpoint directory for single-GPU --standalone BF16+FP8 sandwiches (BF16 mask-capable model + --local-layer-mask).")

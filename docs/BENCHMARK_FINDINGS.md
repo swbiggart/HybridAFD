@@ -1,4 +1,4 @@
-# Benchmark findings for v0.4.0
+# Benchmark findings for v0.4.1
 
 The table below each profile records measurements that triggered review. The first run remains the published result. Follow-up measurements help explain the difference.
 
@@ -71,9 +71,9 @@ Worker non-GPU interval of 227.73 us on 48 GB M4 Pro over 2.5 GbE reflects 2.5 G
 
 | Run and measure | Reference | Measured | Change | Review threshold |
 | --- | ---: | ---: | ---: | ---: |
-| [Worker outside GPU](RPC_TIMING.md) | — | 213.22 µs | — | 180 µs |
+| [Worker outside GPU](RPC_TIMING.md) | — | 188.39 µs | — | 180 µs |
 
-Worker non-GPU interval of 213.22 us on single-Mac K=0 two-lane staggered ping-pong (avg_inflight_rpcs=1.56, avg_queue_wait_us=191.51 us) reflects sibling-lane Metal queue wait plus non-gated command submit; transport (170.64 <= 205.41 us) and combined residual (383.86 <= 385.41 us, payload_extra_us=3.08 us) both pass.
+Worker non-GPU interval of 188.39 us on single-Mac K=0 two-lane staggered ping-pong (avg_inflight_rpcs=1.54, avg_queue_wait_us=167.71 us) reflects sibling-lane Metal queue wait plus non-gated command submit (down from 213.22 us in v0.4.0); transport (136.87 <= 168.26 us) and combined residual (325.27 <= 348.26 us, payload_extra_us=2.96 us) both pass.
 
 ## [workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe](../benchmarks/receipts/workstation_ergo_1.1t_2x6000_1xstudio512_k16_100gbe.json)
 

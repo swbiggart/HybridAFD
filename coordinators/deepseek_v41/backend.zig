@@ -4,6 +4,7 @@ const std = @import("std");
 const host = @import("dsv41");
 const c = @import("c_abi.zig");
 const dspark_adaptive = @import("dspark_adaptive.zig");
+const vision_prep = @import("vision_prep_cpu.zig");
 const afd_common = @import("afd_common");
 const wire = afd_common.afd_client;
 const stats_http = afd_common.stats_http;
@@ -32,6 +33,12 @@ const SlotState = struct {
     last_from_prefill: u32 = 0,
     hist: std.ArrayList(u32) = .empty,
     first_mask: std.ArrayList(u32) = .empty,
+    pending_images: []const lanes.stream.Image = &.{},
+};
+
+const VisPrep = struct {
+    io: std.Io,
+    cfg: vision_prep.Config,
 };
 
 pub const Options = struct {
@@ -61,6 +68,10 @@ pub const Options = struct {
     nic0_src_ip: []const u8 = "",
     nic1_iface: []const u8 = "",
     nic1_src_ip: []const u8 = "",
+    vision: bool = false,
+    image_tokens: u32 = 4096,
+    max_images: u32 = 4,
+    io: ?std.Io = null,
 };
 
 pub const Backend = struct {
@@ -88,6 +99,8 @@ pub const Backend = struct {
     stats_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stats_fd: std.posix.fd_t = -1,
     stats_thread: ?std.Thread = null,
+    // Optional multimodal vision image preparer (active when --vision and model-vision.safetensors loaded)
+    vis_prep: ?VisPrep = null,
 
     pub fn open(gpa: Allocator, opt: Options) !*Backend {
         const b = try gpa.create(Backend);
@@ -110,6 +123,8 @@ pub const Backend = struct {
 
         const drafts_enabled = opt.drafts and !envTruthy("AFD_NO_MTP") and !envTruthy("TF_AFD_NO_MTP");
         const dspark_block = std.math.clamp(opt.dspark_block, 1, dspark_adaptive.MAX_BLOCK);
+        const feature_flags: u32 = (if (drafts_enabled) c.AFD_CFG_FLAG_DSPARK else 0) |
+            (if (opt.vision) c.AFD_CFG_FLAG_VISION else 0);
         var cfg: c.AfdConfig = .{
             .ckpt_dir = ckpt_z.ptr,
             .peer_host = peer_z.ptr,
@@ -121,7 +136,7 @@ pub const Backend = struct {
             .max_context = opt.max_context,
             .pingpong = opt.pingpong,
             .intra_pingpong = opt.intra_pingpong,
-            .use_dspark = if (drafts_enabled) 1 else 0,
+            .use_dspark = feature_flags,
             .prefill_compress = opt.prefill_compress,
             .dspark_block = dspark_block,
             .prefix_cache_bytes = opt.prefix_cache_bytes,
@@ -137,6 +152,18 @@ pub const Backend = struct {
 
         const eng = c.afd_init(&cfg) orelse return error.AfdInitFailed;
         errdefer c.afd_shutdown(eng);
+
+        var vis_prep: ?VisPrep = null;
+        if (opt.vision) {
+            if (c.afd_has_vision(eng) == 0) {
+                std.log.err("dsv41 hybrid-afd: --vision requested but model-vision.safetensors / bias_vl was not loaded in {s}", .{opt.ckpt_dir});
+                return error.VisionTowerMissing;
+            }
+            const io_val = opt.io orelse return error.VisionIoMissing;
+            const vcfg = try vision_prep.Config.parseFromDir(gpa, io_val, opt.ckpt_dir);
+            try vcfg.check();
+            vis_prep = .{ .io = io_val, .cfg = vcfg };
+        }
 
         var dims: c.AfdModelDims = std.mem.zeroes(c.AfdModelDims);
         if (c.afd_get_model_dims(eng, &dims) != 0 or dims.vocab == 0 or dims.hidden == 0) {
@@ -182,6 +209,7 @@ pub const Backend = struct {
             .masked_row = masked_row,
             .pick_vals = pick_vals,
             .pick_ids = pick_ids,
+            .vis_prep = vis_prep,
         };
 
         if (opt.stats_port > 0) {
@@ -214,8 +242,34 @@ pub const Backend = struct {
             .memory = .{ .ctx = b, .read = memoryFn },
             .health = .{ .ctx = b, .read = healthyFn },
             .close = closeFn,
+            .vision = b.visionOpt(),
             .calib = if (host.calib_env.Knobs.fromEnv().file) |f| .{ .file = f } else .{ .mode = "measure" },
         };
+    }
+
+    fn visionOpt(b: *Backend) ?api.Vision {
+        const vp = &(b.vis_prep orelse return null);
+        return .{
+            .ctx = vp,
+            .prepare = prepareImageFn,
+            .image_token = vp.cfg.image_token_id,
+            .image_tokens = b.opt.image_tokens,
+            .max_images = b.opt.max_images,
+            .explain = explainImageErr,
+        };
+    }
+
+    fn explainImageErr(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.TooFewTokens => "the visual-token budget is too small",
+            else => null,
+        };
+    }
+
+    fn prepareImageFn(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+        const vp: *const VisPrep = @ptrCast(@alignCast(ctx));
+        const got = try vision_prep.prepare(vp.io, a, bytes, max_tokens, vp.cfg);
+        return .{ .pixels = got.pixels, .gh = got.gh, .gw = got.gw, .tokens = got.tokens, .hash = got.hash };
     }
 
     fn self(ptr: *anyopaque) *Backend {
@@ -233,6 +287,7 @@ pub const Backend = struct {
                 .release = release,
                 .resumed = resumedFn,
                 .first_mask = firstMaskFn,
+                .images = setImagesFn,
             },
         };
     }
@@ -251,15 +306,33 @@ pub const Backend = struct {
         };
     }
 
+    fn envF64(name: [*:0]const u8) ?f64 {
+        const raw = std.c.getenv(name) orelse return null;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len == 0) return null;
+        return std.fmt.parseFloat(f64, s) catch null;
+    }
+
     fn calibrate(ptr: *anyopaque, gpa: Allocator, _: std.Io, _: []const u8, _: host.calib_env.Knobs, _: host.calib_env.Shape) anyerror!host.calib_lanes.Boot {
         const b = self(ptr);
         const n_rows: usize = 64;
         const verify = try gpa.alloc(f64, n_rows);
         errdefer gpa.free(verify);
-        // HybridAFD Blackwell + M5 Ultra verify latency model (replaces Mac-only 42/117 ms default
-        // so TensorFold's cost-depth planner prices drafts accurately across C=1..16).
-        const base_ms: f64 = if (b.opt.tp_size == 1) 24.0 else 17.5;
-        const slope_ms: f64 = if (b.opt.tp_size == 1) 0.70 else 0.55;
+        // K-aware HybridAFD Blackwell + M5 Ultra verify latency model calibrated to measured receipts:
+        //   - TP=1 K=0 (SIM 5090 + 512G Mac): ~26.5 + 2.85 ms/row (~39.9 ms @ B=5)
+        //   - TP=2 K=22 (2x RTX 6000 + 2x Mac): ~15.0 + 1.50 ms/row (~22.7 ms @ B=5)
+        // Replaces the old flat 24.0 + 0.70 / 17.5 + 0.55 curves that underpriced rows 2.5-4x.
+        const k_f: f64 = @floatFromInt(b.opt.local_layers);
+        const default_base: f64 = if (b.opt.tp_size == 1)
+            26.5 - 6.0 * std.math.clamp(k_f / 20.0, 0.0, 1.0)
+        else
+            21.0 - 6.0 * std.math.clamp(k_f / 22.0, 0.0, 1.0);
+        const default_slope: f64 = if (b.opt.tp_size == 1)
+            2.85 - 1.05 * std.math.clamp(k_f / 20.0, 0.0, 1.0)
+        else
+            2.20 - 0.70 * std.math.clamp(k_f / 22.0, 0.0, 1.0);
+        const base_ms: f64 = envF64("AFD_VERIFY_BASE_MS") orelse default_base;
+        const slope_ms: f64 = envF64("AFD_VERIFY_SLOPE_MS") orelse default_slope;
         for (verify, 0..) |*v, idx| {
             v.* = base_ms + slope_ms * @as(f64, @floatFromInt(idx));
         }
@@ -327,32 +400,85 @@ pub const Backend = struct {
         return b.slots[slot].resumed;
     }
 
+    fn setImagesFn(ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+        const b = self(ptr);
+        if (b.vis_prep == null) return error.NoImages;
+        if (slot >= b.slots.len) return error.BadOptions;
+        b.slots[slot].pending_images = images;
+    }
+
     fn prefill(ptr: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const b = self(ptr);
         if (slot >= b.slots.len or ids.len == 0) return error.BadOptions;
+        const s = &b.slots[slot];
+        const imgs = s.pending_images;
+        s.pending_images = &.{};
         var resumed_len: u32 = 0;
         var taps_rows: u32 = 0;
-        const rc = c.afd_prefill(
+        var vid_ids: ?[]u32 = null;
+        defer if (vid_ids) |v| b.gpa.free(v);
+        const prompt_ids: []const u32 = if (imgs.len > 0) blk: {
+            const out = try b.gpa.dupe(u32, ids);
+            errdefer b.gpa.free(out);
+            for (imgs) |im| {
+                if (@as(u64, im.at) + im.tokens > ids.len) return error.BadImageSpan;
+                for (0..im.tokens) |p| {
+                    out[im.at + p] = vision_prep.vid(im.hash, @intCast(p));
+                }
+            }
+            vid_ids = out;
+            break :blk out;
+        } else ids;
+        const rc = if (imgs.len > 0) blk: {
+            const c_imgs = try b.gpa.alloc(c.AfdImageIn, imgs.len);
+            defer b.gpa.free(c_imgs);
+            for (imgs, c_imgs) |im, *dst| {
+                dst.* = .{
+                    .at = im.at,
+                    .tokens = im.tokens,
+                    .gh = im.gh,
+                    .gw = im.gw,
+                    .pixels = im.pixels.ptr,
+                };
+            }
+            break :blk c.afd_prefill_vision(
+                b.eng,
+                slot,
+                prompt_ids.ptr,
+                @intCast(prompt_ids.len),
+                c_imgs.ptr,
+                @intCast(c_imgs.len),
+                &resumed_len,
+                &taps_rows,
+                b.win_logits.ptr,
+            );
+        } else c.afd_prefill(
             b.eng,
             slot,
-            ids.ptr,
-            @intCast(ids.len),
+            prompt_ids.ptr,
+            @intCast(prompt_ids.len),
             &resumed_len,
             &taps_rows,
             b.win_logits.ptr,
         );
         if (rc != 0) {
+            if (rc == -3 or rc == -4 or rc == -5 or rc == -6) {
+                return switch (rc) {
+                    -5 => error.BadImageSpan,
+                    -6 => error.InvalidTokenId,
+                    else => error.VisionUnavailable,
+                };
+            }
             b.failed = true;
             return error.AfdPrefillFailed;
         }
-        const s = &b.slots[slot];
         s.resumed = resumed_len;
         s.last_taps_rows = taps_rows;
         s.last_from_prefill = 1;
-        s.len = ids.len;
-        s.base = ids.len;
+        s.len = prompt_ids.len;
+        s.base = prompt_ids.len;
         s.hist.clearRetainingCapacity();
-        try s.hist.appendSlice(b.gpa, ids);
+        try s.hist.appendSlice(b.gpa, prompt_ids);
 
         const row = b.applyMaskIfNeeded(b.win_logits[0..b.vocab], s.first_mask.items);
         s.first_mask.clearRetainingCapacity();
@@ -540,6 +666,7 @@ pub const Backend = struct {
         if (slot >= b.slots.len) return;
         _ = c.afd_slot_release(b.eng, slot);
         const s = &b.slots[slot];
+        s.pending_images = &.{};
         s.hist.clearRetainingCapacity();
         s.first_mask.clearRetainingCapacity();
         s.len = 0;

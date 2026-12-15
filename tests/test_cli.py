@@ -43,9 +43,20 @@ from cli.ports import DEFAULT_API_PORT, DEFAULT_STATS_PORT, default_stats_port
 from cli.worker_cmd import run_worker_cmd
 
 
+def _stamp_fake_dsv41_rev(root: Path) -> None:
+    dsv41 = Catalog.load().get_model("deepseek-v41-flash")
+    rev = dsv41.get("upstream_revision")
+    if rev:
+        (root / ".hybridafd_revision.json").write_text(
+            json.dumps({"model": "deepseek-v41-flash", "upstream_revision": rev}),
+            encoding="utf-8",
+        )
+
+
 def _make_fake_weights(root: Path, *, shards: int = 2) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v41", "num_hidden_layers": 40}), encoding="utf-8")
+    _stamp_fake_dsv41_rev(root)
     for i in range(1, shards + 1):
         (root / f"model-{i:05d}-of-{shards:05d}.safetensors").write_bytes(b"0" * 64)
     return root
@@ -54,6 +65,7 @@ def _make_fake_weights(root: Path, *, shards: int = 2) -> Path:
 def _make_fake_dsv41_gpu_weights(root: Path, *, local_layers: int = 20) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v41", "num_hidden_layers": 40}), encoding="utf-8")
+    _stamp_fake_dsv41_rev(root)
     (root / "model-top.safetensors").write_bytes(b"0" * 64)
     for layer_idx in range(local_layers):
         (root / f"model-layer-{layer_idx:02d}.safetensors").write_bytes(b"0" * 64)
@@ -1516,12 +1528,12 @@ class TestHybridAFDCLI(unittest.TestCase):
                 )
             )
 
-        # 2. download, worker, and serve must reject DeepSeek K in {27, 30}
+        # 2. download, worker, and serve must reject DeepSeek K above split bound (max_local_layers=39)
         with tempfile.TemporaryDirectory() as td:
             wdir = _make_fake_dsv41_gpu_weights(Path(td) / "ds-gpu", local_layers=20)
             fake_bin = Path(td) / "hybridafd-dsv41-server"
             fake_bin.write_bytes(b"#!/bin/sh\n")
-            for bad_k in (27, 30):
+            for bad_k in (40, 42):
                 with self.assertRaises(HybridAFDError) as c_dl:
                     run_download_cmd(
                         SimpleNamespace(
@@ -2119,17 +2131,17 @@ class TestHybridAFDCLI(unittest.TestCase):
             parser.parse_args([
                 "plan", "--vram", "32", "--gpus", "1", "--mac-ram", "512",
                 "--model", "deepseek-v41-flash", "--local-layers", "0",
-                "--context", "131072", "--engram-offload", "rtx_ram",
+                "--context", "131072", "--engram-offload", "nvme",
             ])
         )
         self.assertTrue(p_5090_k0_131k["ok"])
         self.assertEqual(p_5090_k0_131k["selected"]["performance"]["source"], "estimated")
-        # Matching 64K context + Host-RAM Engram -> measured!
+        # Matching 64K context + Async-NVMe Engram -> measured!
         p_5090_k0 = run_plan_cmd(
             parser.parse_args([
                 "plan", "--vram", "32", "--gpus", "1", "--mac-ram", "512",
                 "--model", "deepseek-v41-flash", "--local-layers", "0",
-                "--context", "65536", "--engram-offload", "rtx_ram",
+                "--context", "65536", "--engram-offload", "nvme",
             ])
         )
         self.assertTrue(p_5090_k0["ok"])

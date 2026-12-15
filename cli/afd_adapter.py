@@ -6,8 +6,8 @@ waterfall physics while keeping `packages/fabrictune/` 100% engine-agnostic:
   - `AfdFabricTransport`: authenticated `AFD_OP_BENCH_PROBE` / `AFD_OP_WORKER_INFO` /
     `AFD_OP_TUNING_DIGEST` wire probe + local OS NIC inspection.
   - `AfdTopologyAdapter`: all 7 `TopologyAdapter` methods, versioned family-agnostic
-    `SOLVER_PRIORS_VERSION = "v1.2"` global physics priors (verified under ±20%
-    local-sensitivity LOFO around v1.2, holding single-family-identifiable memory
+    `SOLVER_PRIORS_VERSION = "v1.3"` global physics priors (verified under ±20%
+    local-sensitivity LOFO around v1.3, holding single-family-identifiable memory
     priors fixed), relative-weighted (`1/y_i^2`) NNLS 2-term
     `(n_uniq, pairs)` latency model with soft ridge prior, EP=2 max-rank order
     statistic, drafter `B_eff = C * d`, constant-state GDN/Mamba-2 vs O(L_ctx)
@@ -76,11 +76,11 @@ from fabrictune.schemas import (  # noqa: E402
 )
 
 # =============================================================================
-# Single Named, Versioned Family-Agnostic Physics Priors Table (`v1.2`)
+# Single Named, Versioned Family-Agnostic Physics Priors Table (`v1.3`)
 # Global family-agnostic physics priors (zero per-model constants), verified
-# under ±20% local-sensitivity LOFO around v1.2 (holding single-family-identifiable memory priors fixed).
+# under ±20% local-sensitivity LOFO around v1.3 (holding single-family-identifiable memory priors fixed).
 # =============================================================================
-PRIORS_VERSION = SOLVER_PRIORS_VERSION  # "v1.2"
+PRIORS_VERSION = SOLVER_PRIORS_VERSION  # "v1.3"
 
 SOLVER_PRIORS: dict[str, float] = {
     # Roofline sustained memory bandwidth efficiency (GPU / Mac)
@@ -119,7 +119,8 @@ SOLVER_PRIORS: dict[str, float] = {
     "gpu_pf_attn_eff": 0.22,
     "gpu_pf_moe_eff": 0.24,
     "mac_pf_eff": 0.42,
-    "mac_nax_fp4_speedup": 1.85,
+    "mac_nax_fp4_speedup": 2.10,
+    "batch_spec_vw_exp": 0.85,
     "pf_attn_proj_flops_mult": 6.0,
     "pf_mla_proj_flops_mult": 18.0,
     "pf_overlap_rem_frac": 0.56,
@@ -772,6 +773,7 @@ def catalog_to_layer_graph(model: Mapping[str, Any]) -> dict[str, Any]:
         "per_layer_gib": per_layer_gib,
         "mac_per_layer_gib": mac_per_layer_gib,
         "base_coord_gib": base_coord_gib,
+        "vision_vram_gib": float(model.get("vision_vram_gib") or (model.get("capabilities") or {}).get("vision_vram_gib") or 0.0),
         "non_layer_bytes": non_layer_bytes,
         "active_decode_bytes": total_active_bytes,
         "kv_bytes_per_token": kv_bytes_per_token,
@@ -1691,6 +1693,9 @@ class AfdTopologyAdapter:
                 worker_rss_gib = float(P.get("unified_worker_host_rss_gib", 2.7))
                 for r_idx in range(1, tp):
                     gpu_peak_per_rank[r_idx] += worker_rss_gib
+        vision_vram_gib = float(graph.get("vision_vram_gib") or 0.0)
+        if bool(cand.get("vision_enabled")) and vision_vram_gib > 0.0 and gpu_peak_per_rank:
+            gpu_peak_per_rank[0] += vision_vram_gib
 
         # Uniform architecture-derived Mac steady-state scratch (zero per-slug constants)
         mac_scratch_peak = (
@@ -1912,7 +1917,10 @@ class AfdTopologyAdapter:
                 t_dc = predict_nnls_us(dc_m, eu_bot, pairs_bot, bpe_gb * (1.0 - gu_frac))
                 return t_gu + t_dc + mac_cb_us
             active_gb = eu_bot * bpe_gb
-            bw_us = (active_gb / (P["eta_bw_mac"] * bw_mac)) * 1e6
+            # `bw_mac` from hardware receipts is already a measured DRAM floor (~80% of nominal);
+            # avoid double-discounting it on sku_only/arch_fallback while still scaling with `eta_bw_mac`.
+            eff_mac_dec = min(0.96, P["eta_bw_mac"] * 1.10)
+            bw_us = (active_gb / (eff_mac_dec * bw_mac)) * 1e6
             flops = pairs_bot * (4.0 if no_gate else 6.0) * hidden_moe * inter
             comp_us = (flops / (max(1.0, tflops_mac) * 1e12)) * 1e6
             return max(P["mac_fallback_dispatch_us"], mac_cb_us) + max(bw_us, comp_us)
@@ -2053,9 +2061,9 @@ class AfdTopologyAdapter:
             t_base_c = _step_time_us(c_eff, 1.0, decode_ctx_len)
             tok_c = (float(c_eff) * 1e6) / max(t_base_c, 1.0)
             if batch_spec_enabled and vw_c1 > 1.0 and spec_geom_p > 0.0:
-                # Conservation of draft-row budget across C concurrent sequences: C * (vw_c - 1) = (vw_c1 - 1),
-                # with exact Leviathan et al. geometric acceptance E[accept(vw)] = (1 - p^vw) / (1 - p).
-                vw_c = 1.0 + (vw_c1 - 1.0) / float(c_eff)
+                # Sublinear draft-row taper across C concurrent sequences (grouped MoE decode retains
+                # wider adaptive verify windows than strict 1/C), with Leviathan geometric acceptance.
+                vw_c = 1.0 + (vw_c1 - 1.0) / (float(c_eff) ** float(P.get("batch_spec_vw_exp", 0.85)))
                 acc_c = (
                     vw_c
                     if spec_geom_p >= 1.0

@@ -40,10 +40,12 @@
 
 #include "afd_client.h"
 #include "afd_engine_api.h"
+#include "dsv41_vision_api.h"
 #include "afd_model_spec.h"
 #include "afd_protocol.h"
 #include "engram_cpu.h"
 #include "kernels_afd_dspark.cuh"
+#include "kernels_dsv41_vision.cuh"
 #include "kernels_sm120_common.cuh"
 #include "kernels_sm120_tc.cuh"
 #include "prefix_cache_match.h"
@@ -160,12 +162,15 @@ struct LayerWeights {
 
     uint16_t* gate_w = nullptr;
     float*    gate_b = nullptr;
+    float*    gate_bvl = nullptr; // optional vision-language routing bias (`ffn.gate.bias_vl`)
     Fp8Weight shared_w1, shared_w2, shared_w3;
 
     Fp8Weight engram_wkv;
     uint16_t* engram_q = nullptr;
     uint16_t* engram_k = nullptr;
 
+    enum class RoutedMoEFormat : uint8_t { Mxfp4 = 0, Nvfp4 = 1 };
+    RoutedMoEFormat routed_fmt = RoutedMoEFormat::Mxfp4;
     uint8_t*  experts_pack = nullptr; // non-null for L0..K-1 and DSpark stages; null for LK..39!
 };
 
@@ -289,6 +294,11 @@ struct RankContext {
 
     // Primary scratch (sized for PREFILL_CHUNK = 4096)
     uint32_t* d_ids = nullptr;
+    int32_t*  d_vis_src = nullptr;     // [PREFILL_CHUNK] merge sources (-4=text, -1..-3=delims, >=0=feat row)
+    uint8_t*  d_is_image = nullptr;    // [max(PREFILL_CHUNK, CED_CONE_MAX)] per-row bias_vl flag
+    uint16_t* d_vis_delims = nullptr;  // [3 * H_DIM] bf16 delimiters (start, end, newline)
+    uint16_t* d_vis_feat = nullptr;    // dynamic aligner output buffer [vis_feat_cap * H_DIM] bf16
+    uint32_t  vis_feat_cap = 0;
     int32_t*  d_pos = nullptr;
     int32_t*  d_cpos = nullptr;
     int32_t*  d_dest = nullptr;
@@ -442,6 +452,7 @@ struct SlotHostState {
     uint32_t taps_win_rows = 0;
     uint32_t ring_hi = 0;               // highest ring position+1 ever written to slot SWA windows (monotonic across rewinds/drafts)
     uint32_t upper_win_lo = 0;          // lowest contiguous valid position in L20..39 windows (UINT32_MAX if lower-only)
+    bool     has_vision = false;        // true when slot prompt contained image spans (prevents cross-image release snapshots)
     DsparkRun dspark_run;
 };
 
@@ -753,6 +764,8 @@ public:
     int  my_rank = 0;
     bool has_engram_flag = false;
     bool l14_async_flag = false;
+    bool use_dspark_flag = false;
+    bool enable_vision_flag = false;
     Tp2Ctrl tp2_ctrl;
     std::mutex tp2_ctrl_mu;
     std::atomic<uint64_t> r1_alloc_bytes{0}, r1_vram_used{0}, r1_vram_peak{0}, r1_vram_total{0};
@@ -955,14 +968,23 @@ public:
             tp2_ctrl.close_conn();
         }
         stop_workers();
+        vis_tower.destroy();
         for (int r = 0; r < (int)TP_WORLD; ++r) {
             if (rc[r].stream != nullptr) {
                 (void)cudaSetDevice(rc[r].dev_id);
+                if (rc[r].d_vis_feat) {
+                    (void)cudaFree(rc[r].d_vis_feat);
+                    rc[r].d_vis_feat = nullptr;
+                    rc[r].vis_feat_cap = 0;
+                }
                 rc[r].seg_graphs.clear();
             }
         }
         if (!multi_host || my_rank == 0) mac.disconnect();
     }
+
+    dsv41_vis::Dsv41VisionTower vis_tower;
+    bool active_vis_flags = false;
 
     uint32_t next_p2p_gen() { return ++p2p_gen_counter; }
 
@@ -1020,7 +1042,15 @@ public:
         ROUTED_SCALE     = spec.routed_scale;
         exp_layout       = spec.exp_layout();
 
-        K = (c.local_layers <= NUM_LAYERS) ? c.local_layers : std::min<uint32_t>(CED_BOUNDARY ? CED_BOUNDARY : NUM_LAYERS / 2u, NUM_LAYERS);
+        const uint32_t max_split_k = (NUM_LAYERS >= 3u) ? (NUM_LAYERS - 3u) : NUM_LAYERS;
+        if (c.local_layers > max_split_k && NUM_LAYERS >= 3u) {
+            throw std::runtime_error("local_layers=" + std::to_string(c.local_layers) +
+                " exceeds supported split cap " + std::to_string(max_split_k) +
+                " (L37..39 DSpark tap capture & remote AFD peer handshake require K <= L-3)");
+        }
+        K = c.local_layers;
+        use_dspark_flag    = (c.use_dspark & AFD_CFG_FLAG_DSPARK) != 0u;
+        enable_vision_flag = (c.use_dspark & AFD_CFG_FLAG_VISION) != 0u;
         max_slots = std::max<uint32_t>(1, std::min<uint32_t>(AFD_API_MAX_SLOTS, c.max_slots ? c.max_slots : 8));
         max_context = std::max<uint32_t>(4096, std::min<uint32_t>(266240, c.max_context ? c.max_context : 139264));
         dspark_block = (c.dspark_block >= 1 && c.dspark_block <= DSPARK_MAX_BLOCK) ? c.dspark_block : 7;
@@ -1037,6 +1067,14 @@ public:
                 if (my_rank != 0 && my_rank != 1) throw std::runtime_error("AFD_TP_RANK must be 0 or 1");
                 multi_host = true;
             }
+        }
+        if (multi_host && my_rank != 0) {
+            // cuda/tp_rank1_main.cpp stays at v0.4.0 and passes raw AFD_USE_DSPARK without AFD_CFG_FLAG_VISION.
+            use_dspark_flag    = (c.use_dspark != 0u);
+            enable_vision_flag = false;
+        }
+        if (enable_vision_flag && multi_host) {
+            throw std::runtime_error("--vision is not supported in multi-host TP=2 mode yet");
         }
         if (multi_host) {
             if (ndev < 1) throw std::runtime_error("Need at least 1 CUDA GPU per Spark node");
@@ -1069,10 +1107,10 @@ public:
             fprintf(stderr, "[afd_engine] loaded CUDA autotuning table: %s (%zu entries)\n",
                     tt.source_path().c_str(), tt.size());
         }
-        fprintf(stderr, "[afd_engine] init v2 multi_host=%d rank=%d model_type=%s TP=%u L=%u H=%u I_moe=%u E=%u topk=%u V=%u K=%u max_slots=%u max_context=%u p2p=%s pingpong=%u intra_pp=%u cross_ov=%d pf_chunks=%u dspark=%u dspark_block=%u\n",
+        fprintf(stderr, "[afd_engine] init v2 multi_host=%d rank=%d model_type=%s TP=%u L=%u H=%u I_moe=%u E=%u topk=%u V=%u K=%u max_slots=%u max_context=%u p2p=%s pingpong=%u intra_pp=%u cross_ov=%d pf_chunks=%u dspark=%d vision=%d dspark_block=%u\n",
                 multi_host ? 1 : 0, my_rank, spec.model_type.c_str(), TP_WORLD, NUM_LAYERS, H_DIM, EXP_W_FULL, N_EXPERTS, TOPK, VOCAB_SIZE,
                 K, max_slots, max_context, p2p_enabled ? "ON" : "OFF", cfg.pingpong, cfg.intra_pingpong,
-                cross_overlap ? 1 : 0, prefill_chunks_override, cfg.use_dspark, dspark_block);
+                cross_overlap ? 1 : 0, prefill_chunks_override, use_dspark_flag ? 1 : 0, enable_vision_flag ? 1 : 0, dspark_block);
 
 #ifndef HYBRIDAFD_NO_NCCL
         ncclComm_t comms[2] = {nullptr, nullptr};
@@ -1247,9 +1285,9 @@ public:
             }
         }
 
-        // Connect to Mac Metal 4 / NAX Routed-MoE Worker (Rank 0 only in multi_host)
-        if (!multi_host || my_rank == 0) {
-            const bool want_fp8_wire = (cfg.prefill_compress == 2u) || (spec.family != hybridafd::ModelFamily::DeepSeekV41);
+        // Connect to Mac Metal 4 / NAX Routed-MoE Worker (Rank 0 only in multi_host; skipped when K == NUM_LAYERS)
+        if ((!multi_host || my_rank == 0) && K < NUM_LAYERS) {
+            const bool want_fp8_wire = (cfg.prefill_compress == 2u);
             AfdDualNicConfig dual_cfg{};
             dual_cfg.enabled = (cfg.link_topology == AFD_LINK_DUAL_10GBE_STRIPED);
             if (cfg.nic0_iface && cfg.nic0_iface[0]) dual_cfg.nic0_iface = cfg.nic0_iface;
@@ -1345,6 +1383,8 @@ public:
 
             const size_t R = PREFILL_CHUNK;
             ctx.d_ids      = ctx.dev_alloc<uint32_t>(R);
+            ctx.d_vis_src  = ctx.dev_alloc<int32_t>(R);
+            ctx.d_is_image = ctx.dev_alloc<uint8_t>(std::max<size_t>(R, CED_CONE_MAX));
             ctx.d_pos      = ctx.dev_alloc<int32_t>(R);
             ctx.d_cpos     = ctx.dev_alloc<int32_t>(R);
             ctx.d_dest     = ctx.dev_alloc<int32_t>(R);
@@ -1499,7 +1539,7 @@ public:
             }
 
             // DSpark rings & scratch
-            if (cfg.use_dspark) {
+            if (use_dspark_flag) {
                 size_t ring_rows = (size_t)max_slots * (DSPARK_WINDOW + DSPARK_MAX_BLOCK);
                 for (uint32_t i = 0; i < DSPARK_LAYERS; ++i) {
                     ctx.d_dspark_rings[i] = ctx.dev_alloc<uint16_t>(ring_rows * HEAD_DIM);
@@ -1650,6 +1690,12 @@ public:
         }
         lw.gate_w    = upload_bf16(sf, pfx + ".ffn.gate.weight", r, (size_t)n_exp * H_DIM);
         lw.gate_b    = upload_as_f32(sf, pfx + ".ffn.gate.bias", r);
+        if (sf.has(pfx + ".ffn.gate.bias_vl")) {
+            lw.gate_bvl = upload_as_f32(sf, pfx + ".ffn.gate.bias_vl", r);
+        }
+        lw.routed_fmt = (spec.fp4_mode == AFD_QUANT_NVFP4)
+            ? LayerWeights::RoutedMoEFormat::Nvfp4
+            : LayerWeights::RoutedMoEFormat::Mxfp4;
         lw.shared_w1 = upload_fp8(sf, pfx + ".ffn.shared_experts.w1", r, EXP_W_FULL, H_DIM, 1);
         lw.shared_w3 = upload_fp8(sf, pfx + ".ffn.shared_experts.w3", r, EXP_W_FULL, H_DIM, 1);
         lw.shared_w2 = upload_fp8(sf, pfx + ".ffn.shared_experts.w2", r, H_DIM, EXP_W_FULL, 2);
@@ -1848,7 +1894,7 @@ public:
         }
 
         // 4. DSpark mtp.0..2 (100% resident on CUDA GPU)
-        if (cfg.use_dspark) {
+        if (use_dspark_flag) {
             for (uint32_t s = 0; s < DSPARK_LAYERS; ++s) {
                 char fname[64];
                 snprintf(fname, sizeof(fname), "/model-mtp-%u.safetensors", s);
@@ -1899,6 +1945,31 @@ public:
                     rlog, rc[rlog].alloc_bytes / double(1ULL << 30));
         }
 
+        // 5. Optional 32-layer BF16 Vision Transformer + 3x3 Aligner + Delimiters (`model-vision.safetensors`)
+        // Loaded ONLY when explicitly enabled (--vision / AFD_CFG_FLAG_VISION) so text-only runs spend 0 VRAM.
+        if (enable_vision_flag && spec.family == hybridafd::ModelFamily::DeepSeekV41 && !multi_host) {
+            const std::string vis_path = ckpt_dir + "/model-vision.safetensors";
+            if (!vis_tower.load_from_file(vis_path, dev_of(0))) {
+                throw std::runtime_error("Vision enabled (--vision) but failed to load " + vis_path);
+            }
+            // Fail closed if any layer lacks vision router bias (`ffn.gate.bias_vl`).
+            for (uint32_t r = rb; r < re; ++r) {
+                for (uint32_t l = 0; l < NUM_LAYERS; ++l) {
+                    if (!rc[r].layers[l].gate_bvl) {
+                        vis_tower.destroy();
+                        throw std::runtime_error("Vision enabled (--vision) but layers." + std::to_string(l) +
+                            ".ffn.gate.bias_vl is missing from prepared checkpoint (re-run prepare_dsv41_gpu.py on 1214)");
+                    }
+                }
+            }
+            rc[0].d_vis_delims = vis_tower.delims;
+            if (TP_WORLD > 1u) {
+                CUDA_CHECK(cudaSetDevice(dev_of(1)));
+                rc[1].d_vis_delims = rc[1].dev_alloc<uint16_t>(3ull * H_DIM);
+                CUDA_CHECK(cudaMemcpyPeer(rc[1].d_vis_delims, dev_of(1), vis_tower.delims, dev_of(0), 3ull * H_DIM * 2));
+            }
+        }
+
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[load] ALL weights loaded in %.2fs\n", sec);
     }
@@ -1915,6 +1986,7 @@ public:
         slot_host[slot_id].taps_win_rows = 0;
         slot_host[slot_id].ring_hi = 0;
         slot_host[slot_id].upper_win_lo = 0;
+        slot_host[slot_id].has_vision = false;
         slot_host[slot_id].dspark_run = {};
 
         std::vector<float> init_carry(4 * HEAD_DIM, 0.0f);
@@ -2256,6 +2328,26 @@ public:
     // ========================================================================
     int prefill(uint32_t slot_id, const uint32_t* ids, uint32_t total_len,
                 uint32_t* out_resumed_len, uint32_t* out_taps_rows, float* out_last_logits) {
+        return prefill_impl(slot_id, ids, total_len, nullptr, 0, out_resumed_len, out_taps_rows, out_last_logits);
+    }
+
+    int prefill_vision(uint32_t slot_id, const uint32_t* ids, uint32_t total_len,
+                       const AfdImageIn* images, uint32_t n_images,
+                       uint32_t* out_resumed_len, uint32_t* out_taps_rows, float* out_last_logits) {
+        if (n_images > 0 && !vis_tower.loaded) {
+            fprintf(stderr, "[afd_prefill_vision] ERROR: model-vision.safetensors not loaded\n");
+            return -3;
+        }
+        if (n_images > 0 && multi_host) {
+            fprintf(stderr, "[afd_prefill_vision] ERROR: multi_host TP2 vision not supported yet\n");
+            return -4;
+        }
+        return prefill_impl(slot_id, ids, total_len, images, n_images, out_resumed_len, out_taps_rows, out_last_logits);
+    }
+
+    int prefill_impl(uint32_t slot_id, const uint32_t* ids, uint32_t total_len,
+                     const AfdImageIn* images, uint32_t n_images,
+                     uint32_t* out_resumed_len, uint32_t* out_taps_rows, float* out_last_logits) {
         if (slot_id >= max_slots || total_len == 0 || total_len > max_context) return -1;
         std::unique_lock<std::mutex> tp2_lk(tp2_ctrl_mu, std::defer_lock);
         if (multi_host && my_rank == 0) {
@@ -2269,11 +2361,50 @@ public:
         uint64_t t_all0 = afd_now_ns();
         st_prefill_calls.fetch_add(1, std::memory_order_relaxed);
 
+        // When images are present, cap prefix-cache matching strictly BEFORE the first image span
+        // so image-conditioned KV states are never falsely shared across text/image boundaries.
+        uint32_t first_img_pos = total_len;
+        struct VisSpan { uint32_t at, tokens, lh, lw, feat; };
+        std::vector<VisSpan> vis_spans;
+        if (n_images == 0 && spec.family == hybridafd::ModelFamily::DeepSeekV41) {
+            for (uint32_t i = 0; i < total_len; ++i) {
+                if (ids[i] >= VOCAB_SIZE || ids[i] == dsv41_vis::VIS_IMAGE_TOKEN_ID) {
+                    fprintf(stderr, "[afd_prefill] rejecting invalid/image token id=%u at pos=%u in text-only prefill\n",
+                            ids[i], i);
+                    return -6;
+                }
+            }
+        }
+        if (n_images > 0 && images != nullptr) {
+            uint32_t prev_end = 0;
+            uint32_t feat_cursor = 0;
+            vis_spans.reserve(n_images);
+            for (uint32_t i = 0; i < n_images; ++i) {
+                const auto& im = images[i];
+                const uint32_t lh = (im.gh + dsv41_vis::VIS_RATIO - 1u) / dsv41_vis::VIS_RATIO;
+                const uint32_t lw = (im.gw + dsv41_vis::VIS_RATIO - 1u) / dsv41_vis::VIS_RATIO;
+                const uint32_t expected_toks = lh * (lw + 1u) + 2u;
+                if (!im.pixels || im.gh == 0 || im.gw == 0 || im.tokens != expected_toks ||
+                    im.at < prev_end || (uint64_t)im.at + im.tokens > total_len) {
+                    fprintf(stderr, "[afd_prefill_vision] invalid image span %u (at=%u tokens=%u expected=%u gh=%u gw=%u)\n",
+                            i, im.at, im.tokens, expected_toks, im.gh, im.gw);
+                    return -5;
+                }
+                if (im.at < first_img_pos) first_img_pos = im.at;
+                vis_spans.push_back({ im.at, im.tokens, lh, lw, feat_cursor });
+                prev_end = im.at + im.tokens;
+                feat_cursor += lh * lw;
+            }
+        }
+
         uint32_t cached_len = 0;
         bool upper_valid = false;
-        bool hit = restore_prefix_best(slot_id, ids, total_len, cached_len, out_last_logits, &upper_valid);
+        const uint32_t prefix_search_len = (n_images > 0) ? first_img_pos : total_len;
+        bool hit = (prefix_search_len > 0) &&
+            restore_prefix_best(slot_id, ids, prefix_search_len, cached_len, out_last_logits, &upper_valid);
+        if (n_images > 0 && cached_len > first_img_pos) cached_len = first_img_pos;
         if (out_resumed_len) *out_resumed_len = cached_len;
-        if (hit && cached_len == total_len) {
+        if (hit && cached_len == total_len && n_images == 0) {
             if (out_taps_rows) *out_taps_rows = slot_host[slot_id].taps_prefill_rows;
             return 0;
         }
@@ -2286,11 +2417,81 @@ public:
             uint32_t sid;
             bool committed = false;
             ~PrefillRollback() {
+                self->active_vis_flags = false;
                 if (!committed) {
                     try { self->reset_slot(sid); } catch (...) {}
                 }
             }
         } pf_guard{this, slot_id, false};
+
+        // Run 32-layer BF16 ViT + 3x3 aligner for all images reaching past `cached_len`
+        const bool has_vision = (n_images > 0 && !vis_spans.empty());
+        active_vis_flags = has_vision;
+        if (has_vision) {
+            uint32_t total_feat_rows = 0;
+            for (const auto& sp : vis_spans) total_feat_rows += sp.lh * sp.lw;
+            if (total_feat_rows > 0) {
+                for (uint32_t r = rank_begin(); r < rank_end(); ++r) {
+                    if (total_feat_rows > rc[r].vis_feat_cap) {
+                        CUDA_CHECK(cudaSetDevice(dev_of((int)r)));
+                        if (rc[r].d_vis_feat) {
+                            CUDA_CHECK(cudaFree(rc[r].d_vis_feat));
+                            rc[r].d_vis_feat = nullptr;
+                            rc[r].vis_feat_cap = 0;
+                        }
+                        CUDA_CHECK(cudaMalloc(&rc[r].d_vis_feat, (size_t)total_feat_rows * H_DIM * 2));
+                        rc[r].vis_feat_cap = total_feat_rows;
+                    }
+                }
+                CUDA_CHECK(cudaSetDevice(dev_of(0)));
+                for (uint32_t i = 0; i < n_images; ++i) {
+                    const auto& sp = vis_spans[i];
+                    if (sp.at + sp.tokens <= cached_len) continue;
+                    vis_tower.encode_image(rc[0].stream, images[i].pixels, images[i].gh, images[i].gw,
+                                           rc[0].d_vis_feat + (size_t)sp.feat * H_DIM);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(rc[0].stream));
+                if (TP_WORLD > 1u) {
+                    CUDA_CHECK(cudaMemcpyPeer(rc[1].d_vis_feat, dev_of(1), rc[0].d_vis_feat, dev_of(0),
+                                              (size_t)total_feat_rows * H_DIM * 2));
+                }
+            }
+        }
+
+        auto describe_vis_range = [&](uint32_t start_pos, uint32_t count,
+                                      std::vector<int32_t>* out_src,
+                                      std::vector<uint8_t>& out_flags) -> bool {
+            bool any_img = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t pos = start_pos + i;
+                int32_t src_val = -4;
+                uint8_t flg = 0;
+                for (const auto& sp : vis_spans) {
+                    if (pos >= sp.at && pos < sp.at + sp.tokens) {
+                        flg = 1;
+                        any_img = true;
+                        const uint32_t p = pos - sp.at;
+                        if (p == 0) {
+                            src_val = -1; // image_start
+                        } else if (p + 1u == sp.tokens) {
+                            src_val = -2; // image_end
+                        } else {
+                            const uint32_t q = p - 1u;
+                            const uint32_t c = q % (sp.lw + 1u);
+                            if (c == sp.lw) {
+                                src_val = -3; // image_newline
+                            } else {
+                                src_val = (int32_t)(sp.feat + (q / (sp.lw + 1u)) * sp.lw + c);
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (out_src) (*out_src)[i] = src_val;
+                out_flags[i] = flg;
+            }
+            return any_img;
+        };
 
         const bool has_engram = has_engram_flag;
         // Exact CED cone start at L20: [cone_start .. total_len), at most CED_CONE_MAX rows!
@@ -2302,6 +2503,14 @@ public:
 
         std::vector<int32_t> h_pos(PREFILL_CHUNK), h_cpos(PREFILL_CHUNK), h_dest(PREFILL_CHUNK), h_vis(PREFILL_CHUNK);
         std::vector<int32_t> h_rslot(PREFILL_CHUNK, (int32_t)slot_id);
+        std::vector<uint32_t> h_embed_ids;
+        std::vector<int32_t>  h_vis_src;
+        std::vector<uint8_t>  h_is_img;
+        if (has_vision) {
+            h_embed_ids.resize(PREFILL_CHUNK);
+            h_vis_src.resize(PREFILL_CHUNK);
+            h_is_img.resize(std::max<size_t>(PREFILL_CHUNK, CED_CONE_MAX));
+        }
 
         // ---- Phase 1: Lower Encoder L0..19 + L20 KV/Index Publish over [cached_len .. total_len) ----
         uint64_t t_low0 = afd_now_ns();
@@ -2321,6 +2530,16 @@ public:
                     engram.gather_both_ram(ids + a, R, ids + lb0, a - lb0, h_engram_pin[0], h_engram_pin[1]);
                 }
                 st_us_engram.fetch_add((afd_now_ns() - te0) / 1000ULL, std::memory_order_relaxed);
+            }
+            bool chunk_has_img = false;
+            const uint32_t* chunk_embed_ptr = ids + a;
+            if (has_vision) {
+                chunk_has_img = describe_vis_range(a, R, &h_vis_src, h_is_img);
+                for (uint32_t i = 0; i < R; ++i) {
+                    uint32_t raw_id = ids[a + i];
+                    h_embed_ids[i] = (raw_id >= dsv41_vis::VIS_VBASE) ? dsv41_vis::VIS_IMAGE_TOKEN_ID : raw_id;
+                }
+                chunk_embed_ptr = h_embed_ids.data();
             }
             for (uint32_t i = 0; i < R; ++i) {
                 uint32_t p = a + i;
@@ -2343,7 +2562,7 @@ public:
             run_both([&](int r) {
                 auto& ctx = rc[r];
                 auto st = ctx.stream;
-                CUDA_CHECK(cudaMemcpyAsync(ctx.d_ids, ids + a, R * 4, cudaMemcpyHostToDevice, st));
+                CUDA_CHECK(cudaMemcpyAsync(ctx.d_ids, chunk_embed_ptr, R * 4, cudaMemcpyHostToDevice, st));
                 CUDA_CHECK(cudaMemcpyAsync(ctx.d_pos, h_pos.data(), R * 4, cudaMemcpyHostToDevice, st));
                 CUDA_CHECK(cudaMemcpyAsync(ctx.d_cpos, h_cpos.data(), R * 4, cudaMemcpyHostToDevice, st));
                 CUDA_CHECK(cudaMemcpyAsync(ctx.d_dest, h_dest.data(), R * 4, cudaMemcpyHostToDevice, st));
@@ -2352,9 +2571,19 @@ public:
                 CUDA_CHECK(cudaMemcpyAsync(ctx.d_seg_base, sb, ns * 4, cudaMemcpyHostToDevice, st));
                 CUDA_CHECK(cudaMemcpyAsync(ctx.d_seg_rows, sr, ns * 4, cudaMemcpyHostToDevice, st));
                 CUDA_CHECK(cudaMemcpyAsync(ctx.d_seg_slot, ss, ns * 4, cudaMemcpyHostToDevice, st));
+                if (has_vision) {
+                    CUDA_CHECK(cudaMemcpyAsync(ctx.d_is_image, h_is_img.data(), R, cudaMemcpyHostToDevice, st));
+                    if (chunk_has_img) {
+                        CUDA_CHECK(cudaMemcpyAsync(ctx.d_vis_src, h_vis_src.data(), R * 4, cudaMemcpyHostToDevice, st));
+                    }
+                }
 
                 sm120::embed_kernel<<<dim3((H_DIM + 255) / 256, R), 256, 0, st>>>(
                     ctx.d_ids, ctx.embed_w, ctx.d_streams[0], ctx.d_pres[0], R, H_DIM, VOCAB_SIZE);
+                if (chunk_has_img) {
+                    dsv41_vis::vis_merge_kernel<<<dim3((H_DIM + 255) / 256, R), 256, 0, st>>>(
+                        ctx.d_vis_feat, ctx.d_vis_delims, ctx.d_vis_src, ctx.d_streams[0], R, H_DIM);
+                }
 
                 run_prefill_lower_chunk_rank(r, R, slot_id, a, has_engram, ns, sl_off, sl_len, local_lower_end);
                 if (local_lower_end < 20u) {
@@ -2423,7 +2652,7 @@ public:
                         auto& ctx = rc[r];
                         auto st = ctx.stream;
                         bcast_routed(r, ctx.d_routed_pf, h_pf_routed, rl, st);
-                        k_afd::afd_add_routed_hc_post_kernel<<<dim3((H_DIM + 255) / 256, rl), 256, 0, st>>>(
+                        dsv41_vis::dsv41_add_routed_hc_post_kernel<<<dim3((H_DIM + 255) / 256, rl), 256, 0, st>>>(
                             ctx.d_mout + (size_t)ro * H_DIM, ctx.d_routed_pf,
                             ctx.d_x1 + (size_t)ro * 4 * H_DIM,
                             ctx.d_mix_f_post + (size_t)ro * 4,
@@ -2472,7 +2701,7 @@ public:
             });
             a += R;
             slot_host[slot_id].ring_hi = std::max(slot_host[slot_id].ring_hi, a);
-            if (!mid_snap_saved && mid_snap_pos > 0u && a == mid_snap_pos) {
+            if (!mid_snap_saved && mid_snap_pos > 0u && a == mid_snap_pos && (!has_vision || mid_snap_pos <= first_img_pos)) {
                 std::vector<uint32_t> mid_toks(ids, ids + mid_snap_pos);
                 save_prefix_snapshot(slot_id, mid_toks, nullptr, true);
                 mid_snap_saved = true;
@@ -2490,6 +2719,9 @@ public:
             cone_pos[i] = (int32_t)(cone_start + i);
             cone_vis[i] = (int32_t)(cone_start + i + 1); // ratio=1
         }
+        if (has_vision) {
+            describe_vis_range(cone_start, cone_rows, nullptr, h_is_img);
+        }
         run_both([&](int r) {
             auto& ctx = rc[r];
             CUDA_CHECK(cudaMemcpyAsync(ctx.d_streams[0], ctx.d_ced_tail_x, (size_t)cone_rows * 4 * H_DIM * 2, cudaMemcpyDeviceToDevice, ctx.stream));
@@ -2497,6 +2729,9 @@ public:
             CUDA_CHECK(cudaMemcpyAsync(ctx.d_pos, cone_pos.data(), cone_rows * 4, cudaMemcpyHostToDevice, ctx.stream));
             CUDA_CHECK(cudaMemcpyAsync(ctx.d_vis, cone_vis.data(), cone_rows * 4, cudaMemcpyHostToDevice, ctx.stream));
             CUDA_CHECK(cudaMemcpyAsync(ctx.d_row_slot, cone_slot.data(), cone_rows * 4, cudaMemcpyHostToDevice, ctx.stream));
+            if (has_vision) {
+                CUDA_CHECK(cudaMemcpyAsync(ctx.d_is_image, h_is_img.data(), cone_rows, cudaMemcpyHostToDevice, ctx.stream));
+            }
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
         });
 
@@ -2615,7 +2850,7 @@ public:
                     auto& ctx = rc[r];
                     auto st = ctx.stream;
                     bcast_routed(r, ctx.d_routed_pf, h_pf_routed, o_len, st);
-                    k_afd::afd_add_routed_hc_post_kernel<<<dim3((H_DIM + 255) / 256, o_len), 256, 0, st>>>(
+                    dsv41_vis::dsv41_add_routed_hc_post_kernel<<<dim3((H_DIM + 255) / 256, o_len), 256, 0, st>>>(
                         ctx.d_mout + (size_t)o_off * H_DIM, ctx.d_routed_pf,
                         ctx.d_x1 + (size_t)o_off * 4 * H_DIM,
                         ctx.d_mix_f_post + (size_t)o_off * 4,
@@ -2694,9 +2929,12 @@ public:
         st_us_prefill_upper_rtx.fetch_add((up_tot > mac_rpc_ns ? up_tot - mac_rpc_ns : 0) / 1000ULL, std::memory_order_relaxed);
 
         slot_host[slot_id].tokens.assign(ids, ids + total_len);
+        slot_host[slot_id].has_vision = has_vision;
         pf_guard.committed = true;
         if (out_taps_rows) *out_taps_rows = total_taps_n;
-        save_prefix_snapshot(slot_id, slot_host[slot_id].tokens, out_last_logits, false, true);
+        if (!has_vision) {
+            save_prefix_snapshot(slot_id, slot_host[slot_id].tokens, out_last_logits, false, true);
+        }
         for (uint32_t r = rank_begin(); r < rank_end(); ++r) rc[r].update_peak_vram();
         if (multi_host && my_rank == 0) sync_r1_health_locked();
         (void)t_all0;
@@ -2723,7 +2961,8 @@ public:
             uint32_t nblks = (sub_R * ENGRAM_ROW_W) >> 5;
             sm120::act_quant_fp8<<<(nblks + 63) / 64, 256, 0, st>>>(eng_src, ctx.d_q_fp8, ctx.d_s_fp8, sub_R, ENGRAM_ROW_W);
             sm120::launch_fp8_linear(st, ctx.d_q_fp8, ctx.d_s_fp8, lw.engram_wkv.w, lw.engram_wkv.s, ctx.d_engram_kv, nullptr, sub_R, ENGRAM_KV_DIM, ENGRAM_ROW_W, 1, true);
-            sm120::engram_gate_kernel<<<sub_R * 4, 256, 0, st>>>(x_in, ctx.d_engram_kv, lw.engram_q, lw.engram_k, ctx.d_engram_gate, sub_R, H_DIM, RMS_EPS, 1.0f / sqrtf((float)H_DIM));
+            dsv41_vis::dsv41_engram_gate_kernel<<<sub_R * 4, 256, 0, st>>>(x_in, ctx.d_engram_kv, lw.engram_q, lw.engram_k, ctx.d_engram_gate, sub_R, H_DIM, RMS_EPS, 1.0f / sqrtf((float)H_DIM),
+                                                                 active_vis_flags ? (ctx.d_is_image + row_off) : nullptr);
             sm120::engram_add_vec4_kernel<<<dim3((H_DIM + 255) / 256, sub_R), 256, 0, st>>>(x_in, ctx.d_engram_kv, ctx.d_engram_gate, sub_R, H_DIM);
         }
 
@@ -2840,9 +3079,16 @@ public:
             ctx.d_s_fp8 + (size_t)row_off * (H_DIM >> 5), sub_R, RMS_EPS, H_DIM);
         sm120::launch_bf16_linear(st, ctx.d_hn + (size_t)row_off * H_DIM, lw.gate_w, nullptr,
                                        ctx.d_gate_logits + (size_t)row_off * N_EXPERTS, sub_R, N_EXPERTS, H_DIM, true);
-        sm120::router_select_kernel<<<sub_R, 32, 0, st>>>(
-            ctx.d_gate_logits + (size_t)row_off * N_EXPERTS, lw.gate_b,
-            ctx.d_picks + (size_t)row_off * TOPK, ctx.d_wts + (size_t)row_off * TOPK, sub_R, ROUTED_SCALE);
+        if (active_vis_flags) {
+            dsv41_vis::dsv41_router_select_kernel<<<sub_R, 32, 0, st>>>(
+                ctx.d_gate_logits + (size_t)row_off * N_EXPERTS, lw.gate_b,
+                ctx.d_picks + (size_t)row_off * TOPK, ctx.d_wts + (size_t)row_off * TOPK, sub_R, ROUTED_SCALE,
+                lw.gate_bvl, ctx.d_is_image + row_off);
+        } else {
+            sm120::router_select_kernel<<<sub_R, 32, 0, st>>>(
+                ctx.d_gate_logits + (size_t)row_off * N_EXPERTS, lw.gate_b,
+                ctx.d_picks + (size_t)row_off * TOPK, ctx.d_wts + (size_t)row_off * TOPK, sub_R, ROUTED_SCALE);
+        }
     }
 
     void run_prefill_shared_slice(int r, uint32_t l, uint32_t row_off, uint32_t sub_R) {
@@ -3151,9 +3397,16 @@ public:
             ctx.d_s_fp8 + (size_t)o_off * (H_DIM >> 5), o_len, RMS_EPS, H_DIM);
         sm120::launch_bf16_linear(st, ctx.d_hn + (size_t)o_off * H_DIM, lw.gate_w, nullptr,
                                        ctx.d_gate_logits + (size_t)o_off * N_EXPERTS, o_len, N_EXPERTS, H_DIM, true);
-        sm120::router_select_kernel<<<o_len, 32, 0, st>>>(
-            ctx.d_gate_logits + (size_t)o_off * N_EXPERTS, lw.gate_b,
-            ctx.d_picks + (size_t)o_off * TOPK, ctx.d_wts + (size_t)o_off * TOPK, o_len, ROUTED_SCALE);
+        if (active_vis_flags) {
+            dsv41_vis::dsv41_router_select_kernel<<<o_len, 32, 0, st>>>(
+                ctx.d_gate_logits + (size_t)o_off * N_EXPERTS, lw.gate_b,
+                ctx.d_picks + (size_t)o_off * TOPK, ctx.d_wts + (size_t)o_off * TOPK, o_len, ROUTED_SCALE,
+                lw.gate_bvl, ctx.d_is_image + o_off);
+        } else {
+            sm120::router_select_kernel<<<o_len, 32, 0, st>>>(
+                ctx.d_gate_logits + (size_t)o_off * N_EXPERTS, lw.gate_b,
+                ctx.d_picks + (size_t)o_off * TOPK, ctx.d_wts + (size_t)o_off * TOPK, o_len, ROUTED_SCALE);
+        }
     }
 
     void run_prefill_shared_only(int r, uint32_t l, uint32_t o_off, uint32_t o_len) {
@@ -3617,7 +3870,7 @@ public:
             sm120::f32_to_bf16_kernel<<<((size_t)Rm * H_DIM + 255) / 256, 256, 0, st>>>(u.d_sout_f32, ctx.d_mout, (size_t)Rm * H_DIM);
             CUDA_CHECK(hybridafd::launch_with_pdl(
                 st, dim3((H_DIM + 255) / 256, Rm), dim3(256), 0, ctx.seg_graphs.pdl_enabled(),
-                k_afd::afd_add_routed_hc_post_kernel,
+                dsv41_vis::dsv41_add_routed_hc_post_kernel,
                 ctx.d_mout, u.d_routed_bf16, u.d_x1, u.d_mix_f_post, u.d_mix_f_comb, u.d_streams[1 - cur], Rm, H_DIM));
         };
         if (p2p_enabled) {
@@ -4535,9 +4788,11 @@ public:
             tp2_ctrl.send_pod(slot_id);
         }
         // Save full conversation prefix snapshot to host RAM for multi-turn cache hits!
-        if (slot_host[slot_id].tokens.size() >= 64) {
+        // Never snapshot vision slots (image-conditioned KV cannot be safely shared across requests).
+        if (!slot_host[slot_id].has_vision && slot_host[slot_id].tokens.size() >= 64) {
             save_prefix_snapshot(slot_id, slot_host[slot_id].tokens, nullptr);
         }
+        slot_host[slot_id].has_vision = false;
         slot_host[slot_id].dspark_run = {};
         return 0;
     }
@@ -4557,7 +4812,7 @@ public:
     }
 
     int dspark_ingest_raw(uint32_t slot_id, uint64_t p0, uint32_t keep, const uint16_t* tap_ptr) {
-        if (!cfg.use_dspark || slot_id >= max_slots || keep == 0) return 0;
+        if (!use_dspark_flag || slot_id >= max_slots || keep == 0) return 0;
         std::vector<int32_t> hpos(keep), hdest(keep);
         uint32_t ring_stride = DSPARK_WINDOW + DSPARK_MAX_BLOCK;
         for (uint32_t i = 0; i < keep; ++i) {
@@ -4601,7 +4856,7 @@ public:
     }
 
     int dspark_ingest(uint32_t slot_id, uint64_t start_pos, uint32_t row_offset, uint32_t n_rows, int from_prefill) {
-        if (!cfg.use_dspark || slot_id >= max_slots || n_rows == 0) return 0;
+        if (!use_dspark_flag || slot_id >= max_slots || n_rows == 0) return 0;
         const auto& sh = slot_host[slot_id];
         const auto& src_vec = from_prefill ? sh.taps_prefill : sh.taps_win;
         const uint32_t avail = from_prefill ? sh.taps_prefill_rows : sh.taps_win_rows;
@@ -4627,7 +4882,7 @@ public:
     int dspark_propose(
             const AfdDsparkAsk* asks, uint32_t n_asks, uint32_t block_n,
             uint32_t* out_drafts, float* out_conf, int32_t* out_cand, float* out_base) {
-        if (!cfg.use_dspark || n_asks == 0 || block_n == 0 || block_n > DSPARK_MAX_BLOCK) return -1;
+        if (!use_dspark_flag || n_asks == 0 || block_n == 0 || block_n > DSPARK_MAX_BLOCK) return -1;
         uint32_t max_per_batch = std::max<uint32_t>(1, DSPARK_MAX_ROWS / block_n);
         for (uint32_t at = 0; at < n_asks; at += max_per_batch) {
             uint32_t cnt = std::min(max_per_batch, n_asks - at);
@@ -5141,6 +5396,26 @@ int afd_prefill(void* handle, uint32_t slot_id, const uint32_t* ids, uint32_t to
     } catch (...) {
         return -2;
     }
+}
+
+int afd_prefill_vision(void* handle, uint32_t slot_id, const uint32_t* ids, uint32_t total_len,
+                       const AfdImageIn* images, uint32_t n_images,
+                       uint32_t* out_resumed_len, uint32_t* out_taps_rows, float* out_last_logits) {
+    if (!handle) return -1;
+    try {
+        return static_cast<HybridAfdEngine*>(handle)->prefill_vision(
+            slot_id, ids, total_len, images, n_images, out_resumed_len, out_taps_rows, out_last_logits);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[afd_prefill_vision] ERROR: %s\n", e.what());
+        return -2;
+    } catch (...) {
+        return -2;
+    }
+}
+
+int afd_has_vision(void* handle) {
+    if (!handle) return 0;
+    return static_cast<HybridAfdEngine*>(handle)->vis_tower.loaded ? 1 : 0;
 }
 
 int afd_prefill_many(void* handle, const uint32_t* slot_ids, const uint32_t* const* ids_ptrs,

@@ -540,11 +540,18 @@ def validate_catalog(data: dict[str, Any]) -> dict[str, Any]:
         standalone_sup = model.get("standalone_supported")
         if standalone_sup is not None and not isinstance(standalone_sup, bool):
             raise CatalogValidationError(f"Model {slug}: standalone_supported must be a boolean.")
-        for sfield in ("standalone_gpu_min_gib", "standalone_mac_min_gib"):
+        for sfield in ("standalone_gpu_min_gib", "standalone_mac_min_gib", "vision_vram_gib"):
             sval = model.get(sfield)
             if sval is not None:
                 if isinstance(sval, bool) or not isinstance(sval, (int, float)) or float(sval) <= 0:
                     raise CatalogValidationError(f"Model {slug}: {sfield} must be a positive number.")
+        has_vis = model.get("has_vision")
+        if has_vis is not None and not isinstance(has_vis, bool):
+            raise CatalogValidationError(f"Model {slug}: has_vision must be a boolean.")
+        up_rev = model.get("upstream_revision")
+        if up_rev is not None:
+            if not isinstance(up_rev, str) or len(up_rev.strip()) != 40 or not all(ch in "0123456789abcdefABCDEF" for ch in up_rev.strip()):
+                raise CatalogValidationError(f"Model {slug}: upstream_revision must be a 40-hex commit SHA.")
 
         opt_drafters = model.get("optional_drafters")
         if opt_drafters is not None:

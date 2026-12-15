@@ -652,8 +652,9 @@ pub fn build(b: *std.Build) void {
     } else if (std.mem.eql(u8, mode, "dsv41_server")) {
         // @fingerprint-scope: model:deepseek_v41
         const dsv41 = tf_dep.module("dsv41");
+        const is_mac = target.result.os.tag == .macos;
         const afd_mod = b.createModule(.{
-            .root_source_file = b.path("coordinators/deepseek_v41/cuda_afd.zig"),
+            .root_source_file = b.path(if (is_mac) "coordinators/deepseek_v41/metal_standalone.zig" else "coordinators/deepseek_v41/cuda_afd.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -668,17 +669,57 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "json", .module = tf_dep.module("json") },
             },
         });
-        afd_mod.addIncludePath(b.path("proto"));
-        afd_mod.addLibraryPath(.{ .cwd_relative = afd_lib_dir });
-        afd_mod.addRPathSpecial("$ORIGIN/../lib");
-        afd_mod.linkSystemLibrary("dsv41_hybrid_afd", .{});
+        if (is_mac) {
+            // Standalone Metal 4 server: the Metal package is wired from the pinned TensorFold sources
+            // over the neutral host modules that the dsv41_server export mode already provides.
+            const tf_sys = dsv41.import_table.get("sys").?;
+            const metal_mod = b.createModule(.{
+                .root_source_file = tf_dep.path("zig/src/metal/metal.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "sys", .module = tf_sys },
+                    .{ .name = "profile", .module = dsv41.import_table.get("profile").? },
+                },
+            });
+            metal_mod.linkFramework("Metal", .{});
+            metal_mod.linkFramework("Foundation", .{});
+            metal_mod.linkFramework("IOSurface", .{});
+            metal_mod.linkSystemLibrary("objc", .{});
+            addMacSdk(b, metal_mod, macos_sdk);
+            const kernel_sources = b.createModule(.{ .root_source_file = tf_dep.path("zig/kernels/metal/sources.zig") });
+            kernel_sources.addAnonymousImport("nemotron_packed_metallib", .{
+                .root_source_file = b.addWriteFiles().add("dsv41_empty_metallib.zig", "pub const bytes = \"\";\n"),
+            });
+            afd_mod.addImport("metal", metal_mod);
+            afd_mod.addImport("dsv41_metal", b.createModule(.{
+                .root_source_file = tf_dep.path("zig/src/families/deepseek_v41/metal/metal.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "metal", .module = metal_mod },
+                    .{ .name = "kernel_sources", .module = kernel_sources },
+                    .{ .name = "dsv41", .module = dsv41 },
+                    .{ .name = "core", .module = tf_dep.module("core") },
+                    .{ .name = "sys", .module = tf_sys },
+                },
+            }));
+            addMacSdk(b, afd_mod, macos_sdk);
+        } else {
+            afd_mod.addIncludePath(b.path("proto"));
+            afd_mod.addLibraryPath(.{ .cwd_relative = afd_lib_dir });
+            afd_mod.addRPathSpecial("$ORIGIN/../lib");
+            afd_mod.linkSystemLibrary("dsv41_hybrid_afd", .{});
+        }
 
         const srv_mod = tf_dep.module("server_main");
         const cli_mod = tf_dep.module("checkpoint_cli");
         srv_mod.addImport("native_engines", afd_mod);
         cli_mod.addImport("native_engines", afd_mod);
-        const srv_exe = b.addExecutable(.{ .name = "hybridafd-dsv41-server", .root_module = srv_mod });
-        srv_exe.each_lib_rpath = false;
+        const srv_exe = b.addExecutable(.{ .name = if (is_mac) "hybridafd-dsv41-mac-server" else "hybridafd-dsv41-server", .root_module = srv_mod });
+        if (!is_mac) srv_exe.each_lib_rpath = false;
 
         const pack_exe = b.addExecutable(.{
             .name = "tf-dsv41-engram-pack",
@@ -699,7 +740,10 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
-        const step = b.step("dsv41-server", "Build DeepSeek-V4.1 HybridAFD server and Engram tools");
+        const step = if (is_mac)
+            b.step("dsv41-mac-server", "Build DeepSeek-V4.1 Apple Silicon Metal 4 standalone server and Engram tools")
+        else
+            b.step("dsv41-server", "Build DeepSeek-V4.1 HybridAFD server and Engram tools");
         step.dependOn(&b.addInstallArtifact(srv_exe, .{}).step);
         step.dependOn(&b.addInstallArtifact(pack_exe, .{}).step);
         step.dependOn(&b.addInstallArtifact(tok_exe, .{}).step);

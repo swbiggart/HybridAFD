@@ -75,13 +75,13 @@ _BUILD_EXACT_SCOPES: frozenset[str] = frozenset({
     "cuda_server_shared",
 })
 _BUILD_MODEL_SCOPE_RE = re.compile(r"^model:([a-z0-9_]+)$")
-_BUILD_EXCLUSIVE_BRANCH_MODES: dict[str, str] = {
-    "mac_worker": "mac_worker",
-    "mac_affine_worker": "mac_affine_worker",
-    "mac_server": "mac_server",
-    "model:deepseek_v41": "dsv41_server",
-    "model:ergo": "ergo_server",
-    "cuda_server_shared": "cuda_server",
+_BUILD_EXCLUSIVE_BRANCH_MODES: dict[str, tuple[str, ...]] = {
+    "mac_worker": ("mac_worker",),
+    "mac_affine_worker": ("mac_affine_worker",),
+    "mac_server": ("mac_server",),
+    "model:deepseek_v41": ("dsv41_server",),
+    "model:ergo": ("ergo_server",),
+    "cuda_server_shared": ("cuda_server",),
 }
 _BUILD_TEST_ONLY_FORBIDDEN_KEYWORDS: frozenset[str] = frozenset({"pub", "export", "extern", "comptime"})
 
@@ -525,10 +525,13 @@ def _tree_files(repo_root: Path, git_ref: str, paths: Sequence[str]) -> set[str]
 def _upstream_overlay(rel: str, target: str, kind: str, root: Path, git_ref: str) -> bool:
     """Only overlays copied by bootstrap can resolve imports inside pinned TensorFold."""
     parts = Path(rel).parts
-    if len(parts) not in (3, 4) or parts[0] != "coordinators" or parts[1] in ("common", "deepseek_v41"):
+    if parts[:3] == ("coordinators", "deepseek_v41", "overlay") and len(parts) in (4, 5):
+        parent = posixpath.join("zig/src/families/deepseek_v41", *parts[3:-1])
+    elif len(parts) in (3, 4) and parts[0] == "coordinators" and parts[1] not in ("common", "deepseek_v41"):
+        family = "glm" if parts[1] == "glm53_flash" else parts[1]
+        parent = posixpath.join("zig/src/families", family, *parts[2:-1])
+    else:
         return False
-    family = "glm" if parts[1] == "glm53_flash" else parts[1]
-    parent = posixpath.join("zig/src/families", family, *parts[2:-1])
     resolved = posixpath.normpath(posixpath.join(parent, target))
     if kind == "import":
         if not resolved.endswith(".zig") or not resolved.startswith(("zig/src/", "zig/tests/")):
@@ -1504,11 +1507,11 @@ def extract_build_zig_sections(
                 pending_post_checks.append(("test_only", lineno, (("IDENT", "return"), ("PUNC", ";"), ("PUNC", "}"))))
                 post_buf = []
             elif cur_scope in _BUILD_EXCLUSIVE_BRANCH_MODES:
-                req_mode = _BUILD_EXCLUSIVE_BRANCH_MODES[cur_scope]
-                if not (cur_in_build and cur_start_depth == 2 and cur_branch_mode == req_mode and not cur_branch_had_code):
+                req_modes = _BUILD_EXCLUSIVE_BRANCH_MODES[cur_scope]
+                if not (cur_in_build and cur_start_depth == 2 and cur_branch_mode in req_modes and not cur_branch_had_code):
                     raise ValueError(
                         f"build.zig:{cur_start_idx + 1}: {cur_scope!r} scope must occupy the entire "
-                        f"`mode == {req_mode!r}` branch inside pub fn build "
+                        f"`mode in {req_modes!r}` branch inside pub fn build "
                         f"(got in_build={cur_in_build}, depth={cur_start_depth}, mode={cur_branch_mode!r}, had_prior_code={cur_branch_had_code})"
                     )
                 pending_post_checks.append((cur_scope, lineno, (("PUNC", "}"),)))
@@ -1636,7 +1639,8 @@ def build_zig_scopes_for_target(
     scopes: set[str] = {"global"}
 
     if mode == "standalone_mac":
-        scopes.add("mac_server")
+        if model_family != "deepseek_v41":
+            scopes.add("mac_server")
         if model_family:
             scopes.add(f"model:{model_family}")
         return sorted(scopes)

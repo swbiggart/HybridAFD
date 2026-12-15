@@ -194,7 +194,7 @@ def _preset_default_skus(preset: ProvenPreset) -> tuple[str | None, str | None, 
 PROVEN_PRESETS: dict[str, ProvenPreset] = {
     "2x-rtx6000-2mac-tb5-dsv41": ProvenPreset(
         name="2x-rtx6000-2mac-tb5-dsv41",
-        description="2x RTX PRO 6000 (192 GiB) + 2x sim-96 GB M5 Ultra (78G cap, 4x TB5 RDMA EP=2, Host-RAM Engram, K=22) — DeepSeek-V4.1-Flash",
+        description="2x RTX PRO 6000 (192 GiB) + 2x sim-96 GB M5 Ultra (78G cap, 4x TB5 RDMA EP=2, Async-NVMe Engram, K=22) — DeepSeek-V4.1-Flash-1214",
         model="deepseek-v41-flash",
         gpus=2,
         vram_per_gpu_gib=96.0,
@@ -206,14 +206,14 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         mac_count=2,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        engram_offload="rtx_ram",
-        measured_tok_s=155.5,
-        measured_label="measured C=1 pooled (25G+ TB5 NIC + 4x TB5 RDMA EP=2, 2x sim-96 GB M5 Ultra 78G cap, K=22, Adaptive DSpark-7, Host-RAM Engram)",
+        engram_offload="nvme",
+        measured_tok_s=163.2,
+        measured_label="measured C=1 pooled (100GbE + 4x TB5 RDMA EP=2, 2x sim-96 GB M5 Ultra 78G cap, K=22, Adaptive DSpark-7, Async-NVMe Engram)",
         receipt="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json",
     ),
     "1x-rtx5090-512g-dsv41": ProvenPreset(
         name="1x-rtx5090-512g-dsv41",
-        description="SIM 1x RTX 5090 (31.8 GiB CAP, TP=1, K=0) + 1x 512 GB M5 Ultra (Host-RAM Engram) — DeepSeek-V4.1-Flash",
+        description="SIM 1x RTX 5090 (31.8 GiB CAP, TP=1, K=0) + 1x 512 GB M5 Ultra (Async-NVMe Engram) — DeepSeek-V4.1-Flash-1214",
         model="deepseek-v41-flash",
         gpus=1,
         vram_per_gpu_gib=32.0,
@@ -224,9 +224,9 @@ PROVEN_PRESETS: dict[str, ProvenPreset] = {
         slots=16,
         link_topology="single_100gbe",
         link_class="tb5_pcie_100gbe",
-        engram_offload="rtx_ram",
-        measured_tok_s=85.3,
-        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 25G+ TB5 NIC, Adaptive DSpark-7, Host-RAM Engram)",
+        engram_offload="nvme",
+        measured_tok_s=93.0,
+        measured_label="simulated 31.8 GiB VRAM cap on RTX PRO 6000 (TP=1 K=0, 100GbE, Adaptive DSpark-7, Async-NVMe Engram)",
         receipt="benchmarks/receipts/sim5090_deepseek_v41_flash_tp1.json",
     ),
     "1x-rtx6000-256g-minimax-m3": ProvenPreset(
@@ -602,8 +602,10 @@ def compute_split(
     vram_headroom = min(4.0 * gpus, round(gpus * (per_gpu_margin + slot_scratch), 2))
     usable_vram = round(max(0.0, total_vram_gib - vram_headroom), 2)
     wired_cap = mac_wired_cap_gib(mac_ram_gib)
-    mac_count_unsupported = (mac_count > 1 and model["slug"] not in EP2_SUPPORTED_MODELS)
-    dual_topo_unsupported = (link_topology in DUAL_LINK_TOPOLOGIES and (mac_count < 2 or model["slug"] not in EP2_SUPPORTED_MODELS))
+    caps_model = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+    ep2_supported = bool(caps_model.get("supports_ep2")) or (model["slug"] in EP2_SUPPORTED_MODELS)
+    mac_count_unsupported = (mac_count > 1 and not ep2_supported)
+    dual_topo_unsupported = (link_topology in DUAL_LINK_TOPOLOGIES and (mac_count < 2 or not ep2_supported))
     supported_arches = [str(a) for a in (model.get("cuda_targets") or [])]
     arch_unsupported = bool(supported_arches) and gpu_arch not in supported_arches
     eff_mac_count = max(1, min(2, int(mac_count)))
@@ -810,16 +812,19 @@ def compute_split(
         }
 
     slug = model["slug"]
+    caps = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+    prepared_layout = str(caps.get("prepared_gpu_layout") or "")
+    default_gpus = int(caps.get("default_gpus") or 1)
     mac_dir = f"~/models/{slug}-mac"
     gpu_dir = f"/srv/models/{slug}-gpu"
-    default_port = 29951 if slug == "minimax-m3-nvfp4" else DEFAULT_WORKER_PORT
-    gpus_flag = f" --gpus {gpus}" if (gpus > 1 or (slug == "deepseek-v41-flash" and gpus == 1)) else ""
+    default_port = int(caps.get("default_worker_port") or (29951 if slug == "minimax-m3-nvfp4" else DEFAULT_WORKER_PORT))
+    gpus_flag = f" --gpus {gpus}" if (gpus > 1 or (default_gpus > 1 and gpus == 1)) else ""
     rank1_flag = f" --rank1-local-layers {k1}" if k1 > k0 else ""
     has_ext_drafter = isinstance(drafter, dict) and not bool(drafter.get("bundled", False)) and bool(drafter.get("repo"))
     drafter_dir = f"/srv/models/{slug}-drafter"
     drafter_flag = f" --drafter {drafter_dir}" if has_ext_drafter else ""
     engram_flag = f" --engram-offload {engram_offload}" if (engram_gib > 0.0 and engram_offload != "auto") else ""
-    serve_weights_dir = f"{gpu_dir}-prepared" if slug in ("deepseek-v41-flash", "ergo-1.1t-mxfp4") else gpu_dir
+    serve_weights_dir = f"{gpu_dir}-prepared" if (prepared_layout in ("dsv41", "ergo") or slug in ("deepseek-v41-flash", "ergo-1.1t-mxfp4")) else gpu_dir
     mac_worker_r0_dir = f"{mac_dir}-r0" if slug == "ergo-1.1t-mxfp4" else mac_dir
     mac_worker_r1_dir = f"{mac_dir}-r1" if slug == "ergo-1.1t-mxfp4" else mac_dir
     mac_worker_single_dir = f"{mac_dir}-prepared" if slug == "ergo-1.1t-mxfp4" else mac_dir
@@ -882,11 +887,11 @@ def compute_split(
                 f"{drafter_flag}{engram_flag} --worker <MAC_LAN_IP>:{default_port}"
             ),
         }
-    if slug == "deepseek-v41-flash":
+    if prepared_layout == "dsv41" or slug == "deepseek-v41-flash":
         commands["gpu_prepare"] = (
             f"python3 slicer/prepare_dsv41_gpu.py --src {gpu_dir} --dst {serve_weights_dir} --local-layers {k0} --pack-engram"
         )
-    elif slug == "ergo-1.1t-mxfp4":
+    elif prepared_layout == "ergo" or slug == "ergo-1.1t-mxfp4":
         commands["gpu_prepare"] = (
             f"python3 slicer/prepare_ergo.py --src {gpu_dir} --out {serve_weights_dir} --role gpu "
             f"--start-layer {remote_start} --dspark-dir {drafter_dir}"
@@ -916,9 +921,9 @@ def compute_split(
             rejection = "unsupported_arch"
             reason = f"{model['slug']} supports CUDA target(s) {supported_arches}, but GPU arch is '{gpu_arch}'."
         elif mac_count_unsupported:
-            reason = f"--mac-count 2 (EP=2) is currently supported for deepseek-v41-flash (got {model['slug']})."
+            reason = f"--mac-count 2 (EP=2) is not supported for {model['slug']}."
         elif dual_topo_unsupported:
-            reason = "--link-topology dual_10gbe_striped requires --mac-count 2 and --model deepseek-v41-flash."
+            reason = f"--link-topology {link_topology} requires --mac-count 2 and an EP=2-capable model (got {model['slug']})."
         elif model["slug"] in SINGLE_GPU_ONLY_SLUGS and gpus > 1:
             reason = f"{model['slug']} runs on 1 CUDA GPU (--gpus 1); tensor-parallel ranks are not supported for this model."
         elif rank1_unsupported_model or (k1 > k0 and model["slug"] != "nemotron-3-super-120b-nvfp4"):
@@ -1046,10 +1051,12 @@ def compute_standalone_memory_budget(
     drafter_gib: float = 0.0,
     kv_pool_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Single source of truth for standalone memory budgeting & PLE resolution across `plan` and `serve`."""
+    """Single source of truth for standalone memory budgeting & PLE/Engram resolution across `plan` and `serve`."""
     total_gib = float(model["total_gib"])
     ple_gib = float(model.get("ple_gib") or 0.0)
-    active_weights_gib = round(total_gib - ple_gib, 1)
+    engram_gib = float(model.get("engram_gib") or 0.0)
+    offloadable_gib = ple_gib + engram_gib
+    active_weights_gib = round(total_gib - offloadable_gib, 1)
     kv_per_131k = float(model.get("kv_gib_per_131k_slot") or 2.56)
     kv_bytes_per_tok = kv_per_131k * float(1024 ** 3) / 131072.0
     eff_pool_toks = kv_pool_tokens if kv_pool_tokens is not None else model.get("kv_pool_tokens")
@@ -1076,9 +1083,12 @@ def compute_standalone_memory_budget(
                 else "nvme"
             )
         weights_gib = total_gib if resolved_ple == "rtx_ram" else active_weights_gib
-        used_gib = round(weights_gib + kv_gib + drafter_gib, 1)
+        # Default standalone Mac Engram LRU RAM cache (~17 GiB for 32M rows on >=384 GiB Macs)
+        engram_cache_gib = 17.0 if (engram_gib > 0.0 and resolved_ple == "nvme" and total_mem_gib >= 384.0) else 0.0
+        used_gib = round(weights_gib + kv_gib + drafter_gib + engram_cache_gib, 1)
         fits = budget_gib >= min_floor_gib and used_gib <= budget_gib
     else:
+        engram_cache_gib = 0.0
         budget_gib = round(total_mem_gib * 0.94, 1) if total_mem_gib > 0.0 else 0.0
         min_floor_gib = float(model.get("standalone_gpu_min_gib") or (active_weights_gib + 4.0))
         host_rss_overhead_gib = UNIFIED_STANDALONE_HOST_RSS_GIB if is_unified_cuda else 0.0
@@ -1099,6 +1109,8 @@ def compute_standalone_memory_budget(
     return {
         "total_gib": total_gib,
         "ple_gib": ple_gib,
+        "engram_gib": engram_gib,
+        "engram_cache_gib": engram_cache_gib,
         "active_weights_gib": active_weights_gib,
         "weights_gib": weights_gib,
         "kv_gib": kv_gib,
