@@ -1988,7 +1988,12 @@ def render_summary_card_svg(run: dict[str, Any]) -> str:
             disc_parts.append(f"capped at {float(sim_cap):g} GiB")
         sim_disclosure = " ".join(disc_parts)
 
-    model_name = _trunc(_sandwich_label(str(model.get("name") or clean_run.get("title") or "HybridAFD Run")), 34)
+    raw_mname = str(model.get("name") or clean_run.get("title") or "HybridAFD Run")
+    model_id_str = str(model.get("id") or "")
+    rel_m = re.search(r"-(\d{4})$", model_id_str)
+    if rel_m and rel_m.group(1) != "1017" and not raw_mname.endswith(f"-{rel_m.group(1)}"):
+        raw_mname = f"{raw_mname}-{rel_m.group(1)}"
+    model_name = _trunc(_sandwich_label(raw_mname), 34)
     quant = _sandwich_label(str(model.get("quant") or "").strip())
     if quant.lower() == "unknown":
         quant = ""
@@ -3599,8 +3604,8 @@ def normalize_standalone_baseline_for_card(
 
     slug = str(mdl.get("slug") or cm.get("slug") or "")
     n_layers = int(mdl.get("layers") or cm.get("layers") or arch.get("total_layers") or 40)
-    num_experts = mdl.get("experts") or arch.get("num_experts")
-    topk = mdl.get("topk") or arch.get("num_experts_per_tok")
+    num_experts = mdl.get("experts") or arch.get("num_experts") or cm.get("experts") or cm.get("num_experts")
+    topk = mdl.get("topk") or arch.get("num_experts_per_tok") or cm.get("topk") or cm.get("experts_per_token")
 
     chip = str(node.get("chip") or rig.get("label") or ("RTX GPU" if is_gpu else "Apple Silicon"))
     short_chip = chip.split("(")[0].strip()
