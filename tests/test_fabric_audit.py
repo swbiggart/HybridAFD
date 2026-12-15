@@ -420,6 +420,13 @@ class TestFabricAuditAndHighSpeedNetworking(unittest.TestCase):
             wdir = Path(td) / "ds41-mac"
             wdir.mkdir()
             (wdir / "config.json").write_text('{"model_type": "deepseek_v3"}\n', encoding="utf-8")
+            from cli.catalog import Catalog as _Catalog
+            rev = _Catalog.load().get_model("deepseek-v41-flash").get("upstream_revision")
+            if rev:
+                (wdir / ".hybridafd_revision.json").write_text(
+                    json.dumps({"model": "deepseek-v41-flash", "upstream_revision": rev}),
+                    encoding="utf-8",
+                )
             (wdir / "model-00001-of-00001.safetensors").write_bytes(b"\x00" * 64)
             fake_wbin = Path(td) / "hybridafd-mac-worker"
             fake_wbin.write_bytes(b"#!/bin/sh\n")
@@ -496,6 +503,11 @@ class TestFabricAuditAndHighSpeedNetworking(unittest.TestCase):
             gdir = Path(td) / "ds41-gpu"
             gdir.mkdir()
             (gdir / "config.json").write_text('{"model_type": "deepseek_v3"}\n', encoding="utf-8")
+            if rev:
+                (gdir / ".hybridafd_revision.json").write_text(
+                    json.dumps({"model": "deepseek-v41-flash", "upstream_revision": rev}),
+                    encoding="utf-8",
+                )
             for fn in (
                 "model-top.safetensors",
                 "model-upper-nonrouted.safetensors",

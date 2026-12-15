@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from .protocols import TopologyAdapter
 from .schemas import PREDICTED_BENCHMARK_SCHEMA, VALID_PREDICTION_TIERS, _is_num, validate_predicted_benchmark
 
-SOLVER_PRIORS_VERSION = "v1.2"
+SOLVER_PRIORS_VERSION = "v1.3"
 
 # Pre-committed calibrated tier error-band floors (percentage points, verified out-of-sample
 # against >= 90% empirical coverage across all 3 input tiers).

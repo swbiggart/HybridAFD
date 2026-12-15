@@ -22,6 +22,8 @@ REVIEWED_RECORDS: frozenset[str] = frozenset({
     "523ffa31a710f5243d8fc90623a1910d09f0077458ef84dd73de151c8a6dcfc6",
     "3f6ea7b5c7afbba8eb07932c8b0a1c37857c0b83acd2384592dc822d5fb6b8cd",
     "1bd344d30422aa0893297c20703abb83a11613112aaf890aacc5b6c5a6f6e761",
+    "4d73ea988212307aa640f7ca78e6196259d2b49b4b93e6113953c83d180b8baa",
+    "3a874798bc192654b6a5ad31364f6c94f327b0cc9684c0fc62579126e853fa78",
 })
 
 
@@ -36,16 +38,42 @@ def sha(data):
 
 def identity(receipt):
     # Use the expanded values to bind lab and compact public copies equally,
-    # omitting only the verbose per-layer placement array stripped on export.
-    topo = receipt.get("topology") if isinstance(receipt, dict) else None
-    placement = topo.get("placement") if isinstance(topo, dict) else None
-    if isinstance(placement, dict) and "layers" in placement:
-        receipt = dict(receipt)
-        topo = dict(topo)
-        placement = dict(placement)
-        placement.pop("layers", None)
-        topo["placement"] = placement
-        receipt["topology"] = topo
+    # omitting only the verbose per-layer placement array and prompt text_preview
+    # snippets stripped on public export (scripts/publish_public.sh).
+    if isinstance(receipt, dict):
+        copied = False
+        topo = receipt.get("topology")
+        placement = topo.get("placement") if isinstance(topo, dict) else None
+        if isinstance(placement, dict) and "layers" in placement:
+            receipt = dict(receipt)
+            copied = True
+            topo = dict(topo)
+            placement = dict(placement)
+            placement.pop("layers", None)
+            topo["placement"] = placement
+            receipt["topology"] = topo
+        metrics = receipt.get("metrics")
+        if isinstance(metrics, dict):
+            new_metrics = None
+            for blk_k in ("c1", "opt_in_drafter"):
+                blk = metrics.get(blk_k)
+                prompts = blk.get("prompts") if isinstance(blk, dict) else None
+                if isinstance(prompts, dict) and any(
+                    isinstance(pv, dict) and "text_preview" in pv for pv in prompts.values()
+                ):
+                    if new_metrics is None:
+                        if not copied:
+                            receipt = dict(receipt)
+                            copied = True
+                        new_metrics = dict(metrics)
+                    new_blk = dict(blk)
+                    new_blk["prompts"] = {
+                        pk: ({k: v for k, v in pv.items() if k != "text_preview"} if isinstance(pv, dict) else pv)
+                        for pk, pv in prompts.items()
+                    }
+                    new_metrics[blk_k] = new_blk
+            if new_metrics is not None:
+                receipt["metrics"] = new_metrics
     return sha(json.dumps(receipt, allow_nan=False, separators=(",", ":"), sort_keys=True).encode())
 
 

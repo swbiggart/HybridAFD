@@ -561,8 +561,10 @@ def run_worker_cmd(
     remote_start_layer = eff["remote_start_layer"]
     remote_layers = eff["remote_moe_layers"]
 
+    caps_w = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+    supports_ep2 = bool(caps_w.get("supports_ep2")) or slug in ("deepseek-v41-flash", "inkling2-small-nvfp4", "ergo-1.1t-mxfp4")
     ep_world_raw = getattr(args, "ep_world", None)
-    if ep_world_raw is None and lock_defaults.get("ep_world") is not None and slug == "deepseek-v41-flash":
+    if ep_world_raw is None and lock_defaults.get("ep_world") is not None and supports_ep2:
         ep_world = int(lock_defaults["ep_world"])
     else:
         ep_world = int(ep_world_raw or 1)
@@ -600,10 +602,10 @@ def run_worker_cmd(
         raise HybridAFDError("ERR_INVALID_ARGS", f"--ep-rank {ep_rank} out of range for --ep-world {ep_world}.")
     if is_dual_striped and ep_world != 2:
         raise HybridAFDError("ERR_INVALID_ARGS", f"--link-topology {link_topology} requires --ep-world 2.")
-    if ep_world == 2 and slug not in ("deepseek-v41-flash", "inkling2-small-nvfp4", "ergo-1.1t-mxfp4"):
+    if ep_world == 2 and not supports_ep2:
         raise HybridAFDError(
             "ERR_INVALID_ARGS",
-            f"--ep-world 2 is currently supported for deepseek-v41-flash, inkling2-small-nvfp4, and ergo-1.1t-mxfp4 (got {slug}).",
+            f"--ep-world 2 is not supported for {slug}.",
         )
     use_ep_fabric = (ep_world == 2 and not is_dual_striped)
     rdma_gid = _normalize_rdma_gid(rdma_gid_raw) if (use_ep_fabric and ep_transport != "tcp") else "auto"
@@ -808,15 +810,17 @@ def run_worker_cmd(
         if rank1_local_layers is not None and rank1_local_layers > local_layers
         else ""
     )
+    default_gpus_w = int(caps_w.get("default_gpus") or 1)
+    prepared_layout_w = str(caps_w.get("prepared_gpu_layout") or "")
     gpus_flag = (
         f" --gpus {gpus}"
-        if (gpus is not None and (gpus > 1 or (slug == "deepseek-v41-flash" and gpus == 1)))
+        if (gpus is not None and (gpus > 1 or (default_gpus_w > 1 and gpus == 1)))
         else ""
     )
     drafter = model.get("drafter")
     has_ext_drafter = isinstance(drafter, dict) and not bool(drafter.get("bundled", False)) and bool(drafter.get("repo"))
     drafter_flag = f" --drafter /srv/models/{slug}-drafter" if has_ext_drafter else ""
-    serve_weights = f"/srv/models/{slug}-gpu-prepared" if slug == "deepseek-v41-flash" else f"/srv/models/{slug}-gpu"
+    serve_weights = f"/srv/models/{slug}-gpu-prepared" if (prepared_layout_w in ("dsv41", "ergo") or slug == "deepseek-v41-flash") else f"/srv/models/{slug}-gpu"
     if is_dual_striped:
         topo_flag = f" --link-topology {link_topology} --worker-peer1 <RANK1_MAC_IP>:{DEFAULT_WORKER_PORT}"
     elif link_topology in ("single_40g_usb4", "single_25gbe", "single_100gbe"):

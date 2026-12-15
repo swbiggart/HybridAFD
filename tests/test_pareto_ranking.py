@@ -32,7 +32,7 @@ def _synthetic_byo_registry() -> dict:
             "coding": {"source_id": "synthetic_eval_v1", "scale_id": "0_to_100"},
         },
         "models": {
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": {
                 "status": "ranked",
                 "source_id": "synthetic_eval_v1",
                 "scale_id": "0_to_100",
@@ -82,7 +82,7 @@ def _synthetic_byo_registry() -> dict:
 def _sample_candidates() -> list[dict]:
     return [
         {
-            "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "model_id": "deepseek-v41-flash",
             "quant": "MXFP4",
             "quality_tier": "tier_c",

@@ -132,6 +132,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .nic0_src_ip = nic0_src_ip,
         .nic1_iface = nic1_iface,
         .nic1_src_ip = nic1_src_ip,
+        .vision = o.vision != null,
+        .image_tokens = if (o.vision) |v| v.image_tokens else 4096,
+        .max_images = if (o.vision) |v| v.max_images else 4,
+        .io = io,
     }) catch |e| {
         problem.* = try std.fmt.allocPrint(a, "HybridAFD engine failed to open {s} ({s})", .{ o.dir, @errorName(e) });
         return null;

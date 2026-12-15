@@ -9,6 +9,10 @@ pub const AFD_API_DSPARK_CAND: u32 = 64;
 pub const AFD_LINK_SINGLE_10GBE: u32 = 0;
 pub const AFD_LINK_DUAL_10GBE_STRIPED: u32 = 1;
 
+// Feature bitflags carried in AfdConfig.use_dspark (mirrors cuda/dsv41_vision_api.h).
+pub const AFD_CFG_FLAG_DSPARK: u32 = 1 << 0;
+pub const AFD_CFG_FLAG_VISION: u32 = 1 << 1;
+
 pub const AfdConfig = extern struct {
     ckpt_dir: [*:0]const u8,
     peer_host: [*:0]const u8,
@@ -148,6 +152,19 @@ pub extern "c" fn afd_init(cfg: *const AfdConfig) ?*anyopaque;
 pub extern "c" fn afd_shutdown(handle: *anyopaque) void;
 pub extern "c" fn afd_get_model_dims(handle: *anyopaque, out: *AfdModelDims) c_int;
 
+// Mirrors AfdImageIn / afd_prefill_vision / afd_has_vision in cuda/dsv41_vision_api.h.
+pub const AfdImageIn = extern struct {
+    at: u32,
+    tokens: u32,
+    gh: u32,
+    gw: u32,
+    pixels: [*]const f32,
+};
+
+comptime {
+    if (@sizeOf(AfdImageIn) != 24) @compileError("AfdImageIn ABI mismatch vs cuda/dsv41_vision_api.h");
+}
+
 pub extern "c" fn afd_prefill(
     handle: *anyopaque,
     slot_id: u32,
@@ -157,6 +174,20 @@ pub extern "c" fn afd_prefill(
     out_taps_rows: *u32,
     out_last_logits: [*]f32,
 ) c_int;
+
+pub extern "c" fn afd_prefill_vision(
+    handle: *anyopaque,
+    slot_id: u32,
+    ids: [*]const u32,
+    total_len: u32,
+    images: [*]const AfdImageIn,
+    n_images: u32,
+    out_resumed_len: *u32,
+    out_taps_rows: *u32,
+    out_last_logits: [*]f32,
+) c_int;
+
+pub extern "c" fn afd_has_vision(handle: *anyopaque) c_int;
 
 pub extern "c" fn afd_prefill_many(
     handle: *anyopaque,

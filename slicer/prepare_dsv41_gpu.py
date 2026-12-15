@@ -18,6 +18,7 @@ with zero full-checkpoint RAM buffering.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from typing import Any
 CHUNK_BYTES = 8 * 1024 * 1024
 
 META_FILES = (
+    "LICENSE",
     "config.json",
     "generation_config.json",
     "tokenizer.json",
@@ -39,17 +41,31 @@ META_FILES = (
     "special_tokens_map.json",
     "vocab.json",
     "merges.txt",
+    ".hybridafd_revision.json",
 )
 
 TOP_TENSORS = {"embed.weight", "head.weight", "norm.weight"}
+VISION_DELIM_TENSORS = {"image_start", "image_end", "image_newline"}
 _LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 _MTP_RE = re.compile(r"^mtp\.(\d+)\.(.+)$")
 
 
-def classify_dsv41_tensor(name: str, local_layers: int, include_mtp: bool = True) -> str | None:
-    """Return output safetensors filename for `name`, or None to omit from GPU checkpoint."""
+def classify_dsv41_tensor(
+    name: str,
+    local_layers: int,
+    include_mtp: bool = True,
+    include_vision: bool = True,
+) -> str | None:
+    """Return output safetensors filename for `name`, or None to omit from GPU checkpoint.
+
+    Fails closed on unrecognized tensor prefixes so newly added upstream weights
+    are never silently dropped.
+    """
     if name in TOP_TENSORS:
         return "model-top.safetensors"
+
+    if name.startswith("vision.") or name.startswith("aligner.") or name in VISION_DELIM_TENSORS:
+        return "model-vision.safetensors" if include_vision else None
 
     m = _LAYER_RE.match(name)
     if m:
@@ -60,7 +76,7 @@ def classify_dsv41_tensor(name: str, local_layers: int, include_mtp: bool = True
             return None
         if layer_idx < local_layers:
             return f"model-layer-{layer_idx:02d}.safetensors"
-        # Upper layers LK..39 keep ONLY non-routed tensors (zero routed experts on GPU)
+        # Upper layers LK..39 keep ONLY non-routed tensors (preserving ffn.gate.bias_vl; zero routed experts)
         if suffix.startswith("ffn.experts."):
             return None
         return "model-upper-nonrouted.safetensors"
@@ -72,7 +88,7 @@ def classify_dsv41_tensor(name: str, local_layers: int, include_mtp: bool = True
         stage = int(m_mtp.group(1))
         return f"model-mtp-{stage}.safetensors"
 
-    return None
+    raise ValueError(f"Unrecognized DeepSeek-V4.1 tensor prefix: '{name}' (refusing to silently drop)")
 
 
 def _read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
@@ -154,6 +170,7 @@ def prepare_dsv41_gpu_checkpoint(
     *,
     local_layers: int = 20,
     include_mtp: bool = True,
+    include_vision: bool = True,
     pack_engram: bool = False,
     bin_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -162,8 +179,8 @@ def prepare_dsv41_gpu_checkpoint(
     dst_dir = dst_dir.expanduser().resolve()
     if src_dir == dst_dir:
         raise ValueError(f"--dst ({dst_dir}) must be a different directory from --src ({src_dir}).")
-    if local_layers < 0 or local_layers > 26:
-        raise ValueError(f"--local-layers must be in 0..26 for DeepSeek-V4.1-Flash (got {local_layers}).")
+    if local_layers < 0 or local_layers > 40:
+        raise ValueError(f"--local-layers must be in 0..40 for DeepSeek-V4.1-Flash (got {local_layers}).")
 
     # Resolve Engram tools early so --pack-engram fails fast BEFORE writing ~150 GiB of sliced shards
     if bin_dir is not None:
@@ -197,7 +214,12 @@ def prepare_dsv41_gpu_checkpoint(
     skipped_tensors = 0
 
     for tensor_name, shard_name in weight_map.items():
-        target = classify_dsv41_tensor(tensor_name, local_layers=local_layers, include_mtp=include_mtp)
+        target = classify_dsv41_tensor(
+            tensor_name,
+            local_layers=local_layers,
+            include_mtp=include_mtp,
+            include_vision=include_vision,
+        )
         if target is None:
             skipped_tensors += 1
             continue
@@ -231,6 +253,17 @@ def prepare_dsv41_gpu_checkpoint(
             shutil.rmtree(enc_dst)
         shutil.copytree(enc_src, enc_dst)
         copied_meta.append("encoding/")
+
+    # Ensure revision/template marker exists on the prepared GPU slice for fail-closed revision checks
+    rev_dst = dst_dir / ".hybridafd_revision.json"
+    if not rev_dst.is_file():
+        tpl_p = dst_dir / "chat_template.jinja"
+        tpl_sha = hashlib.sha256(tpl_p.read_bytes()).hexdigest() if tpl_p.is_file() else None
+        marker: dict[str, Any] = {"prepared_gpu_layout": "dsv41", "local_layers": local_layers}
+        if tpl_sha:
+            marker["chat_template_sha256"] = tpl_sha
+        rev_dst.write_text(json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        copied_meta.append(".hybridafd_revision.json")
 
     written_files: dict[str, dict[str, int]] = {}
     for out_name in sorted(buckets):
@@ -269,6 +302,7 @@ def prepare_dsv41_gpu_checkpoint(
         "dst_dir": str(dst_dir),
         "local_layers": local_layers,
         "include_mtp": include_mtp,
+        "include_vision": include_vision,
         "files_written": written_files,
         "copied_meta": copied_meta,
         "skipped_tensors": skipped_tensors,
@@ -283,8 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--src", required=True, help="Source Hugging Face checkpoint directory (model.safetensors.index.json + shards).")
     ap.add_argument("--dst", required=True, help="Destination GPU checkpoint directory.")
-    ap.add_argument("--local-layers", type=int, default=20, help="Local GPU full layers K (L0..K-1; default 20).")
+    ap.add_argument("--local-layers", type=int, default=20, help="Local GPU full layers K (L0..K-1; default 20, max 40).")
     ap.add_argument("--no-mtp", action="store_true", help="Omit DSpark MTP stage files (model-mtp-*.safetensors).")
+    ap.add_argument("--no-vision", action="store_true", help="Omit ViT / aligner / delimiter tensors (model-vision.safetensors).")
     ap.add_argument("--pack-engram", action="store_true", help="Also run tf-dsv41-engram-pack and tf-dsv41-token-map into --dst.")
     ap.add_argument("--bin-dir", default=None, help="Directory holding tf-dsv41-engram-pack and tf-dsv41-token-map (default .build/bin).")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary.")
@@ -295,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.dst),
         local_layers=args.local_layers,
         include_mtp=not args.no_mtp,
+        include_vision=not args.no_vision,
         pack_engram=args.pack_engram,
         bin_dir=Path(args.bin_dir) if args.bin_dir else None,
     )

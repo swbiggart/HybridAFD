@@ -83,7 +83,8 @@ def list_repo_safetensors(repo: str) -> list[str]:
 
 def needs_full_gpu_download(model: dict[str, Any]) -> bool:
     """Estimate staging for interleaved source shards until an index is available."""
-    return model["slug"] == "deepseek-v41-flash"
+    caps = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+    return str(caps.get("prepared_gpu_layout") or "") == "dsv41" or model["slug"] == "deepseek-v41-flash"
 
 
 def resolve_role_shards_from_index(
@@ -301,7 +302,13 @@ def validate_drafter_weights(
     }
 
 
-def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) -> dict[str, Any]:
+def validate_local_weights(
+    weights_dir: Path,
+    model: dict[str, Any],
+    role: str,
+    *,
+    engram_dir: Path | None = None,
+) -> dict[str, Any]:
     """Validate an existing local weights directory offline (zero network calls)."""
     if role == "drafter":
         entry = None
@@ -361,12 +368,22 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
                     details={"weights_dir": str(weights_dir), "filtered_index": True},
                 )
         ref_idx_path = full_idx_path if full_idx_path.is_file() else idx_path
+        has_packed_engram = (
+            (engram_dir is not None and (engram_dir / "engram-manifest.json").is_file())
+            or (weights_dir / "engram-manifest.json").is_file()
+        )
         if ref_idx_path.is_file():
             try:
                 ref_idx = json.loads(ref_idx_path.read_text(encoding="utf-8"))
                 wmap = ref_idx.get("weight_map") or {}
                 referenced = sorted(set(wmap.values()))
                 missing_indexed = [s for s in referenced if s not in present]
+                if missing_indexed and has_packed_engram:
+                    # External packed Engram binaries replace raw engram.embed.* safetensors shards.
+                    non_engram_shards = {
+                        v for k, v in wmap.items() if "engram" not in str(k).lower()
+                    }
+                    missing_indexed = [s for s in missing_indexed if s in non_engram_shards]
             except Exception as exc:
                 raise HybridAFDError("ERR_WEIGHTS_MISMATCH", f"Invalid index {ref_idx_path.name} in {weights_dir}: {exc}") from exc
             if missing_indexed:
@@ -385,6 +402,62 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
         except Exception:
             pass
 
+    caps = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+    expected_tpl_sha = caps.get("expected_chat_template_sha256")
+    expected_rev = model.get("upstream_revision")
+    tpl_path = weights_dir / "chat_template.jinja"
+    rev_marker = weights_dir / ".hybridafd_revision.json"
+
+    rev_verified = False
+    if isinstance(expected_rev, str) and expected_rev and rev_marker.is_file():
+        try:
+            rev_meta = json.loads(rev_marker.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HybridAFDError(
+                "ERR_WEIGHTS_MISMATCH",
+                f"Corrupt .hybridafd_revision.json in {weights_dir}: {exc}",
+            ) from exc
+        actual_rev = rev_meta.get("upstream_revision")
+        if isinstance(actual_rev, str) and actual_rev:
+            if actual_rev != expected_rev:
+                raise HybridAFDError(
+                    "ERR_WEIGHTS_MISMATCH",
+                    f"Checkpoint revision mismatch in {weights_dir} (got {actual_rev[:12]}, expected {expected_rev[:12]} for pinned {model['slug']}).",
+                    fix=f"Re-download the pinned revision with `./hybridafd download --model {model['slug']} --role {role} --dir {weights_dir}`.",
+                    details={
+                        "weights_dir": str(weights_dir),
+                        "expected_revision": expected_rev,
+                        "actual_revision": actual_rev,
+                    },
+                )
+            rev_verified = True
+
+    if isinstance(expected_tpl_sha, str) and expected_tpl_sha:
+        if tpl_path.is_file():
+            actual_tpl_sha = hashlib.sha256(tpl_path.read_bytes()).hexdigest()
+            if actual_tpl_sha != expected_tpl_sha:
+                raise HybridAFDError(
+                    "ERR_WEIGHTS_MISMATCH",
+                    f"Checkpoint chat_template.jinja mismatch in {weights_dir} (got {actual_tpl_sha[:12]}, expected {expected_tpl_sha[:12]} for pinned {model['slug']}).",
+                    fix=f"Re-download the pinned checkpoint revision with `./hybridafd download --model {model['slug']} --role {role} --dir {weights_dir}` (prevents stale revision mixing).",
+                    details={
+                        "weights_dir": str(weights_dir),
+                        "expected_chat_template_sha256": expected_tpl_sha,
+                        "actual_chat_template_sha256": actual_tpl_sha,
+                    },
+                )
+        elif not rev_verified:
+            raise HybridAFDError(
+                "ERR_WEIGHTS_MISMATCH",
+                f"Checkpoint directory {weights_dir} is missing required chat_template.jinja (expected SHA-256 {expected_tpl_sha[:12]} for pinned {model['slug']}).",
+                fix=f"Re-download the pinned checkpoint revision with `./hybridafd download --model {model['slug']} --role {role} --dir {weights_dir}` (prevents stale revision mixing).",
+                details={
+                    "weights_dir": str(weights_dir),
+                    "expected_chat_template_sha256": expected_tpl_sha,
+                    "missing_file": "chat_template.jinja",
+                },
+            )
+
     total_bytes = sum(p.stat().st_size for p in safetensors)
     return {
         "ok": True,
@@ -397,6 +470,27 @@ def validate_local_weights(weights_dir: Path, model: dict[str, Any], role: str) 
         "model_type": cfg.get("model_type", "unknown"),
         "missing_from_full_index": len(missing_indexed),
     }
+
+
+def _write_revision_marker(target_dir: Path, model: dict[str, Any], role: str) -> None:
+    """Stamp .hybridafd_revision.json after download so stale revisions cannot silently mix."""
+    rev = model.get("upstream_revision")
+    tpl_path = target_dir / "chat_template.jinja"
+    tpl_sha = hashlib.sha256(tpl_path.read_bytes()).hexdigest() if tpl_path.is_file() else None
+    if not rev and not tpl_sha:
+        return
+    marker: dict[str, Any] = {
+        "model": model.get("slug"),
+        "upstream_repo": model.get("upstream_repo"),
+        "role": role,
+    }
+    if rev:
+        marker["upstream_revision"] = str(rev)
+    if tpl_sha:
+        marker["chat_template_sha256"] = tpl_sha
+    tmp = target_dir / ".hybridafd_revision.json.tmp"
+    tmp.write_text(json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target_dir / ".hybridafd_revision.json")
 
 
 def _dsv41_prepare_commands(target_dir: Path, local_layers: int) -> list[str]:
@@ -579,12 +673,14 @@ def run_download_cmd(
         target_dir = Path(target_dir_raw).expanduser()
         dry_run = bool(getattr(args, "dry_run", False))
         repo = model["upstream_repo"]
+        revision = model.get("upstream_revision")
         hf_base = _find_hf_cli()
         cli_base = hf_base or ["hf", "download"]
         backbone_layers = model_backbone_layers(model)
-        cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, [], list(DEFAULT_EXCLUDES))
+        cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, [], list(DEFAULT_EXCLUDES), revision=revision)
         plan = {
             "repo": repo,
+            **({"revision": revision} if revision else {}),
             "role": "standalone",
             "local_layers": backbone_layers,
             "backbone_layers": backbone_layers,
@@ -616,6 +712,7 @@ def run_download_cmd(
         if getattr(proc, "returncode", 1) != 0:
             raise HybridAFDError("ERR_DOWNLOAD_FAILED", f"Hugging Face download failed with exit code {proc.returncode}.", details={"command": cli_cmd, "returncode": proc.returncode})
         val = validate_local_weights(target_dir, model, "standalone")
+        _write_revision_marker(target_dir, model, "standalone")
         return {
             "ok": True,
             "mode": "downloaded",
@@ -650,9 +747,12 @@ def run_download_cmd(
     target_dir = Path(target_dir_raw).expanduser()
     dry_run = bool(getattr(args, "dry_run", False))
     repo = model["upstream_repo"]
+    revision = model.get("upstream_revision")
     hf_base = _find_hf_cli()
     cli_base = hf_base or ["hf", "download"]
     index_fetch_cmd = cli_base + [repo, "model.safetensors.index.json", "--local-dir", str(target_dir)]
+    if revision:
+        index_fetch_cmd.extend(["--revision", str(revision)])
 
     # 1. Load index from explicit override, --index file, or existing local file.
     #    Always prefer model.safetensors.index.full.json over the role-filtered index so
@@ -697,6 +797,7 @@ def run_download_cmd(
             staging_gib = est_gib
         plan = {
             "repo": repo,
+            **({"revision": revision} if revision else {}),
             "role": role,
             "local_layers": local_layers,
             "local_layer_mask": local_layer_mask,
@@ -754,7 +855,9 @@ def run_download_cmd(
                     details={"command": index_fetch_cmd},
                 ) from exc
             plan = _resolve_unindexed_plan(model, role, local_layers, fallback_shards)
-            cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, plan["include"], plan["exclude"])
+            if revision:
+                plan["revision"] = revision
+            cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, plan["include"], plan["exclude"], revision=revision)
             return _execute_shard_download(
                 model=model,
                 role=role,
@@ -771,7 +874,9 @@ def run_download_cmd(
     plan = resolve_role_shards_from_index(
         model, role, getattr(args, "local_layers", None), loaded_index, local_layer_mask=local_layer_mask
     )
-    cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, plan["include"], plan["exclude"])
+    if revision:
+        plan["revision"] = revision
+    cli_cmd = _build_hf_download_cmd(cli_base, repo, target_dir, plan["include"], plan["exclude"], revision=revision)
 
     if dry_run:
         res_dry: dict[str, Any] = {
@@ -931,6 +1036,7 @@ def _execute_shard_download(
                 tmp_path.write_text(json.dumps(restore_src, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                 os.replace(tmp_path, idx_path)
 
+    _write_revision_marker(target_dir, model, role)
     res: dict[str, Any] = {
         "ok": True,
         "mode": "downloaded",

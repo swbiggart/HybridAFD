@@ -97,6 +97,10 @@ CAPABILITY_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "default_env": (dict,),
     "allow_remote_mxfp8_env": (bool,),
     "no_drafts_env": (dict,),
+    "standalone_mac_binary": (str,),
+    "supports_ep2": (bool,),
+    "has_vision": (bool,),
+    "expected_chat_template_sha256": (str,),
 }
 
 
@@ -660,10 +664,11 @@ def _detect_platform() -> str:
     return _platform.system()
 
 
-def resolve_mac_server_binary(explicit_bin: str | None = None) -> Path:
+def resolve_mac_server_binary(explicit_bin: str | None = None, model: dict[str, Any] | None = None) -> Path:
     if explicit_bin:
         return Path(explicit_bin).expanduser()
-    bin_name = "hybridafd-mac-server"
+    caps = _model_caps(model) if isinstance(model, dict) else {}
+    bin_name = str(caps.get("standalone_mac_binary") or "hybridafd-mac-server")
     repo_cand = REPO_ROOT / ".build" / "bin" / bin_name
     if repo_cand.exists():
         return repo_cand
@@ -843,9 +848,22 @@ def _run_standalone_serve(
     plat = str(platform_fn()).strip()
     is_mac = plat == "Darwin"
     execution_topology = "standalone_mac" if is_mac else "standalone_gpu"
+    caps = _model_caps(model)
+
+    vision_requested = bool(getattr(args, "vision", False))
+    if vision_requested and not (bool(model.get("has_vision", False)) or bool(caps.get("has_vision", False))):
+        raise HybridAFDError(
+            "ERR_UNSUPPORTED_MODEL",
+            f"--vision is not supported for '{slug}' (model does not declare has_vision=true).",
+        )
+
+    engram_dir_raw = getattr(args, "engram_dir", None) or os.environ.get("TF_DSV41_ENGRAM_DIR")
+    engram_dir: Path | None = Path(engram_dir_raw).expanduser() if engram_dir_raw else None
+    if engram_dir is None and (weights_dir / "engram-manifest.json").is_file():
+        engram_dir = weights_dir
 
     binary = (
-        resolve_mac_server_binary(getattr(args, "binary", None))
+        resolve_mac_server_binary(getattr(args, "binary", None), model)
         if is_mac
         else resolve_coordinator_binary(model, getattr(args, "binary", None))
     )
@@ -855,8 +873,13 @@ def _run_standalone_serve(
 
     # 1. Binary check (platform-aware remediation)
     if not binary.exists():
+        mac_build_hint = (
+            "bash scripts/build_dsv41_mac.sh"
+            if binary.name == "hybridafd-dsv41-mac-server"
+            else "bash scripts/build_mac.sh --target server"
+        )
         fix_cmd = (
-            "Build with `bash scripts/build_mac.sh --target server` or fetch prebuilt binaries with `python3 scripts/fetch_binaries.py --version v0.2.0`."
+            f"Build with `{mac_build_hint}` or fetch prebuilt binaries with `python3 scripts/fetch_binaries.py --version v0.2.0`."
             if is_mac
             else "Build with `bash scripts/build_cuda.sh` or fetch prebuilt binaries with `python3 scripts/fetch_binaries.py --version v0.2.0`."
         )
@@ -873,8 +896,9 @@ def _run_standalone_serve(
         checks.append({"check": "binary", "status": "PASS", "detail": str(binary)})
 
     # 2. Complete standalone weights validation (rejects sliced indexes & missing shards)
+    engram_gib = float(model.get("engram_gib") or 0.0)
     if weights_dir.exists():
-        wval = validate_local_weights(weights_dir, model, "standalone")
+        wval = validate_local_weights(weights_dir, model, "standalone", engram_dir=engram_dir)
         checks.append({"check": "weights", "status": "PASS", "detail": f"{wval['shard_count']} shards ({wval['total_gib']:.1f} GiB, standalone full)"})
     else:
         if not dry_run:
@@ -885,6 +909,26 @@ def _run_standalone_serve(
             )
         checks.append({"check": "weights", "status": "WARN", "detail": f"missing in dry-run ({weights_dir})"})
         warnings.append(f"Weights directory not found: {weights_dir}")
+
+    if engram_gib > 0.0 and is_mac:
+        ed = engram_dir or weights_dir
+        has_manifest = (ed / "engram-manifest.json").is_file()
+        has_tokmap = (ed / "engram-token-map.bin").is_file() or (weights_dir / "engram-token-map.bin").is_file()
+        if has_manifest and has_tokmap:
+            checks.append({"check": "engram", "status": "PASS", "detail": f"packed Engram ready ({ed})"})
+        elif not dry_run:
+            raise HybridAFDError(
+                "ERR_WEIGHTS_MISMATCH",
+                f"Standalone Mac {slug} requires packed Engram files (`engram-manifest.json` and `engram-token-map.bin`) in {ed}.",
+                fix=(
+                    f"Run `.build/bin/tf-dsv41-engram-pack pack {weights_dir} {ed}` and "
+                    f"`.build/bin/tf-dsv41-token-map --tokenizer {weights_dir / 'tokenizer.json'} --config {weights_dir / 'config.json'} --output {ed / 'engram-token-map.bin'}`."
+                ),
+            )
+        else:
+            msg = f"Packed Engram files not found yet in {ed} (dry-run)."
+            warnings.append(msg)
+            checks.append({"check": "engram", "status": "WARN", "detail": msg})
 
     # 3. Optional drafter directory preflight & --no-drafts validation
     no_drafts = bool(getattr(args, "no_drafts", False))
@@ -909,7 +953,8 @@ def _run_standalone_serve(
             warnings.append(f"Drafter directory not found: {dp}")
 
     ple_gib = float(model.get("ple_gib") or 0.0)
-    active_weights_gib = round(float(model["total_gib"]) - ple_gib, 1)
+    vision_gib = float(model.get("vision_vram_gib") or 0.0) if vision_requested else 0.0
+    active_weights_gib = round(max(0.0, float(model["total_gib"]) - ple_gib - engram_gib) + vision_gib, 1)
 
     resolved_ple: str
     if is_mac:
@@ -1051,7 +1096,8 @@ def _run_standalone_serve(
     ]
     if getattr(args, "no_thinking", False):
         argv.append("--no-thinking")
-    caps = _model_caps(model)
+    if vision_requested:
+        argv.append("--vision")
     auto_drafter_file = caps.get("auto_drafter_file")
     if no_drafts:
         argv.append("--no-drafts")
@@ -1069,6 +1115,23 @@ def _run_standalone_serve(
     env_vars: dict[str, str] = {
         "AFD_PLE_OFFLOAD": resolved_ple,
     }
+    if engram_dir is not None:
+        env_vars["TF_DSV41_ENGRAM_DIR"] = str(engram_dir)
+        env_vars["TF_DSV41_ASSETS"] = str(engram_dir)
+    if is_mac and binary.name == "hybridafd-dsv41-mac-server":
+        # Calibrated Apple Silicon defaults (overridable via caller environment):
+        # - measure real chip verify/draft curve in ~1.4s at boot
+        # - keep DSpark active through C=4 (<=16 rows single launch) and plain at C>=5 for peak C=8
+        # - use 32M-row (~17 GiB) Engram cache + 32 NVMe readers on 512 GiB Macs (+74% cold prose)
+        env_vars["TF_DSV41_CALIB"] = os.environ.get("TF_DSV41_CALIB", "measure")
+        env_vars["TF_DSV41_DRAFT_PLAIN_STREAMS"] = os.environ.get("TF_DSV41_DRAFT_PLAIN_STREAMS", "5")
+        env_vars["TF_DSV41_ENGRAM_READERS"] = os.environ.get("TF_DSV41_ENGRAM_READERS", "32")
+        if os.environ.get("TF_DSV41_ENGRAM_CACHE"):
+            env_vars["TF_DSV41_ENGRAM_CACHE"] = os.environ["TF_DSV41_ENGRAM_CACHE"]
+        elif mac_ram >= 384.0:
+            env_vars["TF_DSV41_ENGRAM_CACHE"] = "33554432"
+    elif os.environ.get("TF_DSV41_ENGRAM_CACHE"):
+        env_vars["TF_DSV41_ENGRAM_CACHE"] = os.environ["TF_DSV41_ENGRAM_CACHE"]
     local_fp8_mask_hex: str | None = None
     if local_fp8_dir is not None:
         if is_mac:
@@ -1533,6 +1596,13 @@ def run_serve_cmd(
     else:
         checks.append({"check": "binary", "status": "PASS", "detail": str(binary)})
 
+    vision_requested_split = bool(getattr(args, "vision", False))
+    if vision_requested_split and not (bool(model.get("has_vision", False)) or bool(caps.get("has_vision", False))):
+        raise HybridAFDError(
+            "ERR_UNSUPPORTED_MODEL",
+            f"--vision is not supported for '{slug}' (model does not declare has_vision=true).",
+        )
+
     # 2. Weights check (including prepared GPU layout & Engram tables when declared)
     if weights_dir.exists():
         wval = validate_local_weights(weights_dir, model, "gpu")
@@ -1545,6 +1615,15 @@ def run_serve_cmd(
                     f"Unknown prepared_gpu_layout capability {layout_validator_name!r} for model '{slug}'.",
                 )
             layout_validator(weights_dir, local_layers)
+        if vision_requested_split and layout_validator_name == "dsv41" and not (weights_dir / "model-vision.safetensors").is_file():
+            if not dry_run:
+                raise HybridAFDError(
+                    "ERR_WEIGHTS_MISMATCH",
+                    f"--vision requires model-vision.safetensors in prepared GPU directory {weights_dir}.",
+                    fix=f"Re-run `python3 slicer/prepare_dsv41_gpu.py --src <raw-1214-dir> --dst {weights_dir} --local-layers {local_layers}` (without --no-vision).",
+                )
+            warnings.append(f"model-vision.safetensors not found in {weights_dir} (dry-run).")
+            checks.append({"check": "vision_weights", "status": "WARN", "detail": "missing model-vision.safetensors (dry-run)"})
         checks.append({"check": "weights", "status": "PASS", "detail": f"{wval['shard_count']} shards ({wval['total_gib']:.1f} GiB)"})
     else:
         if not dry_run:
@@ -1575,7 +1654,8 @@ def run_serve_cmd(
         if isinstance(top_d, dict) and bool(top_d.get("bundled", False)) and top_d.get("gib") is not None:
             drafter_gib = float(top_d["gib"])
     local_moe_gib = float(stats.get("local_moe_gib", stats["local_moe_layers"] * float(model["per_layer_gib"])))
-    est_gpu_gib = round(float(model["base_coord_gib"]) + drafter_gib + local_moe_gib, 1)
+    vision_vram_gib = float(model.get("vision_vram_gib") or 0.0) if vision_requested_split else 0.0
+    est_gpu_gib = round(float(model["base_coord_gib"]) + drafter_gib + local_moe_gib + vision_vram_gib, 1)
     if not gpu.get("driver_ok"):
         if not dry_run:
             raise HybridAFDError(
@@ -1605,11 +1685,14 @@ def run_serve_cmd(
         raw_vram = float(gpu.get("total_vram_gib") or 0.0)
         vram = round(raw_vram * (required_local_gpus / detected_gpus), 1) if (detected_gpus > required_local_gpus and raw_vram > 0) else raw_vram
         per_host_est_gib = round(est_gpu_gib / 2.0, 1) if is_multihost_tp2 else est_gpu_gib
-        if vram > 0 and per_host_est_gib > vram * 0.94:
+        n_local_gpus = max(1, required_local_gpus)
+        per_gpu_vram = (vram / n_local_gpus) if vram > 0 else 0.0
+        vram_cap_gib = (n_local_gpus * max(per_gpu_vram * 0.94, per_gpu_vram - 4.0)) if vram > 0 else 0.0
+        if vram > 0 and per_host_est_gib > vram_cap_gib:
             raise HybridAFDError(
                 "ERR_VRAM_CAP",
-                f"Estimated GPU weights ({per_host_est_gib:.1f} GiB for {stats['local_moe_layers']} local MoE layers) exceed 94% of detected VRAM ({vram:.1f} GiB).",
-                details={"est_gpu_gib": per_host_est_gib, "vram_gib": vram, "local_layers": local_layers, "rank1_local_layers": rank1_local_layers},
+                f"Estimated GPU weights ({per_host_est_gib:.1f} GiB for {stats['local_moe_layers']} local MoE layers) exceed usable VRAM cap ({vram_cap_gib:.1f} / {vram:.1f} GiB).",
+                details={"est_gpu_gib": per_host_est_gib, "vram_gib": vram, "vram_cap_gib": round(vram_cap_gib, 2), "local_layers": local_layers, "rank1_local_layers": rank1_local_layers},
             )
         checks.append({"check": "vram", "status": "PASS", "detail": f"{per_host_est_gib:.1f} / {vram:.1f} GiB"})
 
@@ -1754,6 +1837,8 @@ def run_serve_cmd(
         ]
         if getattr(args, "no_thinking", False):
             argv.append("--no-thinking")
+        if vision_requested_split:
+            argv.append("--vision")
         auto_drafter_file = caps.get("auto_drafter_file")
         if no_drafts:
             argv.append("--no-drafts")

@@ -354,3 +354,10 @@ class PublishedClock(unittest.TestCase):
         self.assertNotEqual(review.identity(lab_doc), review.identity(altered))
         # Input dict must not be mutated
         self.assertIn("layers", lab_doc["topology"]["placement"])
+        # Export also strips prompt text_preview snippets from metrics.{c1,opt_in_drafter}.prompts
+        lab_doc["metrics"]["c1"] = {
+            "prompts": {"p0": {"sha256": "abc", "text_preview": "hello world"}}
+        }
+        pub_doc["metrics"]["c1"] = {"prompts": {"p0": {"sha256": "abc"}}}
+        self.assertEqual(review.identity(lab_doc), review.identity(pub_doc))
+        self.assertIn("text_preview", lab_doc["metrics"]["c1"]["prompts"]["p0"])

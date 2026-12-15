@@ -62,7 +62,7 @@ def _write_fake_safetensors(path: Path, tensors: dict[str, tuple[str, list[int]]
 
 class TestSolverPhysics(unittest.TestCase):
     def test_fixed_apriori_priors_version(self) -> None:
-        self.assertEqual(PRIORS_VERSION, "v1.2")
+        self.assertEqual(PRIORS_VERSION, "v1.3")
         self.assertAlmostEqual(ETA_BW_GPU, 0.80, places=6)
         self.assertAlmostEqual(ETA_BW_MAC, 0.82, places=6)
         self.assertAlmostEqual(ROUTING_LOCALITY_FACTOR, 0.90, places=6)
