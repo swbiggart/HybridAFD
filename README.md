@@ -1,4 +1,4 @@
-# HybridAFD (`v0.4.0`)
+# HybridAFD (`v0.4.1`)
 
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Follow on X](https://img.shields.io/badge/Follow_on_X-@woolsey-000000?logo=x&logoColor=white)](https://x.com/woolsey)
@@ -18,16 +18,14 @@ HybridAFD keeps latency-critical attention, KV cache, shared experts, embeddings
 
 Pick your GPU row and **Single Mac (`1×`)** or **Dual Mac (`2×`, `EP=2`)** column, or see every verified profile in the **[Full Hardware Matrix →](docs/HARDWARE_MATRIX.md)**.
 
-<!-- HYBRIDAFD:README_MATRIX:START -->
 
 | GPU Host | `1×` Mac (`48–64 GB`) | `1×` Mac (`96–128 GB`) | `1×` Mac Studio (`256–512 GB`) | `2×` Mac Studio (`96+ GB` ea, `EP=2`) |
 |---|---|---|---|---|
-| **[1× RTX 5090 (`32 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-5090)** | <a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg" width="165" alt="Qwen4-35B-A3B on SIM 5090 + 48G M4 Pro"></a><br>**[Qwen4-35B-A3B FP8](docs/models/qwen4-35b.md)** · **`133.8 code DF2` · `163.1` C=8 MTP-1 tok/s** *(SIM)* (`100.0` MTP-1) | <a href="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-5090-96g-m5-ultra/card.svg"><img src="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-5090-96g-m5-ultra/card.svg" width="165" alt="Nemotron-3-Super-120B on SIM 5090 + 96G M5 Ultra"></a><br>**[Nemotron-3-Super-120B NVFP4](docs/models/nemotron-3-super.md)** · **`118.1 code` · `190.0` C=4 tok/s** *(SIM)* | <a href="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg" width="165" alt="DeepSeek-V4.1-Flash on sim-5090 (31.8G) + 512G Ultra (TP=1 K=0)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`98.1 code` · `244.7` C=16 tok/s** *(SIM)*<br><sub><a href="docs/assets/cards/zai-org-glm-5-3-flash-fp8-sim-1-rtx-5090-512g-m5-ultra/card.svg">GLM-5.3-Flash FP8</a> · `61.0 code` · `89.1` C=8 *(SIM)*</sub> | `./hybridafd plan` |
+| **[1× RTX 5090 (`32 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-5090)** | <a href="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg"><img src="docs/assets/cards/qwen4-35b-a3b-fp8-sim-5090-48g-m4-pro/card.svg" width="165" alt="Qwen4-35B-A3B on SIM 5090 + 48G M4 Pro"></a><br>**[Qwen4-35B-A3B FP8](docs/models/qwen4-35b.md)** · **`133.8 code DF2` · `163.1` C=8 MTP-1 tok/s** *(SIM)* (`100.0` MTP-1) | <a href="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-5090-96g-m5-ultra/card.svg"><img src="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-5090-96g-m5-ultra/card.svg" width="165" alt="Nemotron-3-Super-120B on SIM 5090 + 96G M5 Ultra"></a><br>**[Nemotron-3-Super-120B NVFP4](docs/models/nemotron-3-super.md)** · **`118.1 code` · `190.0` C=4 tok/s** *(SIM)* | <a href="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-sim-5090-31-8g-512g-ultra-tp-1-k-0/card.svg" width="165" alt="DeepSeek-V4.1-Flash-1214 on sim-5090 (31.8G) + 512G Ultra (TP=1 K=0)"></a><br>**[DeepSeek-V4.1-Flash-1214 685B](docs/models/deepseek-v41-flash.md)** · **`106.2 code` · `198.4` C=16 tok/s** *(SIM)*<br><sub><a href="docs/assets/cards/zai-org-glm-5-3-flash-fp8-sim-1-rtx-5090-512g-m5-ultra/card.svg">GLM-5.3-Flash FP8</a> · `61.0 code` · `89.1` C=8 *(SIM)*</sub> | `./hybridafd plan` |
 | **[2× RTX 5090 (`64 GiB`)](docs/HARDWARE_MATRIX.md#2x-rtx-5090)** | `./hybridafd plan` | <a href="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/card.svg"><img src="docs/assets/cards/nemotron-3-super-120b-a12b-nvfp4-sim-2-5090-96g-m5-ultra/card.svg" width="165" alt="Nemotron-3-Super-120B on SIM 2×5090 + 96G M5 Ultra"></a><br>**[Nemotron-3-Super-120B NVFP4](docs/models/nemotron-3-super.md)** · **`147.7 code` · `274.2` C=8 tok/s** *(SIM)* | `./hybridafd plan` | — |
 | **[1× RTX PRO 6000 (`96 GiB`)](docs/HARDWARE_MATRIX.md#1x-rtx-pro-6000)** | `./hybridafd plan` | <a href="docs/assets/cards/tencent-hy4-flash-fp8-1-rtx-6000-max-q-128g-m5-max/card.svg"><img src="docs/assets/cards/tencent-hy4-flash-fp8-1-rtx-6000-max-q-128g-m5-max/card.svg" width="165" alt="Hy4-flash on 1× RTX 6000 Max-Q + 128G M5 Max"></a><br>**[Hy4-flash FP8](docs/models/hy4-flash.md)** · **`55.6 code` · `114.8` C=8 tok/s**<br><sub><a href="docs/assets/cards/qwen4-35b-a3b-rtx-pro-6000-96g-ultra-25g-tb5-nic/card.svg">Qwen4-35B-A3B BF16</a> · `232.5 code DF2` · `333.5` C=8 DF2 *(SIM)*</sub> | <a href="docs/assets/cards/zai-org-glm-5-3-flash-fp8-1-rtx-6000-max-q-512g-m5-ultra/card.svg"><img src="docs/assets/cards/zai-org-glm-5-3-flash-fp8-1-rtx-6000-max-q-512g-m5-ultra/card.svg" width="165" alt="GLM-5.3-Flash on 1× RTX 6000 Max-Q + 512G M5 Ultra"></a><br>**[GLM-5.3-Flash FP8](docs/models/glm-5.3-flash.md)** · **`73.6 code` · `100.6` C=8 tok/s**<br><sub><a href="docs/assets/cards/minimax-m3-nvfp4-rtx-6000-max-q-studio-256-512g/card.svg">MiniMax-M3 NVFP4</a> · `54.9 code` · `85.9` C=8 *(SIM)*</sub> | — |
-| **[2× RTX PRO 6000 (`192 GiB`)](docs/HARDWARE_MATRIX.md#2x-rtx-pro-6000)** | `./hybridafd plan` | <a href="docs/assets/cards/minimax-m3-nvfp4-2-rtx-6000-max-q-96g-m5-ultra/card.svg"><img src="docs/assets/cards/minimax-m3-nvfp4-2-rtx-6000-max-q-96g-m5-ultra/card.svg" width="165" alt="MiniMax-M3 on 2× RTX 6000 Max-Q + 96G M5 Ultra"></a><br>**[MiniMax-M3 NVFP4](docs/models/minimax-m3.md)** · **`80.6 code` · `120.6` C=8 tok/s** *(SIM)* | <a href="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-1-512g-ultra-100gbe/card.svg"><img src="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-1-512g-ultra-100gbe/card.svg" width="165" alt="Ergo 1.1T on 2× RTX PRO 6000 + 1× 512G Ultra (100GbE)"></a><br>**[Ergo 1.1T MXFP4](docs/models/ergo-1.1t.md)** · **`41.6 code` · `48.7` C=8 tok/s** | <a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="165" alt="DeepSeek-V4.1-Flash on 2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA)"></a><br>**[DeepSeek-V4.1-Flash 685B](docs/models/deepseek-v41-flash.md)** · **`167.4 code` · `482.5` C=16 tok/s** *(SIM)*<br><sub><a href="docs/assets/cards/inkling-2-small-nvfp4-2-6000-2-256g-m5u-tb5-rdma/card.svg">Inkling-2-Small NVFP4</a> · `52.7 code` · `63.8` C=8 *(SIM)*</sub> |
+| **[2× RTX PRO 6000 (`192 GiB`)](docs/HARDWARE_MATRIX.md#2x-rtx-pro-6000)** | `./hybridafd plan` | <a href="docs/assets/cards/minimax-m3-nvfp4-2-rtx-6000-max-q-96g-m5-ultra/card.svg"><img src="docs/assets/cards/minimax-m3-nvfp4-2-rtx-6000-max-q-96g-m5-ultra/card.svg" width="165" alt="MiniMax-M3 on 2× RTX 6000 Max-Q + 96G M5 Ultra"></a><br>**[MiniMax-M3 NVFP4](docs/models/minimax-m3.md)** · **`80.6 code` · `120.6` C=8 tok/s** *(SIM)* | <a href="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-1-512g-ultra-100gbe/card.svg"><img src="docs/assets/cards/amazon-ergo-1-1t-55b-active-2-rtx-pro-6000-1-512g-ultra-100gbe/card.svg" width="165" alt="Ergo 1.1T on 2× RTX PRO 6000 + 1× 512G Ultra (100GbE)"></a><br>**[Ergo 1.1T MXFP4](docs/models/ergo-1.1t.md)** · **`41.6 code` · `48.7` C=8 tok/s** | <a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="165" alt="DeepSeek-V4.1-Flash-1214 on 2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA)"></a><br>**[DeepSeek-V4.1-Flash-1214 685B](docs/models/deepseek-v41-flash.md)** · **`211.2 code` · `508.1` C=16 tok/s** *(SIM)*<br><sub><a href="docs/assets/cards/inkling-2-small-nvfp4-2-6000-2-256g-m5u-tb5-rdma/card.svg">Inkling-2-Small NVFP4</a> · `52.7 code` · `63.8` C=8 *(SIM)*</sub> |
 
-<!-- HYBRIDAFD:README_MATRIX:END -->
 
 *Have a different GPU/Mac combination? Solve your exact split offline:* `./hybridafd plan --vram <gpu-gib> --mac-ram <mac-gib> --model auto`
 
@@ -37,11 +35,10 @@ Pick your GPU row and **Single Mac (`1×`)** or **Dual Mac (`2×`, `EP=2`)** col
 
 ## Supported Models
 
-<!-- HYBRIDAFD:README_MODELS:START -->
 
 | Model | Parameters (Total / Active) | Official Checkpoint & Drafter | Context | Verified Profiles | Model Guide |
 |---|---|---|---:|---:|---|
-| **[DeepSeek-V4.1-Flash](docs/models/deepseek-v41-flash.md)**<br>[`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | `685B` / `37B` active (`40L`, `384` experts, `188.8 GiB` Engram: Host-RAM or Async-NVMe) | `MXFP4` · Adaptive `DSpark-7` | `131K` | `2` hybrid | [**Setup & Profiles →**](docs/models/deepseek-v41-flash.md) |
+| **[DeepSeek-V4.1-Flash-1214](docs/models/deepseek-v41-flash.md)**<br>[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | `685B` / `37B` active (`40L`, `384` experts, `188.8 GiB` Engram: Host-RAM or Async-NVMe) | `MXFP4` · Adaptive `DSpark-7` | `131K` | `3` hybrid + `1` `--standalone` | [**Setup & Profiles →**](docs/models/deepseek-v41-flash.md) |
 | **[Qwen4-35B-A3B](docs/models/qwen4-35b.md)**<br>[`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [`BF16`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `35B` / `3B` active (`40L` GDN+QSA, `256` experts, unmodified HF weights) | `FP8-B128` & Lossless `BF16` · Official `MTP-1` + opt-in `DFlash2` | `1M` (`2× 1M` / `4× 491K`) | `3` hybrid + `5` `--standalone` | [**Setup & Profiles →**](docs/models/qwen4-35b.md) |
 | **[Nemotron-3-Super-120B](docs/models/nemotron-3-super.md)**<br>[`nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4) | `120B` / `12B` active (`88L` Mamba-2+GQA+LatentMoE, `512` experts) | `NVFP4` · Bundled **Native MTP** | `45K` (`1M` native) | `2` hybrid + `2` `--standalone` | [**Setup & Profiles →**](docs/models/nemotron-3-super.md) |
 | **[MiniMax-M3](docs/models/minimax-m3.md)**<br>[`nvidia/MiniMax-M3-NVFP4`](https://huggingface.co/nvidia/MiniMax-M3-NVFP4) | `456B` / `15B` active (`60L`, `128` experts, `232.9 GiB` NVFP4) | `NVFP4` · `6L` `MiniMax-M3-DSpark` | `32K` | `2` hybrid + `1` `--standalone` | [**Setup & Profiles →**](docs/models/minimax-m3.md) |
@@ -50,9 +47,8 @@ Pick your GPU row and **Single Mac (`1×`)** or **Dual Mac (`2×`, `EP=2`)** col
 | **[Hy4-flash](docs/models/hy4-flash.md)**<br>[`tencent/Hy4-flash-FP8`](https://huggingface.co/tencent/Hy4-flash-FP8) | `267.4B` / `14.0B` active (`42L` LatentMoE, `61.5 GiB` FP8 / `118.0 GiB` BF16-equiv Engram) | `FP8-B128` · `5L` `DFly2` | `40K` (`131K` native) | `2` hybrid | [**Setup & Profiles →**](docs/models/hy4-flash.md) |
 | **[GLM-5.3-Flash](docs/models/glm-5.3-flash.md)**<br>[`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) | `340B` / `15B` active (`45L`, `288` experts, unmodified HF FP8) | `FP8-B128` · `5L` `DFlash2` | `40K` (`131K` native) | `2` hybrid | [**Setup & Profiles →**](docs/models/glm-5.3-flash.md) |
 
-<!-- HYBRIDAFD:README_MODELS:END -->
 
-*Every verified `v0.4.0` profile enforces exact `0-ULP` Metal parity, 0 MB macOS swap growth (`0.00 MB` Δswap), and roofline verification on NVIDIA Blackwell (`sm_120` RTX; `sm_121` DGX Spark binaries also ship without a `v0.4.0`-certified profile) and Apple Silicon Macs (Metal 4).*
+*Every verified `v0.4.1` profile enforces exact `0-ULP` Metal parity, 0 MB macOS swap growth (`0.00 MB` Δswap), and roofline verification on NVIDIA Blackwell (`sm_120` RTX; `sm_121` DGX Spark binaries also ship without a `v0.4.1`-certified profile) and Apple Silicon Macs (Metal 4).*
 
 ---
 
@@ -60,7 +56,6 @@ Pick your GPU row and **Single Mac (`1×`)** or **Dual Mac (`2×`, `EP=2`)** col
 
 Representative verified setups — all running **lossless BF16 TCP wire**, **SHA-256 bit-exact speculative decoding**, and **0 MB macOS swap growth (`0.00 MB` Δswap)**. Click any card for the full SVG summary.
 
-<!-- HYBRIDAFD:README_FEATURED:START -->
 
 <table>
 <thead>
@@ -72,15 +67,15 @@ Representative verified setups — all running **lossless BF16 TCP wire**, **SHA
 <tbody>
 <tr>
 <td width="58%" valign="top">
-<img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/fabric.svg" width="100%" alt="DeepSeek-V4.1-Flash on 2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA)"><br>
-<strong>2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA) · DeepSeek-V4.1-Flash (685B)</strong><br>
-<em><code>Wired TCP</code> · <code>K=22</code> · <code>186.3 / 61.7 GiB/Mac</code></em> · <a href="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json">Receipt JSON</a>
+<img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/fabric.svg" width="100%" alt="DeepSeek-V4.1-Flash-1214 on 2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA)"><br>
+<strong>2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA) · DeepSeek-V4.1-Flash-1214 (685B)</strong><br>
+<em><code>Wired TCP</code> · <code>K=22</code> · <code>186.4 / 61.2 GiB/Mac</code></em> · <a href="benchmarks/receipts/workstation_deepseek_v41_flash_2mac_100gbe_tb5_rdma.json">Receipt JSON</a>
 <ul>
-<li><strong>C=1 &amp; Batch:</strong> <strong>167.4 / 202.5 / 101.3 tok/s</strong> Code/Math/Prose (<code>7/7</code> exact) · <strong>Peak Batch:</strong> <strong>482.5 tok/s</strong> (<code>C=16</code> wall)</li>
-<li><strong>8K / 32K Prefill:</strong> <strong>8,223</strong> / <strong>12,174 tok/s</strong> (<code>0.02s</code> / <code>0.06s</code> warm)</li>
+<li><strong>C=1 &amp; Batch:</strong> <strong>211.2 / 191.9 / 94.7 tok/s</strong> Code/Math/Prose (<code>7/7</code> exact) · <strong>Peak Batch:</strong> <strong>508.1 tok/s</strong> (<code>C=16</code> wall)</li>
+<li><strong>8K / 32K Prefill:</strong> <strong>8,814</strong> / <strong>12,467 tok/s</strong> (<code>0.01s</code> / <code>0.03s</code> warm)</li>
 </ul>
 </td>
-<td width="42%" align="right" valign="middle"><a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="400" alt="DeepSeek-V4.1-Flash on 2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA) card"></a></td>
+<td width="42%" align="right" valign="middle"><a href="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg"><img src="docs/assets/cards/deepseek-v4-1-flash-2-rtx-pro-6000-2-sim-96g-ultra-25g-tb5-nic-tb5-rdma/card.svg" width="400" alt="DeepSeek-V4.1-Flash-1214 on 2× RTX PRO 6000 + 2× sim-96G Ultra (25G+ TB5 NIC + TB5 RDMA) card"></a></td>
 </tr>
 <tr>
 <td width="58%" valign="top">
@@ -121,11 +116,9 @@ Representative verified setups — all running **lossless BF16 TCP wire**, **SHA
 </tbody>
 </table>
 
-> **All 29 verified hybrid + standalone profiles** are indexed in [**`docs/HARDWARE_MATRIX.md`**](docs/HARDWARE_MATRIX.md), [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md), and each model guide. For `25G+ TB5 NIC` / `25GbE+` Mac + Linux fabric tuning (`./hybridafd tune --check-fabric`), see [**`docs/HIGH_SPEED_FABRIC.md`**](docs/HIGH_SPEED_FABRIC.md).
+> **All 31 verified hybrid + standalone profiles** are indexed in [**`docs/HARDWARE_MATRIX.md`**](docs/HARDWARE_MATRIX.md), [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md), and each model guide. For `25G+ TB5 NIC` / `25GbE+` Mac + Linux fabric tuning (`./hybridafd tune --check-fabric`), see [**`docs/HIGH_SPEED_FABRIC.md`**](docs/HIGH_SPEED_FABRIC.md).
 
-<!-- HYBRIDAFD:README_FEATURED:END -->
 
-<!-- HYBRIDAFD:QWEN4_V020:START -->
 ### Single-Machine Standalone Mode (`--standalone`)
 
 When a model already fits on a single host, `./hybridafd serve --standalone` runs the exact same CUDA Graphs / Metal 4 NAX + growing paged KV engine locally with zero conversion on unmodified official Hugging Face checkpoints (`0.00 MB` Δswap, `100%` SHA-256 bit-exact):
@@ -139,7 +132,6 @@ When a model already fits on a single host, `./hybridafd serve --standalone` run
 | **[128 GB M5 Max](benchmarks/baselines/standalone_m5max_128g_qwen4_fp8.json)**\* | Qwen4-35B **FP8** | **126.6** / `129.4` / `72.0` *(MTP `100.7` code)* | **175.8** (`C=8` MTP) | **3,397 tok/s** | `0.108s` *(DF2 `0.114s`)* | `54.58 GiB` wired |
 
 *\*Primary default is official bundled `MTP-1`; opt-in `DFlash2` (`--drafter`) is verified `7/7` per-prompt SHA-256 bit-exact on every row (`opt_in_drafter.c1.prompts`). `1× RTX PRO 6000` `BF16+FP8 K=8` keeps layers `0–7` in lossless official `BF16` alongside `32` official `FP8-B128` layers (`59.98 GiB` DFlash2 / `61.58 GiB` MTP-1 peak VRAM at `8× 40K`). `128 GB M5 Max` uses async NVMe PLE offload (`8× 40K` primary `54.58 GiB` Metal wired peak, `4× 40K` DFlash2 `46.01 GiB` Metal wired peak, `0.00 MB` swap). Additional standalone baselines for `Nemotron-3-Super-120B`, `MiniMax-M3`, and `Inkling-2-Mini` (`10` total) — plus hybrid vs. standalone speedups and Stage 2 accuracy evaluations — are indexed in [Benchmarks & Receipts](docs/BENCHMARKS.md) and the [Qwen4-35B-A3B Guide](docs/models/qwen4-35b.md).*
-<!-- HYBRIDAFD:QWEN4_V020:END -->
 
 *SIM memory caps, wall-concurrency prompt-set disclosures, and roofline methodology are documented in [Benchmarks & Receipts](docs/BENCHMARKS.md).*
 
@@ -210,9 +202,7 @@ python3 slicer/prepare_dsv41_gpu.py --src /srv/models/deepseek-v41-flash-gpu \
   --dst /srv/models/deepseek-v41-flash-gpu-prepared --local-layers 20 --pack-engram
 ```
 
-<!-- HYBRIDAFD:QWEN4_V020:START -->
 *For `Qwen4-35B-A3B`, both Mac and Linux load unmodified official Hugging Face checkpoints (`Qwen/Qwen4-35B-A3B` or `Qwen/Qwen4-35B-A3B-FP8`) directly with zero conversion — see [`docs/models/qwen4-35b.md`](docs/models/qwen4-35b.md).*
-<!-- HYBRIDAFD:QWEN4_V020:END -->
 
 ### 3. Start the Mac Worker & Linux Coordinator
 
@@ -229,7 +219,6 @@ HYBRIDAFD_TOKEN=<WORKER_TOKEN> ./hybridafd serve --model deepseek-v41-flash \
   --engram-offload auto --worker <MAC_LAN_IP>:29950
 ```
 
-<!-- HYBRIDAFD:QWEN4_V020:START -->
 **Single-Machine `--standalone` (1× Mac or 1× CUDA GPU, no second host):**
 ```bash
 # Run Qwen4-35B-A3B BF16 on a single Apple Silicon Mac (128 GB+) or Blackwell GPU (80 GiB+)
@@ -239,7 +228,6 @@ HYBRIDAFD_TOKEN=<WORKER_TOKEN> ./hybridafd serve --model deepseek-v41-flash \
 ./hybridafd download --model qwen4-35b-bf16 --role drafter --drafter-id dflash2 --dir ./Qwen4-35B-A3B-Dflash2
 ./hybridafd serve --model qwen4-35b-bf16 --weights ./Qwen4-35B-A3B --standalone --drafter ./Qwen4-35B-A3B-Dflash2
 ```
-<!-- HYBRIDAFD:QWEN4_V020:END -->
 
 ### 4. Tune, Benchmark & Monitor
 
@@ -307,10 +295,8 @@ For a fixed checkpoint pair and layer split, repeated runs must produce identica
 ## Documentation & License
 
 - **[Hardware Matrix](docs/HARDWARE_MATRIX.md)** — Full GPU × Mac lookup table and every verified profile grouped by GPU.
-- **[DeepSeek-V4.1-Flash Model Guide](docs/models/deepseek-v41-flash.md)** — Architecture, shard prep, certified profiles with SVG cards, copy-paste launch commands, and parity matrix.
-<!-- HYBRIDAFD:QWEN4_V020:START -->
+- **[DeepSeek-V4.1-Flash Model Guide](docs/models/deepseek-v41-flash.md)** — Architecture, shard prep, verified profiles with SVG cards, copy-paste launch commands, and parity matrix.
 - **[Qwen4-35B-A3B Model Guide](docs/models/qwen4-35b.md)** — Official `FP8-B128` & lossless `BF16` direct-HF setup, split profiles + `--standalone` baseline, opt-in `DFlash2`, and parity matrix.
-<!-- HYBRIDAFD:QWEN4_V020:END -->
 - **[Nemotron-3-Super-120B Model Guide](docs/models/nemotron-3-super.md)** — `NVFP4` LatentMoE + Native MTP drafter, asym-TP2 setup, split profiles + `--standalone` baseline.
 - **[MiniMax-M3 Model Guide](docs/models/minimax-m3.md)** — `NVFP4` MoE + `6L` DSpark + growing paged KV, split profiles + `--standalone` baseline.
 - **[Ergo 1.1T Model Guide](docs/models/ergo-1.1t.md)** — `1.1T` `MXFP4` + `Ergo-dspark`, single-Mac `K=16` & dual-Mac `EP=2` `TB5 RDMA` `1M`-context profiles.
